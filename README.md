@@ -109,7 +109,8 @@ them on restart.
 
 Writes are different: opening an evicted file for writing fetches the whole
 blob first, without the episode rule. If it does not fit into L1, the open
-fails with `ENOSPC` instead of filling the disk.
+fails with `ENOSPC` instead of filling the disk. The same holds for the copy
+that the first write to a shared file makes (copy on write).
 
 The evictor evicts clean, uploaded, tiered files also while they are open
 for reading. Their handles notice it on their next read and continue from

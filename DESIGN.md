@@ -81,7 +81,7 @@ file into a tiered directory costs no data copy: the shared blob gets
 uploaded and stays in L1 until the pinned original is gone.
 
 The first write to a file whose blob is shared copies the blob first (copy
-on write). The engine checks the reference count on every write, not only on
+on write). The write fails with `ENOSPC` if the copy does not fit into L1. The engine checks the reference count on every write, not only on
 the first, because it is not told about every new sharer.
 
 After a shared copy the kernel's page cache of the destination is stale, so

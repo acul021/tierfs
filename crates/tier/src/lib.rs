@@ -52,7 +52,9 @@
 //!
 //! Writes (`ensure_l1`) skip the admission rule but not the space check: a
 //! blob that does not fit fails with `Error::NoSpace` instead of filling
-//! L1. Only an admitted read and `ensure_l1` start a fetch; the fetch
+//! L1. Copy on write checks the space of its copy the same way. An
+//! admission whose fetch cannot start (the claim is busy, or the check
+//! failed) holds the blob back for `episode_gap` like a denial. Only an admitted read and `ensure_l1` start a fetch; the fetch
 //! workers only run fetches that exist.
 //!
 //! # Fetches and the shared temporary blob
@@ -96,7 +98,9 @@
 //! - Writes still call `ensure_l1` first, which waits for (or runs) the
 //!   fetch, so nothing writes into a temporary blob.
 //! - Space: the bytes a fetch still has to copy (its missing chunks) count
-//!   as used in the space check of every new fetch (`fetch_outstanding`).
+//!   as used in the space check of every new fetch, of `reserve` and of
+//!   copy on write (`fetch_outstanding`).
+//! - A committed fetch clears the blob's episodes, whoever started it.
 //!
 //! Lock order for fetches: `busy` may be followed only by a fetch's `st`
 //! (`take_run` in `claim_cancel`); it is dropped before a fetch is
@@ -166,7 +170,13 @@
 //! Readers never see wrong data across the switch: the blob is clean and
 //! has no writer, so L1 and L2 hold the same bytes, and a read already in
 //! flight on the deleted file still reads them (the file stays readable
-//! until its last descriptor is closed). A writer that registers after
+//! until its last descriptor is closed). The one exception is a writer that
+//! registers inside the window (between the evictor's first check and its
+//! re-check) and writes to the L1 copy before the flip: the eviction will
+//! be undone, but until then L2 holds older bytes. So a reader that finds
+//! `in_l1 = false` while the blob has an open writer and an eviction holds
+//! its claim does not go to L2: it drops its state lock, waits for the
+//! claim to end, and checks again. A writer that registers after
 //! step 3 sees the bump or `in_l1 = false` and fetches the blob into a new
 //! L1 file; the readers of its inode share its state and follow it.
 //!
@@ -193,7 +203,8 @@
 //!
 //! `reserve` checks the effective free space: it fails with ENOSPC when
 //! `free - outstanding - request` would drop below `min_free`, even if the
-//! disk physically has room (also without L2).
+//! disk physically has room (also without L2). The bytes running fetches
+//! still copy count as used too.
 //!
 //! The evictor counts outstanding reservations as used space: it evicts
 //! while `free - outstanding < min_free`, until `free - outstanding >=
@@ -463,6 +474,9 @@ pub struct Tier {
     /// Read episodes of blobs read from L2, for the admission of
     /// whole-blob fetches. A leaf lock, only taken on the L2 read path.
     episodes: Mutex<Episodes>,
+    /// Added to the clock of the episode map (tests only).
+    #[cfg(test)]
+    clock_skew: AtomicU64,
     metrics: Option<Arc<Metrics>>,
     outstanding: Mutex<Outstanding>,
     /// Serializes `reserve`, so two reservations cannot both pass the space
@@ -1042,6 +1056,8 @@ impl Tier {
             repair: Mutex::new(HashMap::new()),
             fetch_gen: AtomicU64::new(0),
             episodes,
+            #[cfg(test)]
+            clock_skew: AtomicU64::new(0),
             metrics,
             outstanding: Mutex::new(Outstanding::default()),
             reserving: Mutex::new(()),
@@ -1349,10 +1365,12 @@ impl Tier {
         }
         let extra = new_out - old.saturating_sub(alloc);
         self.invalidate_outstanding();
-        if !self.fits(extra)? {
+        // Running fetches still copy their missing chunks into L1.
+        let inflight = self.fetch_outstanding();
+        if !self.fits(extra.saturating_add(inflight))? {
             // Do not evict for a reservation that cannot fit anyway.
             let best = self
-                .effective_free(0)?
+                .effective_free(inflight)?
                 .saturating_add(self.evictable_bytes()?);
             if !best
                 .checked_sub(extra)
@@ -1361,8 +1379,9 @@ impl Tier {
                 info!("tier: reservation of {bytes} bytes for blob {id} exceeds L1");
                 return Err(Error::NoSpace);
             }
-            self.evict_to(self.cfg.min_free, self.cfg.target_free, extra)?;
-            if !self.fits(extra)? {
+            let need = extra.saturating_add(inflight);
+            self.evict_to(self.cfg.min_free, self.cfg.target_free, need)?;
+            if !self.fits(need)? {
                 info!("tier: reservation of {bytes} bytes for blob {id} does not fit in L1");
                 return Err(Error::NoSpace);
             }
@@ -1726,6 +1745,17 @@ impl Tier {
         src: Arc<dyn BlobFile>,
         orphaned: &mut Vec<BlobId>,
     ) -> Result<()> {
+        // The copy lands in L1: it must fit like a fetch. Checked under
+        // `reserving`, but the copy itself runs without it.
+        {
+            let _serial = lock(&self.reserving);
+            let size = src.len()?;
+            self.make_room(size).inspect_err(|e| {
+                if matches!(e, Error::NoSpace) {
+                    info!("tier: copy on write of blob {old} ({size} bytes) does not fit into L1");
+                }
+            })?;
+        }
         let new = loop {
             let id = random_blob_id()?;
             if !self.l1.exists(id)? {
@@ -1963,6 +1993,27 @@ impl Tier {
         lock(&self.busy).get(&id).and_then(|e| e.fetch.clone())
     }
 
+    /// The time the episode map works with. Tests move it forward with
+    /// `clock_skew` instead of sleeping.
+    fn episode_now(&self) -> Instant {
+        #[cfg(test)]
+        {
+            Instant::now() + Duration::from_nanos(self.clock_skew.load(Ordering::SeqCst))
+        }
+        #[cfg(not(test))]
+        {
+            Instant::now()
+        }
+    }
+
+    /// True if a job other than a fetch (an eviction) holds the claim of
+    /// `id`.
+    fn eviction_claim_held(&self, id: BlobId) -> bool {
+        lock(&self.busy)
+            .get(&id)
+            .is_some_and(|e| e.fetch.is_none() && !e.starting)
+    }
+
     /// Waits until the claim of `id` is released or turns into a fetch.
     fn wait_claim_change(&self, id: BlobId) {
         let mut busy = lock(&self.busy);
@@ -2086,7 +2137,7 @@ impl Tier {
     /// fetch of the whole blob if the read admits it and the space checks
     /// pass. See the crate docs on admission.
     fn admit_read(&self, id: BlobId, off: u64, len: u64) -> Admit {
-        let now = Instant::now();
+        let now = self.episode_now();
         let first = lock(&self.episodes).note(id, now, off, len, None);
         let note = match first {
             Note::NeedInfo => match self.blob_info(id) {
@@ -2123,6 +2174,7 @@ impl Tier {
             Ok(d) => d,
             Err(e) => {
                 warn!("tier: space check for a fetch of {id} failed: {e}");
+                lock(&self.episodes).denied(id, now);
                 return Admit::No(rule_out);
             }
         };
@@ -2152,9 +2204,15 @@ impl Tier {
                 Admit::Fetch(f)
             }
             Ok(Started::InL1) => Admit::InL1,
-            Ok(Started::Busy) => Admit::No(rule_out),
+            // Not started: hold back like a denial, so the next reads do
+            // not try again at once.
+            Ok(Started::Busy) => {
+                lock(&self.episodes).denied(id, now);
+                Admit::No(rule_out)
+            }
             Err(e) => {
                 debug!("tier: fetch of {id} not started: {e}");
+                lock(&self.episodes).denied(id, now);
                 Admit::No(rule_out)
             }
         }
@@ -2315,6 +2373,8 @@ impl Tier {
                     m.fetch(id, f.size, elapsed, || self.rule_of(m, id));
                 }
                 self.fetch_gen.fetch_add(1, Ordering::SeqCst);
+                // In L1 now, whoever started the fetch: forget its episodes.
+                lock(&self.episodes).admitted(id);
                 info!("tier: fetched blob {id} into L1 ({} bytes)", f.size);
             }
             Err(e) => {
@@ -3037,6 +3097,19 @@ impl Handle {
             // counter, one before it shows in in_l1.
             let watch = tier.evict_watch(id);
             let bs = tier.meta.blob(id)?;
+            if !write
+                && !bs.in_l1
+                && tier.open_count(id).writers > 0
+                && tier.eviction_claim_held(id)
+            {
+                // An eviction is in its window while a writer is open: it
+                // will undo the flip, and the writer may already have
+                // written to the L1 copy. L2 could serve older bytes, so
+                // wait for the eviction to end and check again.
+                drop(st);
+                tier.wait_claim_change(id);
+                continue;
+            }
             if write && !bs.in_l1 {
                 drop(st);
                 if let Err(e) = tier.ensure_l1(id) {
