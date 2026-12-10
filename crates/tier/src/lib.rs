@@ -54,8 +54,9 @@
 //! blob that does not fit fails with `Error::NoSpace` instead of filling
 //! L1. Copy on write checks the space of its copy the same way. An
 //! admission whose fetch cannot start (the claim is busy, or the check
-//! failed) holds the blob back for `episode_gap` like a denial. Only an admitted read and `ensure_l1` start a fetch; the fetch
-//! workers only run fetches that exist.
+//! failed) holds the blob back for `episode_gap` like a denial. Only an
+//! admitted read and `ensure_l1` start a fetch; the fetch workers only run
+//! fetches that exist.
 //!
 //! # Fetches and the shared temporary blob
 //!
@@ -97,9 +98,10 @@
 //! - Repair: a fetch does not start while a repair of the blob is pending.
 //! - Writes still call `ensure_l1` first, which waits for (or runs) the
 //!   fetch, so nothing writes into a temporary blob.
-//! - Space: the bytes a fetch still has to copy (its missing chunks) count
-//!   as used in the space check of every new fetch, of `reserve` and of
-//!   copy on write (`fetch_outstanding`).
+//! - Space: the bytes a fetch still has to copy (its missing chunks) and the
+//!   size of every copy on write in progress count as used in the space
+//!   check of every new fetch, of `reserve` and of copy on write
+//!   (`fetch_outstanding`).
 //! - A committed fetch clears the blob's episodes, whoever started it.
 //!
 //! Lock order for fetches: `busy` may be followed only by a fetch's `st`
@@ -171,14 +173,22 @@
 //! has no writer, so L1 and L2 hold the same bytes, and a read already in
 //! flight on the deleted file still reads them (the file stays readable
 //! until its last descriptor is closed). The one exception is a writer that
-//! registers inside the window (between the evictor's first check and its
-//! re-check) and writes to the L1 copy before the flip: the eviction will
-//! be undone, but until then L2 holds older bytes. So a reader that finds
-//! `in_l1 = false` while the blob has an open writer and an eviction holds
-//! its claim does not go to L2: it drops its state lock, waits for the
-//! claim to end, and checks again. A writer that registers after
-//! step 3 sees the bump or `in_l1 = false` and fetches the blob into a new
-//! L1 file; the readers of its inode share its state and follow it.
+//! opens inside the window (between the evictor's first check and its
+//! re-check) and writes to the L1 copy before the flip, whether it is still
+//! open at the re-check or not: the eviction will be undone, but until then
+//! L2 holds older bytes. So no reader goes to L2 while `in_l1` is false and
+//! a job other than a fetch holds the blob's claim (`non_fetch_claim_held`):
+//! `ready` (for a state that opens the blob) and `maybe_switch_to_l1` (for
+//! a state already on L2 whose blob was fetched back since it last looked)
+//! make the reader drop its state lock, wait for the claim to end, and check
+//! again. If the claim ends between the layer check and the claim check,
+//! either the eviction completed (then no write slipped in) or its undo
+//! bumped `fetch_gen`, so the reader moves to L1. The wait has no time
+//! limit while `undo_layers` retries a failing metadata store.
+//!
+//! A writer that registers after step 3 sees the bump or `in_l1 = false`
+//! and fetches the blob into a new L1 file; the readers of its inode share
+//! its state and follow it.
 //!
 //! Space: on Linux filesystems the space of the deleted file comes back
 //! when its last descriptor is closed. Idle inode states lose their file in
@@ -232,10 +242,10 @@
 //! `MetaStore::blob_paths` when its tracking entry starts (creation, fetch),
 //! once per read episode of a blob read from L2, and again before an upload
 //! or eviction is reported, so those count under the file's current
-//! location. It is never resolved per read. An eviction is reported once `in_l1 = false`
-//! sticks, even if the L1 delete fails and is retried later: from then on
-//! reads go to L2 and the coverage of the L1 copy is final. Only the space
-//! comes back late.
+//! location. It is never resolved per read. An eviction is reported once
+//! `in_l1 = false` sticks, even if the L1 delete fails and is retried
+//! later: from then on reads go to L2 and the coverage of the L1 copy is
+//! final. Only the space comes back late.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -479,6 +489,9 @@ pub struct Tier {
     clock_skew: AtomicU64,
     metrics: Option<Arc<Metrics>>,
     outstanding: Mutex<Outstanding>,
+    /// Bytes of copies on write that passed the space check and are not
+    /// committed or discarded yet (see `CowInflight`).
+    cow_inflight: AtomicU64,
     /// Serializes `reserve`, so two reservations cannot both pass the space
     /// check with the same free bytes.
     reserving: Mutex<()>,
@@ -1060,6 +1073,7 @@ impl Tier {
             clock_skew: AtomicU64::new(0),
             metrics,
             outstanding: Mutex::new(Outstanding::default()),
+            cow_inflight: AtomicU64::new(0),
             reserving: Mutex::new(()),
             stop: AtomicBool::new(false),
             sleep: Mutex::new(()),
@@ -1702,19 +1716,32 @@ impl Tier {
 
     /// If a state reading from L2 can now read from L1, switches it. Reads
     /// metadata only after some fetch completed since the last check.
-    fn maybe_switch_to_l1(&self, st: &mut FileState) {
+    ///
+    /// Returns false if the caller must wait for the blob's claim
+    /// (`wait_claim_change`, without the state lock) and try again: the blob
+    /// was fetched back since the state last looked, and now `in_l1` is
+    /// false under a claim that is not a fetch, so an eviction may be in
+    /// its window and undo the flip for a write to the L1 copy. If the
+    /// claim ends between the layer check and the claim check, either the
+    /// eviction completed (then no write slipped in and L2 is current) or
+    /// its undo bumped `fetch_gen`, which the next call sees.
+    #[must_use]
+    fn maybe_switch_to_l1(&self, st: &mut FileState) -> bool {
         let gen = self.fetch_gen.load(Ordering::SeqCst);
         if st.l2_seen_gen == gen {
-            return;
+            return true;
         }
         let watch = self.evict_watch(st.id);
         let bs = match self.meta.blob(st.id) {
             Ok(bs) => bs,
             Err(e) => {
                 warn!("tier: blob state of {}: {e}", st.id);
-                return;
+                return true;
             }
         };
+        if !bs.in_l1 && self.non_fetch_claim_held(st.id) {
+            return false;
+        }
         st.l2_seen_gen = gen;
         if bs.in_l1 {
             match self.open_l1(st.id, false, bs.size) {
@@ -1727,6 +1754,7 @@ impl Tier {
                 Err(e) => warn!("tier: cannot open L1 copy of {}: {e}", st.id),
             }
         }
+        true
     }
 
     /// Copy on write of the blob `old` of `ino`, seen by `handle` at
@@ -1746,8 +1774,9 @@ impl Tier {
         orphaned: &mut Vec<BlobId>,
     ) -> Result<()> {
         // The copy lands in L1: it must fit like a fetch. Checked under
-        // `reserving`, but the copy itself runs without it.
-        {
+        // `reserving`; the copy itself runs without it, so its size counts
+        // as in flight (`cow_inflight`) until it is committed or discarded.
+        let inflight = {
             let _serial = lock(&self.reserving);
             let size = src.len()?;
             self.make_room(size).inspect_err(|e| {
@@ -1755,14 +1784,18 @@ impl Tier {
                     info!("tier: copy on write of blob {old} ({size} bytes) does not fit into L1");
                 }
             })?;
-        }
+            CowInflight::new(self, size)
+        };
         let new = loop {
             let id = random_blob_id()?;
             if !self.l1.exists(id)? {
                 break id;
             }
         };
-        let len = copy_into(&*src, &*self.l1, new, &no_check)?;
+        let len = copy_into(&*src, &*self.l1, new, &no_check);
+        // Committed (the free space shows it now) or aborted.
+        drop(inflight);
+        let len = len?;
         let discard = |e: Option<Error>| {
             if let Err(e2) = self.l1.delete(new) {
                 warn!("tier: cleanup of L1 blob {new} failed: {e2}");
@@ -2006,9 +2039,16 @@ impl Tier {
         }
     }
 
-    /// True if a job other than a fetch (an eviction) holds the claim of
-    /// `id`.
-    fn eviction_claim_held(&self, id: BlobId) -> bool {
+    /// True if a job other than a fetch holds the claim of `id`. Readers
+    /// that find the blob out of L1 wait while this holds, since the job
+    /// may be an eviction that is about to undo its flip. The other jobs
+    /// that claim a blob out of L1 (a delete, the retry of a failed L1
+    /// delete) end quickly, so waiting for them costs little.
+    ///
+    /// The wait has no time limit: while `undo_layers` retries a failing
+    /// metadata store, the eviction keeps its claim and these readers wait
+    /// with it (until the undo succeeds, or shutdown hands it to `repair`).
+    fn non_fetch_claim_held(&self, id: BlobId) -> bool {
         lock(&self.busy)
             .get(&id)
             .is_some_and(|e| e.fetch.is_none() && !e.starting)
@@ -2063,9 +2103,17 @@ impl Tier {
         }
     }
 
-    /// Bytes the fetches in progress still copy into L1: their missing
-    /// chunks. The free space does not show them yet.
+    /// Bytes that copies in progress still bring into L1, which the free
+    /// space does not show yet: the missing chunks of every fetch, and the
+    /// whole size of every copy on write (`cow_inflight`; this counts the
+    /// part a copy has written twice, which errs on the safe side).
     fn fetch_outstanding(&self) -> u64 {
+        self.fetch_missing()
+            .saturating_add(self.cow_inflight.load(Ordering::SeqCst))
+    }
+
+    /// The missing chunks of the fetches in progress, in bytes.
+    fn fetch_missing(&self) -> u64 {
         let fetches: Vec<Arc<Fetch>> = lock(&self.busy)
             .values()
             .filter_map(|e| e.fetch.clone())
@@ -3051,6 +3099,29 @@ impl Tier {
     }
 }
 
+/// The size of a copy on write in `Tier::cow_inflight`, taken back when
+/// dropped (after the copy is committed or discarded, or on an early error).
+struct CowInflight<'a> {
+    tier: &'a Tier,
+    bytes: u64,
+}
+
+impl<'a> CowInflight<'a> {
+    /// Adds `bytes`. The caller holds `reserving` and its check passed.
+    fn new(tier: &'a Tier, bytes: u64) -> Self {
+        tier.cow_inflight.fetch_add(bytes, Ordering::SeqCst);
+        CowInflight { tier, bytes }
+    }
+}
+
+impl Drop for CowInflight<'_> {
+    fn drop(&mut self) {
+        self.tier
+            .cow_inflight
+            .fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
 /// Clears `cow_running` and wakes waiting writers when dropped, also when
 /// copy on write panics.
 struct CowRunning<'a>(&'a StateCell);
@@ -3078,7 +3149,10 @@ impl Handle {
     /// else L2. A writer's fetch into L1 runs without the state lock.
     fn ready(&self, write: bool) -> Result<MutexGuard<'_, FileState>> {
         let tier = &*self.tier;
-        for _ in 0..4 {
+        // Waits for an eviction window do not count as attempts.
+        let mut attempts = 0;
+        while attempts < 4 {
+            attempts += 1;
             let mut st = lock(&self.state.st);
             if st.file.is_some() && (st.writable || !write) {
                 if !st.l1_evicted() {
@@ -3097,17 +3171,14 @@ impl Handle {
             // counter, one before it shows in in_l1.
             let watch = tier.evict_watch(id);
             let bs = tier.meta.blob(id)?;
-            if !write
-                && !bs.in_l1
-                && tier.open_count(id).writers > 0
-                && tier.eviction_claim_held(id)
-            {
-                // An eviction is in its window while a writer is open: it
-                // will undo the flip, and the writer may already have
-                // written to the L1 copy. L2 could serve older bytes, so
-                // wait for the eviction to end and check again.
+            if !write && !bs.in_l1 && tier.non_fetch_claim_held(id) {
+                // Maybe an eviction in its window: it may still undo the
+                // flip because a writer wrote to the L1 copy, and then L2
+                // holds older bytes. Wait for the claim to end and check
+                // again (see the crate docs on eviction of open blobs).
                 drop(st);
                 tier.wait_claim_change(id);
+                attempts -= 1;
                 continue;
             }
             if write && !bs.in_l1 {
@@ -3162,8 +3233,11 @@ impl Handle {
         loop {
             let (file, id, on_l2) = {
                 let mut st = self.ready(false)?;
-                if st.layer == Layer::L2 {
-                    self.tier.maybe_switch_to_l1(&mut st);
+                if st.layer == Layer::L2 && !self.tier.maybe_switch_to_l1(&mut st) {
+                    let id = st.id;
+                    drop(st);
+                    self.tier.wait_claim_change(id);
+                    continue;
                 }
                 let file = st.file.clone().ok_or(Error::NotFound)?;
                 (file, st.id, st.layer == Layer::L2)

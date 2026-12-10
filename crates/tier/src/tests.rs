@@ -45,6 +45,8 @@ struct Shared {
     fail_write_at: Mutex<Option<u64>>,
     /// The next read at exactly this offset fails (once), after the gate.
     fail_read_at: Mutex<Option<u64>>,
+    /// `space` fails while set.
+    fail_space: AtomicBool,
 }
 
 type WriteHook = Box<dyn Fn(BlobId) + Send + Sync>;
@@ -76,6 +78,7 @@ impl MemStore {
                 fail_writes: AtomicBool::new(false),
                 fail_write_at: Mutex::new(None),
                 fail_read_at: Mutex::new(None),
+                fail_space: AtomicBool::new(false),
             }),
         })
     }
@@ -230,6 +233,9 @@ impl BlobStore for MemStore {
         Ok(self.has(id))
     }
     fn space(&self) -> Result<Space> {
+        if self.s.fail_space.load(Ordering::SeqCst) {
+            return Err(Error::Other("injected space failure".into()));
+        }
         // Temporary blobs take space too, like files in a real `tmp/`.
         let committed = lock(&self.s.committed);
         let tmp = lock(&self.s.tmp);
@@ -1801,17 +1807,25 @@ fn eviction_goes_on_with_a_reader_inside_the_window() {
     let h = Arc::clone(&held);
     set_layers_hook(&e, move |tier, _, u, phase| {
         if phase == Phase::After && u == L1_OFF {
-            // Sees in_l1 = false and reads from L2.
-            let r = tier.open_ino(2, false).expect("open");
-            assert_eq!(read_all(&r, 16), b"cached");
-            lock(&h).push(r);
+            // On another thread (this one is the evictor's): the reader
+            // sees in_l1 = false, waits for the eviction to end and then
+            // reads from L2.
+            let tier = Arc::clone(tier);
+            let h = Arc::clone(&h);
+            lock(&h).push(std::thread::spawn(move || {
+                let r = tier.open_ino(2, false).expect("open");
+                assert_eq!(read_all(&r, 16), b"cached");
+                r
+            }));
+            std::thread::sleep(Duration::from_millis(20));
         }
         Ok(())
     });
     assert_eq!(e.tier.evict_pass().expect("evict"), 1);
     assert!(!e.meta.state(A).in_l1, "flip stays");
     assert!(!e.l1.has(A), "L1 copy deleted");
-    let r = lock(&held).pop().expect("reader");
+    let t = lock(&held).pop().expect("reader thread");
+    let r = t.join().expect("join");
     assert_eq!(read_all(&r, 16), b"cached");
     assert_eq!(lock(&r.state.st).layer, Layer::L2);
 }
@@ -3473,4 +3487,161 @@ fn a_committed_fetch_clears_the_episodes() {
     assert!(lock(&e.tier.episodes).contains(A));
     e.tier.ensure_l1(A).expect("fetch");
     assert!(!lock(&e.tier.episodes).contains(A));
+}
+
+#[test]
+fn reader_waits_out_an_eviction_undone_for_a_closed_writer() {
+    let e = evict_env();
+    let r = Arc::new(e.tier.open_ino(2, false).expect("open reader"));
+    assert_eq!(read_all(&r, 16), b"cached");
+    let read = Arc::new(Mutex::new(None));
+    let (rslot, r2) = (Arc::clone(&read), Arc::clone(&r));
+    set_layers_hook(&e, move |tier, _, u, phase| {
+        if phase == Phase::Before && u == L1_OFF {
+            // Opens, writes and closes before the flip: no writer is open
+            // when the reader comes, but the eviction will be undone.
+            let w = tier.open_ino(2, true).expect("open writer");
+            w.write_at(b"NEW", 0).expect("write");
+            drop(w);
+        }
+        if phase == Phase::Before && u == L1_BACK {
+            let r = Arc::clone(&r2);
+            *lock(&rslot) = Some(std::thread::spawn(move || read_all(&r, 16)));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    });
+    assert_eq!(e.tier.evict_pass().expect("evict"), 0);
+    let t = lock(&read).take().expect("reader thread");
+    assert_eq!(t.join().expect("join"), b"NEWhed", "no stale L2 bytes");
+}
+
+#[test]
+fn reader_on_l2_with_a_stale_generation_waits_out_the_eviction() {
+    let e = env();
+    e.l1.put(A, b"cached");
+    e.l2.put(A, b"cached");
+    e.meta.add_blob(A, 6, true, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    // A reader by blob id (its own state) moves to L2 by an eviction.
+    let r = Arc::new(e.tier.open(A, false).expect("open reader"));
+    assert_eq!(read_all(&r, 16), b"cached");
+    let claim = e.tier.try_claim(A).expect("claim");
+    assert!(e.tier.evict_one(&claim).expect("evict"));
+    drop(claim);
+    assert_eq!(read_all(&r, 16), b"cached");
+    assert_eq!(lock(&r.state.st).layer, Layer::L2);
+    // The blob comes back to L1; the reader has not looked since.
+    e.tier.ensure_l1(A).expect("refetch");
+    let writer = Arc::new(Mutex::new(None));
+    let read = Arc::new(Mutex::new(None));
+    let (wslot, rslot, r2) = (Arc::clone(&writer), Arc::clone(&read), Arc::clone(&r));
+    set_layers_hook(&e, move |tier, _, u, phase| {
+        if phase == Phase::Before && u == L1_OFF {
+            let w = tier.open_ino(2, true).expect("open writer");
+            w.write_at(b"NEW", 0).expect("write");
+            *lock(&wslot) = Some(w);
+        }
+        if phase == Phase::Before && u == L1_BACK {
+            let r = Arc::clone(&r2);
+            *lock(&rslot) = Some(std::thread::spawn(move || read_all(&r, 16)));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    });
+    let claim = e.tier.try_claim(A).expect("claim");
+    assert!(!e.tier.evict_one(&claim).expect("evict"), "undone");
+    drop(claim);
+    let t = lock(&read).take().expect("reader thread");
+    assert_eq!(t.join().expect("join"), b"NEWhed", "no stale L2 bytes");
+    drop(lock(&writer).take());
+}
+
+#[test]
+fn copy_on_write_in_flight_counts_against_a_fetch_admission() {
+    // 8 MiB shared blob in L1 and 10 MiB free, min_free 1 MiB: a copy on
+    // write of it and a fetch of another 8 MiB blob cannot both fit.
+    let mut c = cfg();
+    c.max_fetch_fraction = 1.0;
+    c.min_free = MIB;
+    c.target_free = MIB;
+    let (e, m) = metrics_env_with(c, 18 * MIB);
+    let a = pat(8 * MIB);
+    e.l1.put(A, &a);
+    e.meta.add_blob(A, 8 * MIB, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Pinned);
+    e.meta.add_inode(3, A, Policy::Pinned);
+    let b = pat(8 * MIB);
+    e.l2.put(B, &b);
+    e.meta.add_blob(B, 8 * MIB, false, true, false, 0);
+    e.meta.add_inode(4, B, Policy::Tiered);
+    let hb = e.tier.open_ino(4, false).expect("open B");
+    // The copy on write stops in its first read of A.
+    let (started, resume) = e.l1.arm_gate(A);
+    let tier = Arc::clone(&e.tier);
+    let t = std::thread::spawn(move || {
+        let w = tier.open_ino(2, true).expect("open A");
+        w.write_at(b"x", 0)
+    });
+    started.recv().expect("copy on write running");
+    assert_eq!(e.tier.cow_inflight.load(Ordering::SeqCst), 8 * MIB);
+    assert_eq!(read_off(&hb, 0, 4096), &b[..4096]);
+    assert!(admissions(&m, "denied_space", 1));
+    assert!(e.tier.current_fetch(B).is_none());
+    resume.send(()).expect("resume");
+    t.join().expect("join").expect("write");
+    assert_eq!(e.tier.cow_inflight.load(Ordering::SeqCst), 0);
+    assert_ne!(e.meta.blob_of(2).expect("blob"), A, "copied");
+}
+
+#[test]
+fn copy_on_write_in_flight_is_taken_back_on_failure() {
+    let e = env();
+    e.l1.put(A, b"shared");
+    e.meta.add_blob(A, 6, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    e.meta.add_inode(3, A, Policy::Tiered);
+    e.meta.fail_replace.store(true, Ordering::SeqCst);
+    let w = e.tier.open_ino(2, true).expect("open");
+    assert!(w.write_at(b"S", 0).is_err());
+    assert_eq!(e.tier.cow_inflight.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn admission_holds_back_after_a_busy_claim() {
+    let (e, m, data) = admit_env(admit_cfg(), 1 << 40);
+    let h = e.tier.open_ino(2, false).expect("open");
+    // Another job (say a delete in its first steps) holds the claim when
+    // the read admits the blob.
+    let claim = e.tier.try_claim(A).expect("claim");
+    assert_eq!(read_off(&h, 0, 400_000), &data[..400_000]);
+    drop(claim);
+    assert!(admissions(&m, "bytes", 0));
+    // Held back for one gap: the next reads do not try again.
+    assert_eq!(read_off(&h, 0, 400_000), &data[..400_000]);
+    assert!(not_fetched(&e, A));
+    // A second episode admits it now.
+    advance_episode_clock(&e.tier, GAP + GAP / 2);
+    assert_eq!(read_off(&h, 0, 400_000), &data[..400_000]);
+    assert!(admissions(&m, "episodes", 1));
+    assert!(e.tier.current_fetch(A).is_some() || e.meta.state(A).in_l1);
+}
+
+#[test]
+fn admission_holds_back_after_a_failed_space_check() {
+    let (e, m, data) = admit_env(admit_cfg(), 1 << 40);
+    let h = e.tier.open_ino(2, false).expect("open");
+    e.l1.s.fail_space.store(true, Ordering::SeqCst);
+    assert_eq!(read_off(&h, 0, 400_000), &data[..400_000]);
+    e.l1.s.fail_space.store(false, Ordering::SeqCst);
+    assert!(not_fetched(&e, A));
+    for r in ["bytes", "denied_space", "denied_size"] {
+        assert!(admissions(&m, r, 0), "{r}");
+    }
+    assert_eq!(read_off(&h, 0, 400_000), &data[..400_000]);
+    assert!(not_fetched(&e, A), "held back");
+    // A second episode admits it now.
+    advance_episode_clock(&e.tier, GAP + GAP / 2);
+    assert_eq!(read_off(&h, 0, 400_000), &data[..400_000]);
+    assert!(admissions(&m, "episodes", 1));
 }
