@@ -157,9 +157,16 @@ counter with the value it saw when it opened the L1 file, one atomic load
 per read. When the value changed, it drops the L1 file and reads from L2,
 or from a new L1 copy if the blob was fetched back meanwhile. Idle handles
 drop the file at once, so the space comes back without waiting for them.
-A reader cannot see wrong data across the switch: a clean blob without a
-writer has the same bytes in both layers, and a read still in flight on the
-deleted file reads the old file, which stays intact until it is closed.
+A clean blob without a writer has the same bytes in both layers, and a read
+still in flight on the deleted file reads the old file, which stays intact
+until it is closed. The exception is a writer that opens the file inside the
+eviction window and writes to the L1 copy before the evictor marks it out of
+L1: the evictor then undoes the eviction, but until it does, L2 holds older
+bytes. So while the evictor holds the blob, a reader that finds it out of L1
+waits for the evictor to finish instead of reading L2, and then reads from
+whichever layer has the blob. A handle that stays on L2 while the file is
+fetched back, rewritten and uploaded again opens the new L2 copy on its next
+read.
 
 Eviction works on whole blobs. A large file is evicted or fetched as a
 whole.

@@ -184,7 +184,16 @@
 //! again. If the claim ends between the layer check and the claim check,
 //! either the eviction completed (then no write slipped in) or its undo
 //! bumped `fetch_gen`, so the reader moves to L1. The wait has no time
-//! limit while `undo_layers` retries a failing metadata store.
+//! limit while `undo_layers` retries a failing metadata store. When that
+//! eviction runs inside `make_room` (for an admission, `ensure_l1`, copy on
+//! write) or `reserve`, `reserving` stays held as well, so every other
+//! admission, reservation and write-side fetch waits too, not only the
+//! readers of that blob.
+//!
+//! A state that stays on L2 keeps the `last_write` its L2 file was opened
+//! at. If the blob is fetched back (which bumps `fetch_gen`), written,
+//! uploaded as a new L2 object and evicted again, `maybe_switch_to_l1`
+//! sees a different `last_write` and opens the current L2 object.
 //!
 //! A writer that registers after step 3 sees the bump or `in_l1 = false`
 //! and fetches the blob into a new L1 file; the readers of its inode share
@@ -377,6 +386,11 @@ struct FileState {
     /// its value before the file was opened. A changed value means the
     /// blob was evicted, and the state drops the file before its next use.
     evict_watch: Option<EvictWatch>,
+    /// Set together with an L2 `file`: the blob's `last_write` when the
+    /// file was opened. A different value later means the blob was written
+    /// (in L1) and uploaded again since, as a new L2 object: the open file
+    /// may still be the old one.
+    l2_last_write: Option<SystemTime>,
     /// Handles attached to this state, and how many of them write.
     handles: u32,
     writers: u32,
@@ -394,6 +408,7 @@ impl FileState {
             cow_running: false,
             l2_seen_gen: 0,
             evict_watch: None,
+            l2_last_write: None,
             handles: 0,
             writers: 0,
         }
@@ -1742,6 +1757,27 @@ impl Tier {
         if !bs.in_l1 && self.non_fetch_claim_held(st.id) {
             return false;
         }
+        if !bs.in_l1 && st.l2_last_write != Some(bs.last_write) {
+            // Written in L1 since this state opened its L2 file (the blob
+            // was fetched back, which bumped `fetch_gen`), uploaded and
+            // evicted again: the upload replaced the L2 object, and the
+            // open file may still be the old one. Open the current one.
+            let Some(l2) = self.l2.as_ref() else {
+                return true;
+            };
+            match l2.open(st.id, false) {
+                Ok(f) => {
+                    debug!("tier: handle of {} reopened its L2 copy", st.id);
+                    st.file = Some(Arc::from(f));
+                    st.l2_last_write = Some(bs.last_write);
+                }
+                Err(e) => {
+                    // Keep the generation stale, so the next read retries.
+                    warn!("tier: cannot reopen L2 copy of {}: {e}", st.id);
+                    return true;
+                }
+            }
+        }
         st.l2_seen_gen = gen;
         if bs.in_l1 {
             match self.open_l1(st.id, false, bs.size) {
@@ -2048,6 +2084,9 @@ impl Tier {
     /// The wait has no time limit: while `undo_layers` retries a failing
     /// metadata store, the eviction keeps its claim and these readers wait
     /// with it (until the undo succeeds, or shutdown hands it to `repair`).
+    /// If that eviction runs inside `make_room` or `reserve`, `reserving`
+    /// is held too, so all admissions, reservations and write-side fetches
+    /// wait as well.
     fn non_fetch_claim_held(&self, id: BlobId) -> bool {
         lock(&self.busy)
             .get(&id)
@@ -3207,6 +3246,7 @@ impl Handle {
                 st.layer = Layer::L2;
                 st.writable = false;
                 st.evict_watch = None;
+                st.l2_last_write = Some(bs.last_write);
                 st.l2_seen_gen = gen;
             }
             return Ok(st);

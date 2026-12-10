@@ -47,6 +47,8 @@ struct Shared {
     fail_read_at: Mutex<Option<u64>>,
     /// `space` fails while set.
     fail_space: AtomicBool,
+    /// Runs at the start of every `space` while set.
+    on_space: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 type WriteHook = Box<dyn Fn(BlobId) + Send + Sync>;
@@ -79,6 +81,7 @@ impl MemStore {
                 fail_write_at: Mutex::new(None),
                 fail_read_at: Mutex::new(None),
                 fail_space: AtomicBool::new(false),
+                on_space: Mutex::new(None),
             }),
         })
     }
@@ -233,6 +236,10 @@ impl BlobStore for MemStore {
         Ok(self.has(id))
     }
     fn space(&self) -> Result<Space> {
+        let hook = lock(&self.s.on_space).clone();
+        if let Some(h) = hook {
+            h();
+        }
         if self.s.fail_space.load(Ordering::SeqCst) {
             return Err(Error::Other("injected space failure".into()));
         }
@@ -304,6 +311,8 @@ struct FakeMeta {
     /// Runs once, after the next `blob()` of this id read the state and
     /// released the fake's lock (the caller gets the state from before).
     after_blob: Mutex<Option<(BlobId, Hook)>>,
+    /// Like `after_blob`, but only on the thread with this name.
+    after_blob_on: Mutex<Option<(BlobId, String, Hook)>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -432,6 +441,17 @@ impl MetaStore for FakeMeta {
             }
         };
         if let Some((_, f)) = hook {
+            f();
+        }
+        let hook = {
+            let mut h = lock(&self.after_blob_on);
+            let here = std::thread::current().name().map(str::to_string);
+            match h.as_ref() {
+                Some((hid, name, _)) if *hid == id && here.as_deref() == Some(name) => h.take(),
+                _ => None,
+            }
+        };
+        if let Some((_, _, f)) = hook {
             f();
         }
         r
@@ -3644,4 +3664,113 @@ fn admission_holds_back_after_a_failed_space_check() {
     advance_episode_clock(&e.tier, GAP + GAP / 2);
     assert_eq!(read_off(&h, 0, 400_000), &data[..400_000]);
     assert!(admissions(&m, "episodes", 1));
+}
+
+#[test]
+fn reader_on_l2_reopens_after_the_blob_was_rewritten_and_uploaded() {
+    let e = env_with(admit_cfg(), true, 1 << 40);
+    e.l1.put(A, b"cached");
+    e.l2.put(A, b"cached");
+    e.meta.add_blob(A, 6, true, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    let evict = |e: &Env| {
+        let claim = e.tier.try_claim(A).expect("claim");
+        assert!(e.tier.evict_one(&claim).expect("evict"));
+    };
+    // A reader by blob id moves to L2 with the old L2 object open.
+    let r = e.tier.open(A, false).expect("open");
+    assert_eq!(read_all(&r, 16), b"cached");
+    evict(&e);
+    assert_eq!(read_all(&r, 16), b"cached");
+    assert_eq!(lock(&r.state.st).layer, Layer::L2);
+    // Fetched back by a writer, changed, uploaded (a new L2 object) and
+    // evicted again.
+    let w = e.tier.open_ino(2, true).expect("open writer");
+    w.write_at(b"NEW", 0).expect("write");
+    drop(w);
+    assert_eq!(e.tier.upload_pass().expect("upload"), 1);
+    evict(&e);
+    let fresh = e.tier.open(A, false).expect("open");
+    assert_eq!(read_all(&fresh, 16), b"NEWhed");
+    assert_eq!(read_all(&r, 16), b"NEWhed", "no pre-upload bytes");
+}
+
+#[test]
+fn reader_in_the_window_of_an_undone_eviction_moves_to_l1() {
+    let e = evict_env();
+    let reader = Arc::new(Mutex::new(None));
+    let (rslot, meta) = (Arc::clone(&reader), Arc::clone(&e.meta));
+    set_layers_hook(&e, move |tier, _, u, phase| {
+        if phase == Phase::Before && u == L1_OFF {
+            // Written and closed before the flip: the eviction is undone.
+            let w = tier.open_ino(2, true).expect("open writer");
+            w.write_at(b"NEW", 0).expect("write");
+            drop(w);
+        }
+        if phase == Phase::After && u == L1_OFF {
+            // A new reader reads in_l1 = false and stays in `blob()` until
+            // the eviction (and its undo) released the claim.
+            let weak = Arc::downgrade(tier);
+            *lock(&meta.after_blob_on) = Some((
+                A,
+                "late-reader".into(),
+                Box::new(move || {
+                    let tier = weak.upgrade().expect("tier");
+                    wait_until("eviction ends", || !tier.non_fetch_claim_held(A));
+                }),
+            ));
+            let t = Arc::clone(tier);
+            let j = std::thread::Builder::new()
+                .name("late-reader".into())
+                .spawn(move || {
+                    let r = t.open(A, false).expect("open");
+                    read_all(&r, 16)
+                })
+                .expect("spawn");
+            *lock(&rslot) = Some(j);
+            wait_until("reader in blob()", || lock(&meta.after_blob_on).is_none());
+        }
+        Ok(())
+    });
+    assert_eq!(e.tier.evict_pass().expect("evict"), 0);
+    let j = lock(&reader).take().expect("reader");
+    assert_eq!(j.join().expect("join"), b"NEWhed", "reader moved to L1");
+}
+
+#[test]
+fn concurrent_admissions_cannot_share_free_bytes() {
+    let mut c = cfg();
+    c.max_fetch_fraction = 1.0;
+    let (e, m) = metrics_env_with(c, 3 * MIB);
+    for (id, ino) in [(A, 2), (B, 3)] {
+        e.l2.put(id, &pat(2 * MIB));
+        e.meta.add_blob(id, 2 * MIB, false, true, false, 0);
+        e.meta.add_inode(ino, id, Policy::Tiered);
+    }
+    let ha = e.tier.open_ino(2, false).expect("open A");
+    let hb = e.tier.open_ino(3, false).expect("open B");
+    // A's admission stops in its second look at the space: the one in
+    // `fits`, after it counted the running fetches (the first is the size
+    // check). Every other call passes.
+    let (in_tx, in_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    let (in_tx, resume_rx) = (Mutex::new(in_tx), Mutex::new(resume_rx));
+    let calls = AtomicUsize::new(0);
+    *lock(&e.l1.s.on_space) = Some(Arc::new(move || {
+        if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+            lock(&in_tx).send(()).ok();
+            lock(&resume_rx).recv().ok();
+        }
+    }));
+    let ta = std::thread::spawn(move || read_off(&ha, 0, 4096));
+    in_rx.recv().expect("A in its space check");
+    // B's admission runs meanwhile (or waits for A's, with `reserving`).
+    let tb = std::thread::spawn(move || read_off(&hb, 0, 4096));
+    std::thread::sleep(Duration::from_millis(100));
+    resume_tx.send(()).expect("resume");
+    assert_eq!(ta.join().expect("A"), &pat(4096)[..]);
+    assert_eq!(tb.join().expect("B"), &pat(4096)[..]);
+    // 3 MiB fit one 2 MiB fetch, not two.
+    assert!(admissions(&m, "bytes", 1), "one admitted");
+    assert!(admissions(&m, "denied_space", 1), "one denied");
 }
