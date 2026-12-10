@@ -1,9 +1,10 @@
 //! The tier engine between the FUSE layer and the blob stores.
 //!
 //! [`Tier`] decides which layer serves a read, keeps writes in L1, uploads
-//! quiet dirty blobs from L1 to L2, fetches evicted blobs back into L1, and
-//! evicts clean L1 copies when the L1 filesystem runs low on space. It only
-//! talks to the traits of `tierfs-core`.
+//! quiet dirty blobs from L1 to L2, fetches evicted blobs back into L1 when
+//! they are written or read often enough, and evicts clean L1 copies when
+//! the L1 filesystem runs low on space. It only talks to the traits of
+//! `tierfs-core`.
 //!
 //! Threads: `start` spawns `upload_workers` upload threads, `fetch_workers`
 //! fetch threads and one eviction thread (none of them without L2). The
@@ -17,20 +18,58 @@
 //! (and the shutdown flag) before every 1 MiB chunk and then gives up with
 //! `NotFound` and aborts its temporary blob.
 //!
+//! # Admission of fetches on reads
+//!
+//! A read of a handle whose blob is not in L1 does not fetch the blob by
+//! itself. Without a fetch in progress, the read is served from L2 by range
+//! (read-through: nothing lands in L1) and recorded in an in-memory map of
+//! read episodes per blob (module `admission`). An episode is a run of reads
+//! with gaps shorter than `episode_gap`; opens and closes are no boundary.
+//! The read admits the blob, and starts the fetch described below before it
+//! is served, when:
+//!
+//! - it starts a second episode within `admit_window` after the end of the
+//!   previous one (`Admission::Episodes`),
+//! - its episode has read more than `admit_bytes`, this read included
+//!   (`Admission::Bytes`), or
+//! - a pinned inode uses the blob (`Admission::Pinned`, checked once per
+//!   episode; the FUSE layer's pin thread fetches such blobs anyway).
+//!
+//! An admitted blob is still denied if it is larger than
+//! `max_fetch_fraction` of the L1 filesystem (`DeniedSize`, not for pinned
+//! blobs), or if it does not fit into the effective free space (free minus
+//! outstanding reservations minus the bytes running fetches still copy)
+//! without dropping below `min_free`, even after an eviction pass
+//! (`DeniedSpace`, see `make_room`). A denied blob is not checked again for
+//! `episode_gap`. The space check and the start of the fetch run under
+//! `reserving`, so two admissions (or an admission and a reservation)
+//! cannot count on the same free bytes. An admitted blob leaves the map.
+//!
+//! The map holds at most `EPISODE_CAPACITY` blobs and drops the least
+//! recently read one when it is full. Only the L2 read path touches it:
+//! reads from L1 and reads through a fetch do not. The engine looks up the
+//! blob (size, pinning, rule label) once per episode, not per read.
+//!
+//! Writes (`ensure_l1`) skip the admission rule but not the space check: a
+//! blob that does not fit fails with `Error::NoSpace` instead of filling
+//! L1. Only an admitted read and `ensure_l1` start a fetch; the fetch
+//! workers only run fetches that exist.
+//!
 //! # Fetches and the shared temporary blob
 //!
 //! A fetch of a blob from L2 into L1 is an object of its own (`Fetch`) that
 //! owns the blob's claim from its start to its end, not a thread. It holds
 //! the L1 temporary blob and a fetched-ranges record with one bit per 64 KiB
 //! chunk (`FETCH_CHUNK`, the chunk size of the encrypted store). A read of a
-//! handle whose blob is not in L1 starts the fetch if there is none (it
-//! claims the blob and creates the temporary blob) and reads through it: it
+//! handle whose blob is not in L1 reads through the fetch if there is one
+//! (or if the read just admitted the blob and started it): it
 //! copies the chunks of its range that are missing from L2 into the
 //! temporary blob, waits for chunks another thread is copying, and serves
 //! the range from the temporary blob. A fetch worker (or `ensure_l1`, which
 //! joins a fetch in progress) runs the sequential pass, which skips present
 //! chunks and waits for in-flight ones at the end. A chunk is copied by one
-//! thread only, so every byte crosses L2 once, and concurrent readers share
+//! thread only, so within a fetch every byte crosses L2 once (read-through
+//! reads before the admission come on top), and concurrent readers share
 //! one temporary blob and one fetch.
 //!
 //! - Commit: only when every chunk is present and no reader is inside the
@@ -51,21 +90,26 @@
 //!   fetch which failed for another reason than a delete tries once more
 //!   with a fetch of its own.
 //! - Eviction never meets a fetch: the blob is not in L1 and the fetch holds
-//!   the claim.
+//!   the claim. A fetch of a blob that was evicted under open handles makes
+//!   those handles switch back to L1 like any other L2 handle.
 //! - Repair: a fetch does not start while a repair of the blob is pending.
 //! - Writes still call `ensure_l1` first, which waits for (or runs) the
 //!   fetch, so nothing writes into a temporary blob.
+//! - Space: the bytes a fetch still has to copy (its missing chunks) count
+//!   as used in the space check of every new fetch (`fetch_outstanding`).
 //!
 //! Lock order for fetches: `busy` may be followed only by a fetch's `st`
 //! (`take_run` in `claim_cancel`); it is dropped before a fetch is
 //! discarded. A fetch's own `st` and `temp` mutexes are leaves. No state
 //! lock is held while reading through a fetch.
 //!
-//! Open handles are counted per blob id. Eviction skips blobs with any open
-//! handle and upload skips blobs with an open write handle. Both work
-//! optimistically: they change the layer flags, then check the counts again
-//! and undo the change if a handle registered in between (upload also undoes
-//! on any doubt, such as a failing check). An undo is retried with backoff
+//! Open handles are counted per blob id. Eviction and upload skip blobs with
+//! an open write handle; read handles stop neither (see "Eviction of open
+//! blobs" below). Both work optimistically: they change the layer flags,
+//! then check the counts again and undo the change if a writer registered
+//! in between (both also undo on any doubt, such as a failing check, and
+//! eviction also when the blob was written meanwhile). An undo is retried
+//! with backoff
 //! until it succeeds; if shutdown comes first, it goes to the in-memory
 //! `repair` map, which fetch, open, upload and eviction apply first (and
 //! eviction skips a blob whose repair still fails). The counts lock is never
@@ -80,11 +124,57 @@
 //! other writers of that state wait on its condvar and then check again, so
 //! the blob is copied once.
 //!
-//! Lock order: `reserving` first (held by `reserve` across its eviction
-//! pass, so it comes before everything that pass takes); then `files`
-//! before state locks; two state locks only in `share`, in inode order; a
-//! state lock may be followed by `counts` or `busy`. `outstanding` is a
-//! leaf: nothing else is locked while it is held.
+//! Lock order: `reserving` first (held by `reserve`, by the admission of a
+//! fetch and by `ensure_l1` across the space check, the eviction pass and
+//! the start of the fetch, so it comes before everything those take); then
+//! `files` before state locks; two state locks only in `share`, in inode
+//! order; a state lock may be followed by `counts` or `busy`.
+//! `outstanding` and `episodes` are leaves: nothing else is locked while
+//! they are held. Nobody holds a state lock while taking `reserving`: reads
+//! and `ensure_l1` run the admission and the space check after dropping it.
+//! The evictor holds a claim and only tries state locks (`drop_l1_files`),
+//! since a state lock holder may wait for that claim.
+//!
+//! # Eviction of open blobs
+//!
+//! A clean, uploaded, unpinned blob is evicted even while read handles are
+//! open; an open writer keeps it in L1. The steps of `evict_one`:
+//!
+//! 1. Flip `in_l1` to false in the metadata.
+//! 2. Bump the blob's eviction counter (`OpenCount::evicted`, shared with
+//!    the states that read the blob from L1).
+//! 3. Check for writers again, and re-read the blob: if a writer registered,
+//!    or the blob became dirty, changed `last_write` or got pinned, undo the
+//!    flip (and bump `fetch_gen`, so readers that moved to L2 in the window
+//!    come back). Any doubt counts as a change.
+//! 4. Drop the reservation, report the eviction, drop the L1 file of every
+//!    idle inode state of the blob (`drop_l1_files`), and delete the L1
+//!    blob at once.
+//!
+//! A state that opens an L1 file first takes its eviction watch (the
+//! counter and its value), then reads `in_l1`, then opens the file. Before
+//! every use of the file (`Handle::ready`, so every read and write) it
+//! compares the counter with the value it saw: one atomic load. On a
+//! change it drops the file and opens the blob again from its current
+//! layer: L2, or the new L1 file if the blob was fetched back meanwhile. So
+//! no handle reads a deleted L1 file after its next access, and none keeps
+//! an old L1 file after a refetch whose new file a writer then changes.
+//! An eviction before the watch was taken shows in `in_l1`; one after it
+//! bumps the counter. A file deleted between the check and the open makes
+//! the open fail with `NotFound`, and the state checks again.
+//!
+//! Readers never see wrong data across the switch: the blob is clean and
+//! has no writer, so L1 and L2 hold the same bytes, and a read already in
+//! flight on the deleted file still reads them (the file stays readable
+//! until its last descriptor is closed). A writer that registers after
+//! step 3 sees the bump or `in_l1 = false` and fetches the blob into a new
+//! L1 file; the readers of its inode share its state and follow it.
+//!
+//! Space: on Linux filesystems the space of the deleted file comes back
+//! when its last descriptor is closed. Idle inode states lose their file in
+//! step 4; a state that was locked then (it is in use, so it reads again)
+//! and a handle opened by blob id (in no map) drop it at their next access
+//! or on release. `tierfs_evict_open_blobs_total` counts these evictions.
 //!
 //! # Reservations and the evictor
 //!
@@ -121,13 +211,17 @@
 //! # Metrics
 //!
 //! With [`Tier::with_metrics`], the engine reports reads (by layer, with
-//! coverage), fetches, uploads, evictions (with the idle time from the
-//! blob's `last_access`), L1 residency and deletions to a
+//! coverage), fetches, fetch admissions (by reason), uploads, evictions
+//! (with the idle time from the blob's `last_access`, and separately those
+//! with open handles), L1 residency and deletions to a
 //! `tierfs_metrics::Metrics`. A read served from the temporary blob of a
-//! fetch counts as an L1 read. The `rule` label of a blob is resolved from
-//! `MetaStore::blob_paths` when its tracking entry starts (creation, fetch)
-//! and again before an upload or eviction is reported, so those count under
-//! the file's current location. It is never resolved per read. An eviction is reported once `in_l1 = false`
+//! fetch counts as an L1 read. A read-through from L2 without a fetch has no
+//! coverage entry; it is counted with the rule label the episode map looked
+//! up at the start of the episode. The `rule` label of a blob is resolved from
+//! `MetaStore::blob_paths` when its tracking entry starts (creation, fetch),
+//! once per read episode of a blob read from L2, and again before an upload
+//! or eviction is reported, so those count under the file's current
+//! location. It is never resolved per read. An eviction is reported once `in_l1 = false`
 //! sticks, even if the L1 delete fails and is retried later: from then on
 //! reads go to L2 and the coverage of the L1 copy is final. Only the space
 //! comes back late.
@@ -142,7 +236,11 @@ use log::{debug, error, info, warn};
 use tierfs_core::{
     BlobFile, BlobId, BlobStore, Error, Ino, Layer, LayerUpdate, MetaStore, Released, Result,
 };
-use tierfs_metrics::{Metrics, RuleLabel};
+use tierfs_metrics::{Admission, Metrics, RuleLabel};
+
+mod admission;
+
+use admission::{AdmitRule, BlobInfo, Episodes, Note, Reason};
 
 /// Buffer size for whole-blob copies (upload, fetch, copy on write).
 const COPY_BUF: usize = 1 << 20;
@@ -161,6 +259,9 @@ const RESERVATION_TTL: Duration = Duration::from_secs(2);
 /// How many blobs `update_gauges` and the evictable-bytes check of
 /// `reserve` look at most.
 const GAUGE_DIRTY_LIMIT: usize = 100_000;
+/// Most blobs whose read episodes the engine remembers (see `admission`).
+/// An entry costs about 100 bytes.
+const EPISODE_CAPACITY: usize = 100_000;
 
 /// Tuning of the tier engine. Sizes in bytes.
 #[derive(Clone, Debug)]
@@ -174,6 +275,16 @@ pub struct TierConfig {
     pub upload_workers: usize,
     pub fetch_workers: usize,
     pub evict_interval: Duration,
+    /// Reads of one blob with gaps shorter than this form one episode.
+    pub episode_gap: Duration,
+    /// A read of a blob not in L1 starts a whole-blob fetch when a second
+    /// episode starts within this time after the end of the previous one.
+    pub admit_window: Duration,
+    /// ... or when one episode has read more than this many bytes.
+    pub admit_bytes: u64,
+    /// A read never starts a fetch of a blob larger than this fraction of
+    /// the L1 filesystem's total size (0 < fraction <= 1).
+    pub max_fetch_fraction: f64,
 }
 
 /// Number of open handles of one blob.
@@ -181,7 +292,15 @@ pub struct TierConfig {
 struct OpenCount {
     handles: u32,
     writers: u32,
+    /// Bumped by every eviction of the blob while handles are open. A state
+    /// that reads an L1 file of the blob compares it with the value it saw
+    /// before it opened the file (`FileState::evict_watch`).
+    evicted: Arc<AtomicU64>,
 }
+
+/// What a state that reads an L1 file watches: the eviction counter of its
+/// blob and the value it had before the file was opened.
+type EvictWatch = (Arc<AtomicU64>, u64);
 
 #[derive(Default)]
 struct Counts {
@@ -233,6 +352,10 @@ struct FileState {
     /// `Tier::fetch_gen` when this state last checked whether its L2 blob
     /// arrived in L1.
     l2_seen_gen: u64,
+    /// Set together with an L1 `file`: the eviction counter of the blob and
+    /// its value before the file was opened. A changed value means the
+    /// blob was evicted, and the state drops the file before its next use.
+    evict_watch: Option<EvictWatch>,
     /// Handles attached to this state, and how many of them write.
     handles: u32,
     writers: u32,
@@ -249,6 +372,7 @@ impl FileState {
             gen: 0,
             cow_running: false,
             l2_seen_gen: 0,
+            evict_watch: None,
             handles: 0,
             writers: 0,
         }
@@ -260,7 +384,35 @@ impl FileState {
         self.layer = Layer::L1;
         self.writable = false;
         self.dirty_marked = false;
+        self.evict_watch = None;
         self.gen += 1;
+    }
+
+    /// True if `file` is an L1 file of a blob that was evicted since it was
+    /// opened. One atomic load: this runs on every read.
+    fn l1_evicted(&self) -> bool {
+        self.layer == Layer::L1
+            && self
+                .evict_watch
+                .as_ref()
+                .is_some_and(|(c, seen)| c.load(Ordering::SeqCst) != *seen)
+    }
+
+    /// Drops an L1 file without touching the rest of the state, so the
+    /// next access opens the blob again from its current layer.
+    fn drop_l1_file(&mut self) {
+        self.file = None;
+        self.writable = false;
+        self.evict_watch = None;
+    }
+
+    /// Uses `file`, an L1 file of the state's blob, with the eviction watch
+    /// taken before the layer check that chose L1.
+    fn set_l1_file(&mut self, file: Arc<dyn BlobFile>, writable: bool, watch: EvictWatch) {
+        self.file = Some(file);
+        self.layer = Layer::L1;
+        self.writable = writable;
+        self.evict_watch = Some(watch);
     }
 }
 
@@ -308,6 +460,9 @@ pub struct Tier {
     /// Bumped after every completed fetch into L1. Lets handles reading
     /// from L2 skip the metadata check until something was fetched.
     fetch_gen: AtomicU64,
+    /// Read episodes of blobs read from L2, for the admission of
+    /// whole-blob fetches. A leaf lock, only taken on the L2 read path.
+    episodes: Mutex<Episodes>,
     metrics: Option<Arc<Metrics>>,
     outstanding: Mutex<Outstanding>,
     /// Serializes `reserve`, so two reservations cannot both pass the space
@@ -778,6 +933,29 @@ struct BusyEntry {
     starting: bool,
 }
 
+/// What `Tier::admit_read` decided.
+enum Admit {
+    /// The fetch to read through: admitted now, or started by another
+    /// thread meanwhile.
+    Fetch(Arc<Fetch>),
+    /// L1 has the blob now.
+    InL1,
+    /// No fetch: read L2 directly. Carries the rule label of the blob for
+    /// the read metrics (`None` without metrics).
+    No(Option<RuleLabel>),
+}
+
+/// A read served on the L2 path of a handle.
+struct L2Read {
+    n: usize,
+    /// The layer that served it (L1 for a read from a fetch's temporary
+    /// blob).
+    layer: Layer,
+    /// The rule label for the read metrics of a read the coverage tracker
+    /// does not cover (a direct L2 read without a fetch).
+    rule: Option<RuleLabel>,
+}
+
 /// What `Tier::fetch_or_start` found.
 enum Started {
     Fetch(Arc<Fetch>),
@@ -840,6 +1018,14 @@ impl Tier {
         cfg: TierConfig,
         metrics: Option<Arc<Metrics>>,
     ) -> Arc<Self> {
+        let episodes = Mutex::new(Episodes::new(
+            AdmitRule {
+                episode_gap: cfg.episode_gap,
+                admit_window: cfg.admit_window,
+                admit_bytes: cfg.admit_bytes,
+            },
+            EPISODE_CAPACITY,
+        ));
         Arc::new_cyclic(|this| Tier {
             this: this.clone(),
             meta,
@@ -855,6 +1041,7 @@ impl Tier {
             evict_retry: Mutex::new(HashSet::new()),
             repair: Mutex::new(HashMap::new()),
             fetch_gen: AtomicU64::new(0),
+            episodes,
             metrics,
             outstanding: Mutex::new(Outstanding::default()),
             reserving: Mutex::new(()),
@@ -1080,6 +1267,12 @@ impl Tier {
     /// If readers started a fetch of the blob already, this joins it: it
     /// runs the fetch's sequential pass if no thread does yet (skipping the
     /// chunks the readers copied), or waits for it to end.
+    ///
+    /// A new fetch skips the admission rule of reads, but not the space
+    /// check: if the blob does not fit into the effective free space (free
+    /// minus outstanding reservations minus what running fetches still
+    /// copy) without dropping below `min_free`, it runs an eviction pass,
+    /// and fails with `Error::NoSpace` if the blob still does not fit.
     pub fn ensure_l1(&self, id: BlobId) -> Result<()> {
         if !self.repair_one(id) {
             // A pending in_l1 = true repair means L1 may hold newer data than
@@ -1096,7 +1289,7 @@ impl Tier {
         }
         let mut retried = false;
         loop {
-            let (r, joined) = match self.fetch_or_start(id, true)? {
+            let (r, joined) = match self.start_for_write(id)? {
                 // Ours, but a reader's failure counts as someone else's.
                 Started::Fetch(f) if f.take_run() => {
                     let r = self.run_fetch(&f);
@@ -1297,8 +1490,9 @@ impl Tier {
         total
     }
 
-    /// Bytes eviction could free now: eviction candidates without open
-    /// handles (at most `GAUGE_DIRTY_LIMIT` candidates are looked at).
+    /// Bytes eviction could free now: eviction candidates without an open
+    /// writer (at most `GAUGE_DIRTY_LIMIT` candidates are looked at). Read
+    /// handles do not keep a blob in L1.
     fn evictable_bytes(&self) -> Result<u64> {
         if self.l2.is_none() {
             return Ok(0);
@@ -1307,7 +1501,7 @@ impl Tier {
             .meta
             .eviction_candidates(GAUGE_DIRTY_LIMIT)?
             .iter()
-            .filter(|c| self.open_count(c.id).handles == 0)
+            .filter(|c| self.open_count(c.id).writers == 0)
             .map(|c| c.size)
             .sum())
     }
@@ -1409,8 +1603,9 @@ impl Tier {
             st.id
         };
         // From here on, dropping the handle undoes the registration. The
-        // registration comes before any layer check, so eviction cannot drop
-        // the L1 copy under this handle.
+        // registration comes before any layer check: eviction never drops
+        // the L1 copy under a writer, and a reader takes its eviction watch
+        // after registering, so it notices an eviction of its L1 copy.
         let handle = Handle {
             tier,
             state,
@@ -1444,11 +1639,17 @@ impl Tier {
 
     /// Opens a blob in L1. A blob of size 0 that metadata places in L1 but L1
     /// does not have yet (a file just made by `MetaStore::create`) is created
-    /// empty on the fly, under the blob's claim.
+    /// empty on the fly, under the blob's claim. `NotFound` if the blob left
+    /// L1 meanwhile (an eviction).
     fn open_l1(&self, id: BlobId, writable: bool, meta_size: u64) -> Result<Arc<dyn BlobFile>> {
         match self.l1.open(id, writable) {
             Err(Error::NotFound) if meta_size == 0 => {
                 let _claim = self.claim_wait(id);
+                // An eviction may have deleted the empty blob after the
+                // caller's layer check: do not create it again then.
+                if !self.meta.blob(id)?.in_l1 {
+                    return Err(Error::NotFound);
+                }
                 self.create_empty_l1(id)?;
                 Ok(Arc::from(self.l1.open(id, writable)?))
             }
@@ -1487,6 +1688,7 @@ impl Tier {
         if st.l2_seen_gen == gen {
             return;
         }
+        let watch = self.evict_watch(st.id);
         let bs = match self.meta.blob(st.id) {
             Ok(bs) => bs,
             Err(e) => {
@@ -1499,9 +1701,10 @@ impl Tier {
             match self.open_l1(st.id, false, bs.size) {
                 Ok(f) => {
                     debug!("tier: handle of {} switched to L1", st.id);
-                    st.file = Some(f);
-                    st.layer = Layer::L1;
+                    st.set_l1_file(f, false, watch);
                 }
+                // Evicted again since the layer check.
+                Err(Error::NotFound) => debug!("tier: L1 copy of {} gone again", st.id),
                 Err(e) => warn!("tier: cannot open L1 copy of {}: {e}", st.id),
             }
         }
@@ -1559,6 +1762,7 @@ impl Tier {
         // that sees it after `replace_blob` finds it open.
         let (h, w) = (st.handles, st.writers);
         self.register(new, h, w);
+        let watch = self.evict_watch(new);
         let released = match self.meta.replace_blob(ino, new, len) {
             Ok(r) => r,
             Err(e) => {
@@ -1575,9 +1779,7 @@ impl Tier {
         orphaned.sort_unstable();
         orphaned.dedup();
         st.id = new;
-        st.file = Some(file);
-        st.layer = Layer::L1;
-        st.writable = true;
+        st.set_l1_file(file, true, watch);
         // replace_blob records the new blob as dirty.
         st.dirty_marked = true;
         st.gen += 1;
@@ -1633,6 +1835,7 @@ impl Tier {
             .map(|e| OpenCount {
                 handles: e.handles,
                 writers: e.writers,
+                evicted: Arc::clone(&e.evicted),
             })
             .unwrap_or_default()
     }
@@ -1753,6 +1956,208 @@ impl Tier {
             }
         };
         self.start_fetch(claim)
+    }
+
+    /// The fetch of `id` in progress, if any.
+    fn current_fetch(&self, id: BlobId) -> Option<Arc<Fetch>> {
+        lock(&self.busy).get(&id).and_then(|e| e.fetch.clone())
+    }
+
+    /// Waits until the claim of `id` is released or turns into a fetch.
+    fn wait_claim_change(&self, id: BlobId) {
+        let mut busy = lock(&self.busy);
+        while busy.get(&id).is_some_and(|e| e.fetch.is_none()) && !self.stopping() {
+            busy = self
+                .busy_cv
+                .wait_timeout(busy, FETCH_WAIT)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    /// The fetch for a writer (`ensure_l1`): joins the fetch in progress,
+    /// or starts one after `make_room`. The space check and the start run
+    /// under `reserving`, so two fetches (or a fetch and a reservation)
+    /// cannot both count on the same free bytes. While another job holds
+    /// the blob's claim (an eviction may still undo its flip), it waits
+    /// outside `reserving` and checks again.
+    fn start_for_write(&self, id: BlobId) -> Result<Started> {
+        loop {
+            'held: {
+                let _serial = lock(&self.reserving);
+                let held = lock(&self.busy).get(&id).map(|e| e.fetch.clone());
+                match held {
+                    Some(Some(f)) => return Ok(Started::Fetch(f)),
+                    Some(None) => break 'held,
+                    None => {}
+                }
+                let bs = self.meta.blob(id)?;
+                if bs.in_l1 {
+                    return Ok(Started::InL1);
+                }
+                self.make_room(bs.size).inspect_err(|e| {
+                    if matches!(e, Error::NoSpace) {
+                        info!("tier: blob {id} ({} bytes) does not fit into L1", bs.size);
+                    }
+                })?;
+                match self.fetch_or_start(id, false)? {
+                    Started::Busy => {}
+                    s => return Ok(s),
+                }
+            }
+            self.wait_claim_change(id);
+            if self.stopping() {
+                return Err(Error::Other("interrupted by shutdown".into()));
+            }
+        }
+    }
+
+    /// Bytes the fetches in progress still copy into L1: their missing
+    /// chunks. The free space does not show them yet.
+    fn fetch_outstanding(&self) -> u64 {
+        let fetches: Vec<Arc<Fetch>> = lock(&self.busy)
+            .values()
+            .filter_map(|e| e.fetch.clone())
+            .collect();
+        fetches
+            .iter()
+            .map(|f| {
+                let st = lock(&f.st);
+                if matches!(st.phase, FetchPhase::Done(_)) {
+                    0
+                } else {
+                    st.missing.saturating_mul(FETCH_CHUNK).min(f.size)
+                }
+            })
+            .sum()
+    }
+
+    /// Makes sure a new fetch of `size` bytes fits: the effective free
+    /// space minus what running fetches still copy minus `size` must stay
+    /// at or above `min_free`. Runs an eviction pass if that helps.
+    /// `Error::NoSpace` if the blob does not fit even then. The caller
+    /// holds `reserving`.
+    fn make_room(&self, size: u64) -> Result<()> {
+        let inflight = self.fetch_outstanding();
+        let extra = size.saturating_add(inflight);
+        if self.fits(extra)? {
+            return Ok(());
+        }
+        let best = self
+            .effective_free(inflight)?
+            .saturating_add(self.evictable_bytes()?);
+        if !best
+            .checked_sub(size)
+            .is_some_and(|f| f >= self.cfg.min_free)
+        {
+            return Err(Error::NoSpace);
+        }
+        self.evict_to(self.cfg.min_free, self.cfg.target_free, extra)?;
+        if self.fits(extra)? {
+            Ok(())
+        } else {
+            Err(Error::NoSpace)
+        }
+    }
+
+    /// True if a blob of `size` bytes is larger than `max_fetch_fraction`
+    /// of the L1 filesystem.
+    fn too_large_to_fetch(&self, size: u64) -> Result<bool> {
+        let total = self.l1.space()?.total;
+        Ok(size as f64 > self.cfg.max_fetch_fraction * total as f64)
+    }
+
+    /// Size, pinning and rule label of `id`, for the episode map.
+    fn blob_info(&self, id: BlobId) -> Result<BlobInfo> {
+        let bs = self.meta.blob(id)?;
+        let rule = match &self.metrics {
+            Some(m) => self.rule_of(m, id),
+            None => RuleLabel::DEFAULT,
+        };
+        Ok(BlobInfo {
+            size: bs.size,
+            pinned: bs.is_pinned(),
+            rule,
+        })
+    }
+
+    /// Records a read of `len` bytes at `off` of blob `id`, which is not in
+    /// L1 and has no fetch in progress, in the episode map, and starts the
+    /// fetch of the whole blob if the read admits it and the space checks
+    /// pass. See the crate docs on admission.
+    fn admit_read(&self, id: BlobId, off: u64, len: u64) -> Admit {
+        let now = Instant::now();
+        let first = lock(&self.episodes).note(id, now, off, len, None);
+        let note = match first {
+            Note::NeedInfo => match self.blob_info(id) {
+                Ok(info) => lock(&self.episodes).note(id, now, off, len, Some(info)),
+                Err(e) => {
+                    debug!("tier: blob state of {id} for admission: {e}");
+                    return Admit::No(None);
+                }
+            },
+            n => n,
+        };
+        let Note::Done { rule, size, admit } = note else {
+            return Admit::No(None);
+        };
+        let rule_out = self.metrics.as_ref().map(|_| rule);
+        let Some(reason) = admit else {
+            return Admit::No(rule_out);
+        };
+        let _serial = lock(&self.reserving);
+        if let Some(f) = self.current_fetch(id) {
+            return Admit::Fetch(f);
+        }
+        let check = (|| {
+            if reason != Reason::Pinned && self.too_large_to_fetch(size)? {
+                return Ok(Some(Admission::DeniedSize));
+            }
+            match self.make_room(size) {
+                Ok(()) => Ok(None),
+                Err(Error::NoSpace) => Ok(Some(Admission::DeniedSpace)),
+                Err(e) => Err(e),
+            }
+        })();
+        let denied = match check {
+            Ok(d) => d,
+            Err(e) => {
+                warn!("tier: space check for a fetch of {id} failed: {e}");
+                return Admit::No(rule_out);
+            }
+        };
+        if let Some(d) = denied {
+            debug!(
+                "tier: fetch of blob {id} ({size} bytes) denied: {}",
+                d.as_str()
+            );
+            lock(&self.episodes).denied(id, now);
+            if let Some(m) = &self.metrics {
+                m.fetch_admission(d, rule);
+            }
+            return Admit::No(rule_out);
+        }
+        match self.fetch_or_start(id, false) {
+            Ok(Started::Fetch(f)) => {
+                let decision = match reason {
+                    Reason::Episodes => Admission::Episodes,
+                    Reason::Bytes => Admission::Bytes,
+                    Reason::Pinned => Admission::Pinned,
+                };
+                debug!("tier: fetch of blob {id} admitted: {}", decision.as_str());
+                lock(&self.episodes).admitted(id);
+                if let Some(m) = &self.metrics {
+                    m.fetch_admission(decision, rule);
+                }
+                Admit::Fetch(f)
+            }
+            Ok(Started::InL1) => Admit::InL1,
+            Ok(Started::Busy) => Admit::No(rule_out),
+            Err(e) => {
+                debug!("tier: fetch of {id} not started: {e}");
+                Admit::No(rule_out)
+            }
+        }
     }
 
     /// Creates the fetch of the claimed blob: opens it in L2 and creates
@@ -1942,11 +2347,14 @@ impl Tier {
         }
     }
 
-    /// A read of a handle on L2: through the shared fetch of the blob
-    /// (started here if needed), so the bytes land in L1 once. Returns the
-    /// byte count and the layer that served it, or `None` if the fetch
-    /// ended meanwhile (the caller checks L1 again). Without a usable fetch
-    /// it reads `l2_file` directly and queues a fetch.
+    /// A read of a handle on L2. With a fetch of the blob in progress, the
+    /// read goes through it (the bytes land in L1 once). Otherwise the read
+    /// is recorded in the episode map, which may admit the blob and start
+    /// the fetch first (`admit_read`); without one, the read is served from
+    /// `l2_file` directly. `direct` skips both (the fetch just ended).
+    ///
+    /// Returns `None` if the caller should check L1 again: the fetch ended
+    /// meanwhile, or the blob turned out to be in L1.
     fn read_through(
         &self,
         id: BlobId,
@@ -1954,45 +2362,83 @@ impl Tier {
         buf: &mut [u8],
         off: u64,
         direct: bool,
-    ) -> Result<Option<(usize, Layer)>> {
+    ) -> Result<Option<L2Read>> {
+        let mut rule = None;
         if !direct {
-            match self.fetch_or_start(id, false) {
-                Ok(Started::Fetch(f)) => {
-                    // Let a worker run the sequential pass.
-                    self.queue_fetch(id);
-                    match f.read(buf, off) {
-                        Ok(Some((n, from_l2))) => {
-                            let layer = if from_l2 { Layer::L2 } else { Layer::L1 };
-                            return Ok(Some((n, layer)));
-                        }
-                        Ok(None) => {
-                            // Ending: wait for the commit, so the caller
-                            // finds the blob in L1 instead of reading L2.
-                            let _ = f.wait_done();
-                            return Ok(None);
-                        }
-                        Err(e) => {
-                            debug!("tier: read of {id} through its fetch failed: {e}");
-                            if let Some(failed) = f.failed() {
-                                // L1 does not take the chunks: end the fetch
-                                // so later reads go to L2 once, not twice.
-                                if f.take_run() {
-                                    let _ = self.end_fetch(&f, Err(failed.to_error()), None);
-                                } else {
-                                    let _ = f.wait_done();
-                                }
-                            }
-                        }
+            let fetch = match self.current_fetch(id) {
+                Some(f) => Some(f),
+                None => match self.admit_read(id, off, buf.len() as u64) {
+                    Admit::Fetch(f) => Some(f),
+                    Admit::InL1 => return Ok(None),
+                    Admit::No(r) => {
+                        rule = r;
+                        None
                     }
-                }
-                Ok(Started::InL1) => return Ok(None),
-                Ok(Started::Busy) => {}
-                Err(e) => debug!("tier: fetch of {id} not started: {e}"),
+                },
+            };
+            if let Some(f) = fetch {
+                return self.read_via_fetch(id, &f, l2_file, buf, off);
             }
         }
         let n = l2_file.read_at(buf, off)?;
+        Ok(Some(L2Read {
+            n,
+            layer: Layer::L2,
+            rule,
+        }))
+    }
+
+    /// A read through the fetch `f` of blob `id`. Falls back to `l2_file`
+    /// when the reader's own copy fails.
+    fn read_via_fetch(
+        &self,
+        id: BlobId,
+        f: &Arc<Fetch>,
+        l2_file: &dyn BlobFile,
+        buf: &mut [u8],
+        off: u64,
+    ) -> Result<Option<L2Read>> {
+        if let Some(m) = &self.metrics {
+            // Count this read toward the coverage of the copy the fetch
+            // makes.
+            m.fetch_started(id, f.size, || self.rule_of(m, id));
+        }
+        // Let a worker run the sequential pass.
         self.queue_fetch(id);
-        Ok(Some((n, Layer::L2)))
+        match f.read(buf, off) {
+            Ok(Some((n, from_l2))) => {
+                let layer = if from_l2 { Layer::L2 } else { Layer::L1 };
+                return Ok(Some(L2Read {
+                    n,
+                    layer,
+                    rule: None,
+                }));
+            }
+            Ok(None) => {
+                // Ending: wait for the commit, so the caller finds the blob
+                // in L1 instead of reading L2.
+                let _ = f.wait_done();
+                return Ok(None);
+            }
+            Err(e) => {
+                debug!("tier: read of {id} through its fetch failed: {e}");
+                if let Some(failed) = f.failed() {
+                    // L1 does not take the chunks: end the fetch so later
+                    // reads go to L2 once, not twice.
+                    if f.take_run() {
+                        let _ = self.end_fetch(f, Err(failed.to_error()), None);
+                    } else {
+                        let _ = f.wait_done();
+                    }
+                }
+            }
+        }
+        let n = l2_file.read_at(buf, off)?;
+        Ok(Some(L2Read {
+            n,
+            layer: Layer::L2,
+            rule: None,
+        }))
     }
 
     /// The rule label of blob `id`, from the paths that reference it.
@@ -2054,33 +2500,32 @@ impl Tier {
         }
     }
 
-    /// A queued fetch: runs the fetch of `id` (starting it if needed) unless
-    /// another thread runs it already or another job holds the claim. Never
-    /// waits for another thread's fetch, so a worker is not tied up by a
-    /// blob that is being fetched anyway (readers queue it on every read).
+    /// A queued fetch: runs the fetch of `id` unless another thread runs
+    /// it already. Never starts a fetch (only an admitted read or
+    /// `ensure_l1` does, after the space check), and never waits for
+    /// another thread's fetch, so a worker is not tied up by a blob that is
+    /// being fetched anyway (readers queue it on every read).
     fn background_fetch(&self, id: BlobId) -> Result<()> {
-        match self.fetch_or_start(id, false)? {
-            Started::Fetch(f) if f.take_run() => {
-                // A fetch a reader started passed these checks then; check
-                // again, and discard the fetch (claim and temp blob) if
-                // they fail now instead of leaving it without a runner.
-                let pre = if self.repair_one(id) {
-                    self.meta.blob(id).map(|_| ())
-                } else {
-                    Err(Error::Other(format!(
-                        "layer flags of blob {id} need repair"
-                    )))
-                };
-                match pre {
-                    Ok(()) => self.run_fetch(&f),
-                    Err(e) => self.end_fetch(&f, Err(e), None),
-                }
-            }
-            Started::Fetch(_) | Started::InL1 => Ok(()),
-            Started::Busy => {
-                debug!("tier: background fetch of {id} skipped, blob busy");
-                Ok(())
-            }
+        let Some(f) = self.current_fetch(id) else {
+            debug!("tier: queued fetch of {id} has ended or never started");
+            return Ok(());
+        };
+        if !f.take_run() {
+            return Ok(());
+        }
+        // A fetch a reader started passed these checks then; check again,
+        // and discard the fetch (claim and temp blob) if they fail now
+        // instead of leaving it without a runner.
+        let pre = if self.repair_one(id) {
+            self.meta.blob(id).map(|_| ())
+        } else {
+            Err(Error::Other(format!(
+                "layer flags of blob {id} need repair"
+            )))
+        };
+        match pre {
+            Ok(()) => self.run_fetch(&f),
+            Err(e) => self.end_fetch(&f, Err(e), None),
         }
     }
 
@@ -2350,8 +2795,8 @@ impl Tier {
                 if free >= target || self.stopping() {
                     break 'rounds;
                 }
-                if self.open_count(c.id).handles > 0 {
-                    debug!("tier: eviction of {} skipped, open", c.id);
+                if self.open_count(c.id).writers > 0 {
+                    debug!("tier: eviction of {} skipped, open for writing", c.id);
                     continue;
                 }
                 let Some(claim) = self.try_claim(c.id) else {
@@ -2380,9 +2825,16 @@ impl Tier {
     }
 
     /// Drops the L1 copy of one blob. The caller holds its claim.
+    ///
+    /// Read handles do not stop it, an open writer does. Order: flip
+    /// `in_l1` to false, bump the blob's eviction counter (handles that
+    /// read its L1 file drop that file before their next read), check
+    /// again for writers and writes, and undo the flip if there was one.
+    /// Only then the L1 file is deleted. See the crate docs on eviction of
+    /// open blobs.
     fn evict_one(&self, claim: &Claim<'_>) -> Result<bool> {
         let id = claim.id;
-        if self.open_count(id).handles > 0 || !self.repair_one(id) {
+        if self.open_count(id).writers > 0 || !self.repair_one(id) {
             return Ok(false);
         }
         let st = self.meta.blob(id)?;
@@ -2404,12 +2856,28 @@ impl Tier {
             self.undo_layers(claim, back);
             return Err(e);
         }
-        // A handle registers before it reads in_l1. If one registered before
-        // this check, it may use the L1 copy: undo (never leave in_l1 false
-        // under such a handle). One that registers after it sees in_l1 =
-        // false and reads from L2, or waits for our claim to fetch.
-        if self.open_count(id).handles > 0 {
+        // From here on, a state that opens the blob sees in_l1 = false (it
+        // takes its eviction watch before the layer check), and a state
+        // that has the L1 file open sees the bump before its next use.
+        let readers = self.bump_evicted(id);
+        // A writer registers before it reads in_l1 or uses a file. One that
+        // registered before this check may use the L1 copy: undo. One that
+        // registers after it sees the bump or in_l1 = false and fetches the
+        // blob again. A writer that wrote and closed in between left the
+        // blob dirty (or changed last_write): undo too. Any doubt counts
+        // as a change.
+        let changed = self.open_count(id).writers > 0
+            || match self.meta.blob(id) {
+                Ok(now) => now.dirty || now.last_write != st.last_write || now.is_pinned(),
+                // Deleted meanwhile: the copy goes away anyway.
+                Err(Error::NotFound) => false,
+                Err(_) => true,
+            };
+        if changed {
+            debug!("tier: blob {id} opened for writing or written during eviction, kept");
             self.undo_layers(claim, back);
+            // Readers that switched to L2 in the window may come back.
+            self.fetch_gen.fetch_add(1, Ordering::SeqCst);
             return Ok(false);
         }
         // Without an L1 copy there is nothing to keep space for.
@@ -2419,15 +2887,76 @@ impl Tier {
         if let Some(m) = &self.metrics {
             let idle = SystemTime::now().duration_since(st.last_access).ok();
             m.relabel(id, || self.rule_of(m, id));
+            if readers > 0 {
+                m.evict_open(id);
+            }
             m.evict(id, st.size, idle);
+        }
+        if readers > 0 {
+            self.drop_l1_files(id);
         }
         if let Err(e) = self.l1.delete(id) {
             warn!("tier: L1 delete of evicted blob {id} failed, retrying later: {e}");
             lock(&self.evict_retry).insert(id);
             return Ok(false);
         }
-        debug!("tier: evicted blob {id} from L1");
+        if readers > 0 {
+            info!("tier: evicted blob {id} from L1 with {readers} open handles");
+        } else {
+            debug!("tier: evicted blob {id} from L1");
+        }
         Ok(true)
+    }
+
+    /// Bumps the eviction counter of `id` if it has open handles. Returns
+    /// the number of open handles.
+    fn bump_evicted(&self, id: BlobId) -> u32 {
+        let c = lock(&self.counts);
+        match c.open.get(&id) {
+            Some(e) => {
+                e.evicted.fetch_add(1, Ordering::SeqCst);
+                e.handles
+            }
+            None => 0,
+        }
+    }
+
+    /// The eviction watch of `id` for a state about to open its L1 file:
+    /// the blob's eviction counter and its current value. Take it before
+    /// the layer check. The caller's handles are registered, so the counts
+    /// entry exists.
+    fn evict_watch(&self, id: BlobId) -> EvictWatch {
+        let c = lock(&self.counts);
+        let counter = match c.open.get(&id) {
+            Some(e) => Arc::clone(&e.evicted),
+            None => {
+                debug!("tier: eviction watch of blob {id} without open handles");
+                Arc::new(AtomicU64::new(0))
+            }
+        };
+        let seen = counter.load(Ordering::SeqCst);
+        (counter, seen)
+    }
+
+    /// After an eviction of `id`: drops the L1 file of every inode state of
+    /// the blob that is not locked right now, so idle handles release the
+    /// deleted file and its space. A locked state (and a handle opened by
+    /// blob id, which is in no map) notices the eviction counter at its
+    /// next access instead. Never waits for a state lock: a state lock
+    /// holder may wait for the claim the caller holds.
+    fn drop_l1_files(&self, id: BlobId) {
+        let states: Vec<SharedState> = lock(&self.files)
+            .values()
+            .map(|(s, _)| Arc::clone(s))
+            .collect();
+        for s in states {
+            let Ok(mut st) = s.st.try_lock() else {
+                continue;
+            };
+            if st.id == id && st.layer == Layer::L1 && st.file.is_some() && st.writers == 0 {
+                st.drop_l1_file();
+            }
+        }
     }
 
     /// Retries L1 deletes that failed after eviction. Skips a blob that was
@@ -2492,11 +3021,21 @@ impl Handle {
         for _ in 0..4 {
             let mut st = lock(&self.state.st);
             if st.file.is_some() && (st.writable || !write) {
-                return Ok(st);
+                if !st.l1_evicted() {
+                    return Ok(st);
+                }
+                // The blob was evicted since this state opened its L1 file.
+                // The file may be deleted already: open the blob again from
+                // its current layer.
+                debug!("tier: handle of {} leaves its evicted L1 copy", st.id);
+                st.drop_l1_file();
             }
             let id = st.id;
             tier.repair_one(id);
             let gen = tier.fetch_gen.load(Ordering::SeqCst);
+            // Before the layer check: an eviction after it bumps the
+            // counter, one before it shows in in_l1.
+            let watch = tier.evict_watch(id);
             let bs = tier.meta.blob(id)?;
             if write && !bs.in_l1 {
                 drop(st);
@@ -2511,14 +3050,19 @@ impl Handle {
                 continue;
             }
             if bs.in_l1 {
-                st.file = Some(tier.open_l1(id, write, bs.size)?);
-                st.layer = Layer::L1;
-                st.writable = write;
+                match tier.open_l1(id, write, bs.size) {
+                    Ok(f) => st.set_l1_file(f, write, watch),
+                    // Evicted between the layer check and the open: check
+                    // again.
+                    Err(Error::NotFound) => continue,
+                    Err(e) => return Err(e),
+                }
             } else {
                 let l2 = tier.l2.as_ref().ok_or(Error::NotFound)?;
                 st.file = Some(Arc::from(l2.open(id, false)?));
                 st.layer = Layer::L2;
                 st.writable = false;
+                st.evict_watch = None;
                 st.l2_seen_gen = gen;
             }
             return Ok(st);
@@ -2530,10 +3074,16 @@ impl Handle {
     /// of the file. The state lock is not held during the read itself, so
     /// handles of one inode read in parallel.
     ///
+    /// A read from L1 costs one atomic load on top of the read: the check
+    /// of the blob's eviction counter. After an eviction the handle drops
+    /// its L1 file and goes on from L2.
+    ///
     /// A handle whose blob is not in L1 reads through the shared fetch of
-    /// the blob (see `Tier::read_through`): the chunks it needs are copied
-    /// from L2 into the fetch's temporary blob in L1 and served from there,
-    /// and chunks already there are served without touching L2.
+    /// the blob if there is one (see `Tier::read_through`): the chunks it
+    /// needs are copied from L2 into the fetch's temporary blob in L1 and
+    /// served from there. Without a fetch, the read counts toward the
+    /// blob's read episodes, which may admit the blob and start a fetch;
+    /// otherwise it is served from L2 directly.
     pub fn read_at(&self, buf: &mut [u8], off: u64) -> Result<usize> {
         let mut direct = false;
         loop {
@@ -2547,24 +3097,13 @@ impl Handle {
             };
             if !on_l2 {
                 let n = file.read_at(buf, off)?;
-                self.after_read(id, Layer::L1, off, n);
+                self.after_read(id, Layer::L1, off, n, None);
                 return Ok(n);
             }
-            if let Some(m) = self.tier.metrics.as_deref() {
-                // Count this read toward the coverage of the copy the fetch
-                // makes, unless that copy is already there.
-                match self.tier.meta.blob(id) {
-                    Ok(bs) if !bs.in_l1 => {
-                        m.fetch_started(id, bs.size, || self.tier.rule_of(m, id))
-                    }
-                    Ok(_) => {}
-                    Err(e) => debug!("tier: blob state of {id} for metrics: {e}"),
-                }
-            }
             match self.tier.read_through(id, &*file, buf, off, direct)? {
-                Some((n, layer)) => {
-                    self.after_read(id, layer, off, n);
-                    return Ok(n);
+                Some(r) => {
+                    self.after_read(id, r.layer, off, r.n, r.rule);
+                    return Ok(r.n);
                 }
                 // The fetch ended: look for the L1 copy once, then read L2
                 // directly.
@@ -2573,10 +3112,14 @@ impl Handle {
         }
     }
 
-    /// Metrics and the throttled `record_access` of a read.
-    fn after_read(&self, id: BlobId, layer: Layer, off: u64, n: usize) {
+    /// Metrics and the throttled `record_access` of a read. `rule` is set
+    /// for reads the coverage tracker does not cover.
+    fn after_read(&self, id: BlobId, layer: Layer, off: u64, n: usize, rule: Option<RuleLabel>) {
         if let Some(m) = self.tier.metrics.as_deref() {
-            m.read_at(id, layer, off, n as u64);
+            match rule {
+                Some(r) => m.read_with_rule(r, layer, n as u64),
+                None => m.read_at(id, layer, off, n as u64),
+            }
         }
         let due = {
             let mut last = lock(&self.last_access);

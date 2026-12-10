@@ -416,6 +416,10 @@ fn run_mount(config: &Path) -> Result<()> {
         upload_workers: cfg.tiering.upload_workers,
         fetch_workers: cfg.tiering.fetch_workers,
         evict_interval: cfg.tiering.evict_interval,
+        episode_gap: cfg.tiering.episode_gap,
+        admit_window: cfg.tiering.admit_window,
+        admit_bytes: cfg.tiering.admit_bytes,
+        max_fetch_fraction: cfg.tiering.max_fetch_fraction,
     };
     let tier = Tier::with_metrics(
         meta_dyn.clone(),

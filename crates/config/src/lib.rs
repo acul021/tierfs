@@ -18,7 +18,13 @@
 //!   (they drive eviction). Without `[l2]` nothing is evicted and they
 //!   default to 0.
 //! - `[tiering]`: `upload_delay = "60s"`, `upload_workers = 2`,
-//!   `fetch_workers = 2`, `evict_interval = "30s"`.
+//!   `fetch_workers = 2`, `evict_interval = "30s"`, `episode_gap = "60s"`,
+//!   `admit_window = "30m"`, `admit_bytes = "64M"`,
+//!   `max_fetch_fraction = 0.25`. The last four steer when a read of a
+//!   blob that is not in L1 fetches the whole blob (see
+//!   [`TieringConfig`]). `episode_gap` must be greater than 0,
+//!   `admit_window` at least `episode_gap`, and `max_fetch_fraction` in
+//!   (0, 1].
 //! - `[[rule]] name`: the rule path. The name is the value of the `rule`
 //!   label of the metrics. Paths that no rule matches use `rule="default"`.
 //!   Names must be unique, not blank, at most 64 characters, and
@@ -37,7 +43,7 @@ use serde::Deserialize;
 use tierfs_core::{Error, Policy, PolicyResolver, Result};
 
 /// The parsed and validated configuration.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     /// Where the filesystem is mounted.
     pub mountpoint: PathBuf,
@@ -84,14 +90,32 @@ pub struct L2Config {
     pub key_file: Option<PathBuf>,
 }
 
-/// Timing and worker counts of the tier engine.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Timing, worker counts and fetch admission of the tier engine.
+///
+/// A read of a blob that is not in L1 is served from L2 by range. It starts
+/// a fetch of the whole blob into L1 only if the blob was read in two
+/// episodes (runs of reads with gaps shorter than `episode_gap`) within
+/// `admit_window`, or more than `admit_bytes` in one episode, and only if
+/// the blob fits into the free L1 space above `min_free` and is at most
+/// `max_fetch_fraction` of the L1 filesystem. Writes always fetch.
+#[derive(Clone, Debug, PartialEq)]
 pub struct TieringConfig {
     /// A blob is uploaded once it was not written for this long.
     pub upload_delay: Duration,
     pub upload_workers: usize,
     pub fetch_workers: usize,
     pub evict_interval: Duration,
+    /// Reads of a blob with gaps shorter than this form one episode.
+    pub episode_gap: Duration,
+    /// A second episode that starts within this time after the previous
+    /// one ended admits the blob. At least `episode_gap`.
+    pub admit_window: Duration,
+    /// An episode that read more than this many bytes admits the blob. 0
+    /// admits on the first read.
+    pub admit_bytes: u64,
+    /// A read never fetches a blob larger than this fraction of the L1
+    /// filesystem's total size. In (0, 1].
+    pub max_fetch_fraction: f64,
 }
 
 impl Default for TieringConfig {
@@ -101,6 +125,10 @@ impl Default for TieringConfig {
             upload_workers: 2,
             fetch_workers: 2,
             evict_interval: Duration::from_secs(30),
+            episode_gap: Duration::from_secs(60),
+            admit_window: Duration::from_secs(30 * 60),
+            admit_bytes: 64 << 20,
+            max_fetch_fraction: 0.25,
         }
     }
 }
@@ -319,6 +347,27 @@ struct RawTiering {
     upload_workers: Option<usize>,
     fetch_workers: Option<usize>,
     evict_interval: Option<String>,
+    episode_gap: Option<String>,
+    admit_window: Option<String>,
+    admit_bytes: Option<RawSize>,
+    max_fetch_fraction: Option<RawNumber>,
+}
+
+/// A TOML float or integer.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawNumber {
+    Float(f64),
+    Int(i64),
+}
+
+impl RawNumber {
+    fn value(&self) -> f64 {
+        match self {
+            RawNumber::Float(f) => *f,
+            RawNumber::Int(i) => *i as f64,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -458,11 +507,50 @@ impl RawConfig {
                 if fetch_workers == 0 {
                     return Err(invalid("tiering.fetch_workers must be at least 1"));
                 }
+                let episode_gap = match raw.episode_gap {
+                    Some(s) => parse_duration(&s)
+                        .map_err(|m| invalid(format!("tiering.episode_gap: {m}")))?,
+                    None => defaults.episode_gap,
+                };
+                if episode_gap.is_zero() {
+                    return Err(invalid("tiering.episode_gap must be greater than 0"));
+                }
+                let admit_window = match raw.admit_window {
+                    Some(s) => parse_duration(&s)
+                        .map_err(|m| invalid(format!("tiering.admit_window: {m}")))?,
+                    None => defaults.admit_window,
+                };
+                if admit_window < episode_gap {
+                    return Err(invalid(format!(
+                        "tiering.admit_window ({admit_window:?}) must be at least \
+                         tiering.episode_gap ({episode_gap:?}): a second episode starts \
+                         one gap after the first at the earliest"
+                    )));
+                }
+                let admit_bytes = raw
+                    .admit_bytes
+                    .map(|s| s.to_bytes("tiering.admit_bytes"))
+                    .transpose()?
+                    .unwrap_or(defaults.admit_bytes);
+                let max_fetch_fraction = raw
+                    .max_fetch_fraction
+                    .map(|n| n.value())
+                    .unwrap_or(defaults.max_fetch_fraction);
+                if !(max_fetch_fraction > 0.0 && max_fetch_fraction <= 1.0) {
+                    return Err(invalid(format!(
+                        "tiering.max_fetch_fraction ({max_fetch_fraction}) must be greater \
+                         than 0 and at most 1"
+                    )));
+                }
                 TieringConfig {
                     upload_delay,
                     upload_workers,
                     fetch_workers,
                     evict_interval,
+                    episode_gap,
+                    admit_window,
+                    admit_bytes,
+                    max_fetch_fraction,
                 }
             }
         };
@@ -726,6 +814,10 @@ upload_delay = "60s"   # a blob is uploaded once it was not written for this lon
 upload_workers = 2
 fetch_workers = 2
 evict_interval = "30s"
+episode_gap = "60s"
+admit_window = "30m"
+admit_bytes = "64M"
+max_fetch_fraction = 0.25
 
 [[rule]]
 path = "/staging"
@@ -855,6 +947,10 @@ path = "/srv/tierfs/l1"
                 upload_workers: 2,
                 fetch_workers: 2,
                 evict_interval: Duration::from_secs(30),
+                episode_gap: Duration::from_secs(60),
+                admit_window: Duration::from_secs(1800),
+                admit_bytes: 64 << 20,
+                max_fetch_fraction: 0.25,
             }
         );
         let rules: Vec<_> = c
@@ -1025,6 +1121,49 @@ path = "/srv/tierfs/l1"
             "\"/srv/tierfs/l2\"",
         ))
         .unwrap();
+    }
+
+    #[test]
+    fn admission_keys_are_parsed_and_checked() {
+        // Defaults without the keys.
+        let c = parse(MINIMAL_PINNED).unwrap();
+        assert_eq!(c.tiering, TieringConfig::default());
+        assert_eq!(c.tiering.admit_bytes, 64 << 20);
+        let c = parse(&example_with(
+            "episode_gap = \"60s\"\nadmit_window = \"30m\"\nadmit_bytes = \"64M\"\nmax_fetch_fraction = 0.25",
+            "episode_gap = \"5s\"\nadmit_window = \"5s\"\nadmit_bytes = 0\nmax_fetch_fraction = 1",
+        ))
+        .unwrap();
+        assert_eq!(c.tiering.episode_gap, Duration::from_secs(5));
+        assert_eq!(c.tiering.admit_window, Duration::from_secs(5));
+        assert_eq!(c.tiering.admit_bytes, 0);
+        assert_eq!(c.tiering.max_fetch_fraction, 1.0);
+
+        assert_invalid(
+            &example_with("episode_gap = \"60s\"", "episode_gap = \"0s\""),
+            "episode_gap must be greater than 0",
+        );
+        assert_invalid(
+            &example_with("episode_gap = \"60s\"", "episode_gap = \"60\""),
+            "tiering.episode_gap",
+        );
+        assert_invalid(
+            &example_with("admit_window = \"30m\"", "admit_window = \"59s\""),
+            "admit_window",
+        );
+        assert_invalid(
+            &example_with("admit_bytes = \"64M\"", "admit_bytes = \"64X\""),
+            "tiering.admit_bytes",
+        );
+        for bad in ["0", "0.0", "-0.5", "1.5", "nan"] {
+            assert_invalid(
+                &example_with(
+                    "max_fetch_fraction = 0.25",
+                    &format!("max_fetch_fraction = {bad}"),
+                ),
+                "max_fetch_fraction",
+            );
+        }
     }
 
     #[test]

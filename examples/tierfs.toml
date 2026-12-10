@@ -56,6 +56,19 @@ upload_delay = "60s"
 upload_workers = 2
 fetch_workers = 2
 evict_interval = "30s"
+# A read of a file that is not in L1 is served from L2 by range. The whole
+# file is fetched into L1 only if it is read in two episodes within
+# admit_window, or more than admit_bytes in one episode. An episode is a run
+# of reads with gaps shorter than episode_gap (opening and closing the file
+# does not matter). admit_bytes = 0 fetches on the first read.
+episode_gap = "60s"
+admit_window = "30m"
+admit_bytes = "64M"
+# Reads never fetch a file larger than this fraction of the L1 filesystem,
+# nor one that does not fit into the free space above min_free: such files
+# are read from L2. Writes to an evicted file still fetch it, and fail with
+# ENOSPC if it does not fit.
+max_fetch_fraction = 0.25
 
 # Prefix rules, matched by path components; the longest prefix wins.
 # `name` is optional: it is the value of the `rule` label of the metrics

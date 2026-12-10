@@ -16,7 +16,9 @@
 #   4. random writes into a pinned file, compared with a reference copy,
 #      and fallocate (mode 0 and keep-size) if fallocate(1) is installed
 #   5. remount with a min_free larger than the disk to force eviction, read
-#      the tiered file back from L2 and compare checksums
+#      the tiered file back from L2 and compare checksums; the fetch is
+#      denied for lack of space, so nothing lands in L1. Remount with room
+#      and check that a long read fetches the file back
 #   6. SIGTERM while a file is open: the mount is detached lazily and the
 #      daemon exits once the file is closed
 #   7. fsck after the final unmount
@@ -86,10 +88,11 @@ mkdir -p "$MNT" "$L1" "$L2"
 head -c 32 /dev/urandom >"$WORK/l2.key"
 chmod 600 "$WORK/l2.key"
 
-# $1: min_free, $2: target_free
+# $1: min_free, $2: target_free, $3: admit_bytes (default 64M)
 write_config() {
     MIN_FREE=$1
     TARGET_FREE=$2
+    ADMIT_BYTES=${3:-64M}
     cat >"$CFG" <<EOF
 mountpoint = "$MNT"
 db = "$WORK/meta.sqlite"
@@ -111,6 +114,7 @@ upload_delay = "1s"
 upload_workers = 1
 fetch_workers = 1
 evict_interval = "1s"
+admit_bytes = "$ADMIT_BYTES"
 
 [[rule]]
 path = "/staging"
@@ -145,7 +149,7 @@ start() {
         if tail -n +"$((mark + 1))" "$LOG" | grep -q -i "address already in use"; then
             PORT=$((20000 + RANDOM % 20000))
             echo "metrics port taken, retrying with $PORT (attempt $attempt)"
-            write_config "$MIN_FREE" "$TARGET_FREE"
+            write_config "$MIN_FREE" "$TARGET_FREE" "$ADMIT_BYTES"
             continue
         fi
         fail "tierfs exited during mount"
@@ -277,19 +281,41 @@ fi
 stop
 
 say "5. force eviction, read back from L2"
-write_config 1000T 1000T
+write_config 1000T 1000T 1M
 start
 wait_for '[ ! -f "$L1BLOB" ]'
 echo "L1 copy of $BLOBID evicted, evictions: $(metric tierfs_evict_blobs_total)"
+# A second reader stays open across the read and keeps working.
+exec 4<"$MNT/archive/a"
 GOT=$(sha256sum <"$MNT/archive/a" | cut -d' ' -f1)
 [ "$GOT" = "$SUM" ] || fail "checksum after eviction: got $GOT, want $SUM"
 echo "checksum ok, L2 reads: $(metric tierfs_read_bytes_total 'source="l2"') bytes"
 SIZE_A=$(stat -c %s "$WORK/a.ref")
 fetched_archive() { metric tierfs_fetch_bytes_total 'rule="archive"'; }
-wait_for '[ "$(fetched_archive)" -ge "$SIZE_A" ] 2>/dev/null'
-echo "fetched $SIZE_A bytes back into L1, labelled rule=\"archive\""
+# 8 MiB in one episode is more than admit_bytes, but L1 has no room.
+denied=$(metric tierfs_fetch_admissions_total 'reason="denied_space",rule="archive"')
+[ "${denied:-0}" -ge 1 ] || fail "expected a fetch denied for space, got ${denied:-none}"
+[ "$(fetched_archive)" -eq 0 ] || fail "fetched although L1 has no room"
+[ ! -f "$L1BLOB" ] || fail "L1 copy appeared although L1 has no room"
+[ "$(find "$L1/tmp" -type f 2>/dev/null | wc -l)" -eq 0 ] || fail "temporary blob left in L1"
+head -c 4096 <&4 | cmp -s - <(head -c 4096 "$WORK/a.ref") || fail "open reader broken"
+exec 4<&-
+echo "fetch denied for space, read through from L2"
 cmp -s "$MNT/staging/r" "$WORK/r.ref" || fail "pinned file changed after restart"
 cmp -s "$MNT/staging/c" "$WORK/c.ref" || fail "pinned copy source changed after restart"
+stop
+
+say "5b. with room in L1, a long read fetches the file back"
+write_config 0 0 1M
+start
+[ ! -f "$L1BLOB" ] || fail "L1 copy present before the read"
+GOT=$(sha256sum <"$MNT/archive/a" | cut -d' ' -f1)
+[ "$GOT" = "$SUM" ] || fail "checksum: got $GOT, want $SUM"
+wait_for '[ "$(fetched_archive)" -ge "$SIZE_A" ] 2>/dev/null'
+admitted=$(metric tierfs_fetch_admissions_total 'reason="bytes",rule="archive"')
+[ "${admitted:-0}" -ge 1 ] || fail "expected a fetch admitted by bytes, got ${admitted:-none}"
+cmp -s "$L1BLOB" "$WORK/a.ref" || fail "fetched L1 copy differs"
+echo "fetched $SIZE_A bytes back into L1, labelled rule=\"archive\""
 
 say "6. SIGTERM with a file still open detaches lazily"
 exec 3<"$MNT/staging/r"

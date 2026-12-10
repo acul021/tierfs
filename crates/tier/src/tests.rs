@@ -204,8 +204,10 @@ impl BlobStore for MemStore {
         }))
     }
     fn commit(&self, id: BlobId) -> Result<()> {
+        // Atomic with respect to `space`, like a rename.
+        let mut committed = lock(&self.s.committed);
         let d = lock(&self.s.tmp).remove(&id).ok_or(Error::NotFound)?;
-        lock(&self.s.committed).insert(id, d);
+        committed.insert(id, d);
         Ok(())
     }
     fn abort(&self, id: BlobId) -> Result<()> {
@@ -228,10 +230,16 @@ impl BlobStore for MemStore {
         Ok(self.has(id))
     }
     fn space(&self) -> Result<Space> {
-        let used: u64 = lock(&self.s.committed)
+        // Temporary blobs take space too, like files in a real `tmp/`.
+        let committed = lock(&self.s.committed);
+        let tmp = lock(&self.s.tmp);
+        let used: u64 = committed
             .values()
+            .chain(tmp.values())
             .map(|d| lock(d).len() as u64)
             .sum();
+        drop(tmp);
+        drop(committed);
         Ok(Space {
             total: self.s.total,
             free: self.s.total.saturating_sub(used),
@@ -591,6 +599,12 @@ fn cfg() -> TierConfig {
         upload_workers: 2,
         fetch_workers: 2,
         evict_interval: Duration::from_secs(3600),
+        // Admit every read at once, like before admission control. The
+        // admission tests set their own thresholds.
+        episode_gap: Duration::from_secs(60),
+        admit_window: Duration::from_secs(1800),
+        admit_bytes: 0,
+        max_fetch_fraction: 1.0,
     }
 }
 
@@ -919,16 +933,87 @@ fn eviction_not_needed_above_min_free() {
     assert!(ids.iter().all(|id| e.l1.has(*id)));
 }
 
+/// Makes `id` the least recently used blob again (an open records an
+/// access).
+fn make_oldest(e: &Env, id: BlobId) {
+    lock(&e.meta.s)
+        .blobs
+        .get_mut(&id)
+        .expect("blob")
+        .last_access = t(0);
+}
+
 #[test]
-fn eviction_skips_open_blobs() {
+fn eviction_skips_blobs_open_for_writing() {
     let (e, ids) = eviction_env(600, 700);
-    let h = e.tier.open(ids[0], false).expect("open");
+    let w = e.tier.open_ino(2, true).expect("open");
+    make_oldest(&e, ids[0]);
     assert_eq!(e.tier.evict_pass().expect("evict"), 3);
-    assert!(e.l1.has(ids[0]), "open blob stays");
+    assert!(e.l1.has(ids[0]), "blob with a writer stays");
+    assert!(e.meta.state(ids[0]).in_l1);
     assert!(!e.l1.has(ids[1]) && !e.l1.has(ids[2]) && !e.l1.has(ids[3]));
     assert!(e.l1.has(ids[4]));
-    // The open handle still reads from L1.
-    assert_eq!(read_all(&h, 200), vec![1u8; 100]);
+    // The writer still reads and writes L1.
+    w.write_at(b"x", 0).expect("write");
+    let mut want = vec![1u8; 100];
+    want[0] = b'x';
+    assert_eq!(read_all(&w, 200), want);
+    assert_eq!(e.l1.get(ids[0]).as_deref(), Some(&want[..]));
+}
+
+#[test]
+fn eviction_drops_blobs_with_open_readers() {
+    let (e, ids) = eviction_env(600, 700);
+    let r = e.tier.open_ino(2, false).expect("open");
+    let by_id = e.tier.open(ids[0], false).expect("open by id");
+    assert_eq!(read_all(&r, 200), vec![1u8; 100]);
+    assert_eq!(read_all(&by_id, 200), vec![1u8; 100]);
+    make_oldest(&e, ids[0]);
+    let l2_reads = e.l2.reads();
+    assert_eq!(e.tier.evict_pass().expect("evict"), 3);
+    assert!(!e.l1.has(ids[0]), "open blob evicted");
+    assert!(!e.meta.state(ids[0]).in_l1);
+    assert!(!e.l1.has(ids[1]) && !e.l1.has(ids[2]));
+    assert!(e.l1.has(ids[3]) && e.l1.has(ids[4]));
+    assert_eq!(e.l1.space().expect("space").free, 700, "space comes back");
+    // The inode state dropped its L1 file at once; the handle opened by
+    // blob id drops it at its next read.
+    {
+        let st = lock(&r.state.st);
+        assert!(st.file.is_none(), "idle handle released the deleted file");
+    }
+    assert!(lock(&by_id.state.st).l1_evicted());
+    // Both go on from L2 with the same data.
+    assert_eq!(read_all(&r, 200), vec![1u8; 100]);
+    assert_eq!(read_all(&by_id, 200), vec![1u8; 100]);
+    assert!(e.l2.reads() > l2_reads, "served from L2");
+    assert_eq!(lock(&r.state.st).layer, Layer::L2);
+    assert_eq!(lock(&by_id.state.st).layer, Layer::L2);
+}
+
+#[test]
+fn reader_holding_an_evicted_file_sees_no_stale_data_after_a_refetch() {
+    let mut c = cfg();
+    c.min_free = 0;
+    let e = env_with(c, true, 1 << 40);
+    e.l1.put(A, b"version one");
+    e.l2.put(A, b"version one");
+    e.meta.add_blob(A, 11, true, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    // A reader opened by blob id: no inode state, so the evictor cannot
+    // drop its file; only the eviction counter tells it.
+    let r = e.tier.open(A, false).expect("open");
+    assert_eq!(read_all(&r, 64), b"version one");
+    let claim = e.tier.try_claim(A).expect("claim");
+    assert!(e.tier.evict_one(&claim).expect("evict"));
+    drop(claim);
+    assert!(!e.l1.has(A));
+    // A writer fetches the blob back into a new L1 file and changes it.
+    let w = e.tier.open_ino(2, true).expect("open writer");
+    w.write_at(b"VERSION", 0).expect("write");
+    assert!(e.meta.state(A).in_l1);
+    // The reader must not keep reading its old (deleted) L1 file.
+    assert_eq!(read_all(&r, 64), b"VERSION one");
 }
 
 #[test]
@@ -1100,7 +1185,10 @@ fn reused_state_after_eviction_reopens_the_blob() {
     let mut c = cfg();
     c.min_free = 1000;
     c.target_free = 1000;
-    let e = env_with(c, true, 1000);
+    let e = env_with(c, true, 2000);
+    // Space taken by someone else, so the eviction pass runs.
+    let junk = BlobId(0x7777);
+    e.l1.put(junk, &[0u8; 1000]);
     e.l1.put(A, b"cached");
     e.l2.put(A, b"cached");
     e.meta.add_blob(A, 6, true, true, false, 0);
@@ -1115,6 +1203,8 @@ fn reused_state_after_eviction_reopens_the_blob() {
     assert!(h1.release_state().is_none());
     assert_eq!(e.tier.evict_pass().expect("evict"), 1);
     assert!(!e.l1.has(A));
+    // The other user frees its space, so the writer's fetch fits.
+    lock(&e.l1.s.committed).remove(&junk);
 
     let w = e.tier.open_ino(2, true).expect("open");
     assert!(Arc::ptr_eq(&w.state, &h1.state), "the state is reused");
@@ -1692,23 +1782,31 @@ fn evict_env() -> Env {
 }
 
 #[test]
-fn evict_undo_with_reader_inside_the_window() {
+fn eviction_goes_on_with_a_reader_inside_the_window() {
     let e = evict_env();
     let held = Arc::new(Mutex::new(Vec::new()));
     let h = Arc::clone(&held);
     set_layers_hook(&e, move |tier, _, u, phase| {
         if phase == Phase::After && u == L1_OFF {
+            // Sees in_l1 = false and reads from L2.
             let r = tier.open_ino(2, false).expect("open");
             assert_eq!(read_all(&r, 16), b"cached");
             lock(&h).push(r);
         }
         Ok(())
     });
-    assert_eq!(e.tier.evict_pass().expect("evict"), 0);
-    assert!(e.meta.state(A).in_l1, "flip undone");
-    assert!(e.l1.has(A), "L1 copy kept");
+    assert_eq!(e.tier.evict_pass().expect("evict"), 1);
+    assert!(!e.meta.state(A).in_l1, "flip stays");
+    assert!(!e.l1.has(A), "L1 copy deleted");
     let r = lock(&held).pop().expect("reader");
     assert_eq!(read_all(&r, 16), b"cached");
+    assert_eq!(lock(&r.state.st).layer, Layer::L2);
+}
+
+/// Registers an open writer of `A` behind the engine's back, as a writer
+/// that registers inside the eviction window would.
+fn fake_writer(tier: &Tier) {
+    tier.register(A, 1, 1);
 }
 
 #[test]
@@ -1753,7 +1851,8 @@ fn evict_undo_failure_is_retried_and_l1_kept() {
     let failures = AtomicUsize::new(3);
     set_layers_hook(&e, move |tier, _, u, phase| {
         if phase == Phase::After && u == L1_OFF {
-            lock(&h).push(tier.open(A, false).expect("open"));
+            fake_writer(tier);
+            lock(&h).push(());
         }
         if phase == Phase::Before
             && u == L1_BACK
@@ -1780,7 +1879,8 @@ fn evict_undo_failing_until_shutdown_is_repaired() {
     let b = Arc::clone(&broken);
     set_layers_hook(&e, move |tier, _, u, phase| {
         if phase == Phase::After && u == L1_OFF {
-            lock(&h).push(tier.open(A, false).expect("open"));
+            fake_writer(tier);
+            lock(&h).push(());
         }
         if phase == Phase::Before && u == L1_BACK && b.load(Ordering::SeqCst) {
             tier.stop.store(true, Ordering::SeqCst);
@@ -2112,15 +2212,19 @@ fn writer_release_refreshes_outstanding_reservations() {
 // ---------------------------------------------------------------------------
 
 fn metrics_env() -> (Env, Arc<Metrics>) {
+    metrics_env_with(cfg(), 1 << 40)
+}
+
+fn metrics_env_with(cfg: TierConfig, l1_total: u64) -> (Env, Arc<Metrics>) {
     let m = Arc::new(Metrics::new());
     let meta = Arc::new(FakeMeta::default());
-    let l1 = MemStore::new(1 << 40);
+    let l1 = MemStore::new(l1_total);
     let l2 = MemStore::new(1 << 40);
     let tier = Tier::with_metrics(
         meta.clone() as Arc<dyn MetaStore>,
         l1.clone() as Arc<dyn BlobStore>,
         Some(l2.clone() as Arc<dyn BlobStore>),
-        cfg(),
+        cfg,
         Some(m.clone()),
     );
     (Env { tier, meta, l1, l2 }, m)
@@ -2778,4 +2882,398 @@ fn panic_in_a_readers_copy_releases_its_chunks() {
     wait_until("the fetch completes", || fetcher.is_finished());
     fetcher.join().expect("join").expect("fetch");
     assert_eq!(e.l1.get(A).as_deref(), Some(&data[..]));
+}
+
+// ---------------------------------------------------------------------------
+// Admission of whole-blob fetches on reads
+// ---------------------------------------------------------------------------
+
+const MIB: u64 = 1 << 20;
+const GAP: Duration = Duration::from_millis(250);
+
+fn pat(len: u64) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8).collect()
+}
+
+/// Admission with a 250 ms episode gap, a 10 s window, 300 kB per episode
+/// and at most a quarter of L1 per fetch.
+fn admit_cfg() -> TierConfig {
+    let mut c = cfg();
+    c.episode_gap = GAP;
+    c.admit_window = Duration::from_secs(10);
+    c.admit_bytes = 300_000;
+    c.max_fetch_fraction = 0.25;
+    c
+}
+
+/// A 1 MiB tiered blob `A` (inode 2) in L2 only.
+fn admit_env(cfg: TierConfig, l1_total: u64) -> (Env, Arc<Metrics>, Vec<u8>) {
+    let (e, m) = metrics_env_with(cfg, l1_total);
+    let data = pat(MIB);
+    e.l2.put(A, &data);
+    e.meta.add_blob(A, MIB, false, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    (e, m, data)
+}
+
+fn read_off(h: &Handle, off: u64, len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    let n = h.read_at(&mut buf, off).expect("read");
+    buf.truncate(n);
+    buf
+}
+
+fn admissions(m: &Metrics, reason: &str, n: u64) -> bool {
+    has_line(
+        m,
+        &format!("tierfs_fetch_admissions_total{{reason=\"{reason}\",rule=\"default\"}} {n}"),
+    )
+}
+
+/// Nothing of `id` is in L1 or on its way there.
+fn not_fetched(e: &Env, id: BlobId) -> bool {
+    e.tier.current_fetch(id).is_none()
+        && !e.l1.has(id)
+        && lock(&e.l1.s.tmp).is_empty()
+        && !e.meta.state(id).in_l1
+}
+
+#[test]
+fn admission_single_small_episode_reads_through() {
+    let (e, m, data) = admit_env(admit_cfg(), 1 << 40);
+    e.tier.start().expect("start");
+    let h = e.tier.open_ino(2, false).expect("open");
+    for i in 0..3u64 {
+        let off = i * 4096;
+        assert_eq!(read_off(&h, off, 4096), &data[off as usize..][..4096]);
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(not_fetched(&e, A), "no fetch for a small episode");
+    assert!(lock(&e.tier.episodes).contains(A));
+    assert!(has_line(
+        &m,
+        "tierfs_read_bytes_total{source=\"l2\",rule=\"default\"} 12288"
+    ));
+    for r in ["episodes", "bytes", "pinned", "denied_space", "denied_size"] {
+        assert!(admissions(&m, r, 0), "{r}");
+    }
+    e.tier.shutdown();
+}
+
+#[test]
+fn admission_reads_within_the_gap_are_one_episode() {
+    let (e, m, data) = admit_env(admit_cfg(), 1 << 40);
+    let h = e.tier.open_ino(2, false).expect("open");
+    // Reads for longer than the gap, but never a gap apart.
+    for i in 0..10u64 {
+        let off = i * 4096;
+        assert_eq!(read_off(&h, off, 4096), &data[off as usize..][..4096]);
+        std::thread::sleep(GAP / 8);
+    }
+    assert!(not_fetched(&e, A));
+    assert!(admissions(&m, "episodes", 0));
+}
+
+#[test]
+fn admission_second_episode_within_the_window_fetches() {
+    let (e, m, data) = admit_env(admit_cfg(), 1 << 40);
+    e.tier.start().expect("start");
+    let h = e.tier.open_ino(2, false).expect("open");
+    assert_eq!(read_off(&h, 0, 4096), &data[..4096]);
+    assert!(not_fetched(&e, A));
+    std::thread::sleep(GAP + GAP / 2);
+    // Opens and closes are no boundary; a second handle continues.
+    let h2 = e.tier.open_ino(2, false).expect("open");
+    assert_eq!(read_off(&h2, 8192, 4096), &data[8192..][..4096]);
+    wait_until("fetch into L1", || e.meta.state(A).in_l1);
+    assert_eq!(e.l1.get(A).as_deref(), Some(&data[..]));
+    assert!(admissions(&m, "episodes", 1));
+    assert!(
+        !lock(&e.tier.episodes).contains(A),
+        "admitted blobs are forgotten"
+    );
+    // Both handles go on from L1.
+    let l2_reads = e.l2.reads();
+    assert_eq!(read_off(&h, 100_000, 10), &data[100_000..][..10]);
+    assert_eq!(read_off(&h2, 200_000, 10), &data[200_000..][..10]);
+    assert_eq!(e.l2.reads(), l2_reads);
+    e.tier.shutdown();
+}
+
+#[test]
+fn admission_long_episode_over_the_byte_limit_fetches() {
+    let (e, m, data) = admit_env(admit_cfg(), 1 << 40);
+    e.tier.start().expect("start");
+    let h = e.tier.open_ino(2, false).expect("open");
+    let chunk = 128 << 10;
+    // 256 KiB are not more than 300 kB.
+    for i in 0..2u64 {
+        let off = i * chunk;
+        assert_eq!(
+            read_off(&h, off, chunk as usize),
+            &data[off as usize..][..chunk as usize]
+        );
+    }
+    assert!(not_fetched(&e, A));
+    // 384 KiB are: this read already goes through the fetch.
+    assert_eq!(
+        read_off(&h, 2 * chunk, chunk as usize),
+        &data[2 * chunk as usize..][..chunk as usize]
+    );
+    assert!(admissions(&m, "bytes", 1));
+    wait_until("fetch into L1", || e.meta.state(A).in_l1);
+    assert_eq!(e.l1.get(A).as_deref(), Some(&data[..]));
+    e.tier.shutdown();
+}
+
+#[test]
+fn admission_denied_by_size_fraction() {
+    // A quarter of 2 MiB is less than the 1 MiB blob.
+    let (e, m, data) = admit_env(admit_cfg(), 2 * MIB);
+    let h = e.tier.open_ino(2, false).expect("open");
+    assert_eq!(read_off(&h, 0, 400_000), &data[..400_000]);
+    assert!(admissions(&m, "denied_size", 1));
+    assert!(not_fetched(&e, A));
+    // A denial is not checked again within the gap.
+    assert_eq!(read_off(&h, 400_000, 400_000), &data[400_000..800_000]);
+    assert!(admissions(&m, "denied_size", 1));
+    // After the gap the blob is asked about again (and denied again).
+    std::thread::sleep(GAP + GAP / 2);
+    assert_eq!(read_off(&h, 0, 10), &data[..10]);
+    assert!(admissions(&m, "denied_size", 2));
+    assert!(not_fetched(&e, A));
+    assert!(has_line(
+        &m,
+        "tierfs_read_bytes_total{source=\"l2\",rule=\"default\"} 800010"
+    ));
+}
+
+#[test]
+fn admission_denied_by_space() {
+    let mut c = admit_cfg();
+    c.max_fetch_fraction = 1.0;
+    // 4 MiB free, but a 1 MiB fetch would leave 3 MiB < min_free.
+    c.min_free = 3 * MIB + MIB / 2;
+    c.target_free = c.min_free;
+    let (e, m, data) = admit_env(c, 4 * MIB);
+    let h = e.tier.open_ino(2, false).expect("open");
+    assert_eq!(read_off(&h, 0, 400_000), &data[..400_000]);
+    assert!(admissions(&m, "denied_space", 1));
+    assert!(not_fetched(&e, A));
+}
+
+#[test]
+fn admission_evicts_to_make_room() {
+    let mut c = admit_cfg();
+    c.max_fetch_fraction = 1.0;
+    c.min_free = 2 * MIB + MIB / 2;
+    c.target_free = c.min_free;
+    let (e, m, data) = admit_env(c, 4 * MIB);
+    // A clean 1 MiB blob in L1: 3 MiB free, a fetch of A would leave 2.
+    e.l1.put(B, &pat(MIB));
+    e.l2.put(B, &pat(MIB));
+    e.meta.add_blob(B, MIB, true, true, false, 0);
+    e.meta.add_inode(3, B, Policy::Tiered);
+    e.tier.start().expect("start");
+    let h = e.tier.open_ino(2, false).expect("open");
+    assert_eq!(read_off(&h, 0, 400_000), &data[..400_000]);
+    assert!(admissions(&m, "bytes", 1));
+    assert!(!e.l1.has(B), "B evicted for A");
+    wait_until("fetch into L1", || e.meta.state(A).in_l1);
+    assert_eq!(e.l1.get(A).as_deref(), Some(&data[..]));
+    e.tier.shutdown();
+}
+
+#[test]
+fn admission_counts_the_bytes_running_fetches_still_copy() {
+    let mut c = cfg();
+    c.max_fetch_fraction = 1.0;
+    let (e, m) = metrics_env_with(c, 3 * MIB);
+    let (a, b) = (pat(2 * MIB), pat(2 * MIB));
+    e.l2.put(A, &a);
+    e.meta.add_blob(A, 2 * MIB, false, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    e.l2.put(B, &b);
+    e.meta.add_blob(B, 2 * MIB, false, true, false, 0);
+    e.meta.add_inode(3, B, Policy::Tiered);
+    // No workers: the fetch of A stays where its reader leaves it.
+    let (started, resume) = e.l2.arm_gate(A);
+    let ha = e.tier.open_ino(2, false).expect("open");
+    let t = std::thread::spawn(move || read_off(&ha, 0, 4096));
+    started.recv().expect("A's reader in L2");
+    assert!(e.tier.current_fetch(A).is_some());
+    assert_eq!(e.tier.fetch_outstanding(), 2 * MIB);
+    // 3 MiB free, but A still copies 2 MiB: B does not fit.
+    let hb = e.tier.open_ino(3, false).expect("open");
+    assert_eq!(read_off(&hb, 0, 4096), &b[..4096]);
+    assert!(admissions(&m, "denied_space", 1));
+    assert!(e.tier.current_fetch(B).is_none());
+    resume.send(()).expect("resume");
+    assert_eq!(t.join().expect("join"), &a[..4096]);
+    e.tier.ensure_l1(A).expect("finish A");
+    assert_eq!(e.l1.get(A).as_deref(), Some(&a[..]));
+    assert_eq!(e.tier.fetch_outstanding(), 0);
+}
+
+#[test]
+fn admission_admits_pinned_blobs_on_the_first_read() {
+    let mut c = admit_cfg();
+    c.admit_bytes = u64::MAX;
+    let (e, m, data) = admit_env(c, 1 << 40);
+    e.meta.add_inode(3, A, Policy::Pinned);
+    e.tier.start().expect("start");
+    let h = e.tier.open_ino(2, false).expect("open");
+    assert_eq!(read_off(&h, 0, 10), &data[..10]);
+    assert!(admissions(&m, "pinned", 1));
+    wait_until("fetch into L1", || e.meta.state(A).in_l1);
+    e.tier.shutdown();
+}
+
+#[test]
+fn l1_reads_do_not_touch_the_episodes() {
+    let (e, _m, data) = admit_env(admit_cfg(), 1 << 40);
+    e.l1.put(A, &data);
+    e.meta
+        .update_layers(
+            A,
+            LayerUpdate {
+                in_l1: Some(true),
+                ..Default::default()
+            },
+        )
+        .expect("flags");
+    let h = e.tier.open_ino(2, false).expect("open");
+    for i in 0..20u64 {
+        assert_eq!(
+            read_off(&h, i * 1000, 1000),
+            &data[(i * 1000) as usize..][..1000]
+        );
+    }
+    assert_eq!(e.l2.reads(), 0);
+    assert_eq!(lock(&e.tier.episodes).len(), 0);
+}
+
+#[test]
+fn ensure_l1_fails_with_no_space_for_a_blob_larger_than_l1() {
+    let (e, _m, _data) = admit_env(cfg(), MIB / 2);
+    assert!(matches!(e.tier.ensure_l1(A), Err(Error::NoSpace)));
+    assert!(matches!(e.tier.open_ino(2, true), Err(Error::NoSpace)));
+    assert!(not_fetched(&e, A));
+    assert!(lock(&e.tier.busy).is_empty());
+    // Reads still work, from L2 (the fetch is denied).
+    let h = e.tier.open_ino(2, false).expect("open");
+    assert_eq!(read_off(&h, 0, 10), &pat(10)[..]);
+    assert!(not_fetched(&e, A));
+}
+
+#[test]
+fn evicted_open_blob_reads_from_l2_and_is_admitted_again() {
+    let (e, m, data) = admit_env(admit_cfg(), 1 << 40);
+    e.l1.put(A, &data);
+    e.meta
+        .update_layers(
+            A,
+            LayerUpdate {
+                in_l1: Some(true),
+                ..Default::default()
+            },
+        )
+        .expect("flags");
+    m.l1_restored(A, MIB, RuleLabel::DEFAULT);
+    e.tier.start().expect("start");
+    let h = e.tier.open_ino(2, false).expect("open");
+    assert_eq!(read_off(&h, 0, 4096), &data[..4096]);
+    assert_eq!(e.l2.reads(), 0);
+
+    // A reader thread keeps reading while the blob is evicted.
+    let stop = Arc::new(AtomicBool::new(false));
+    let h = Arc::new(h);
+    let reader = {
+        let (h, stop, data) = (Arc::clone(&h), Arc::clone(&stop), data.clone());
+        std::thread::spawn(move || {
+            let mut n = 0u64;
+            while !stop.load(Ordering::SeqCst) {
+                let off = (n * 4096) % (MIB - 4096);
+                assert_eq!(read_off(&h, off, 4096), &data[off as usize..][..4096]);
+                n += 1;
+                // Slow enough to stay below the byte limit.
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            n
+        })
+    };
+    std::thread::sleep(Duration::from_millis(20));
+    let claim = e.tier.try_claim(A).expect("claim");
+    assert!(e.tier.evict_one(&claim).expect("evict"));
+    drop(claim);
+    assert!(!e.l1.has(A), "L1 file deleted at once");
+    assert!(has_line(
+        &m,
+        "tierfs_evict_open_blobs_total{rule=\"default\"} 1"
+    ));
+    // Reads within the gap stay one small episode: no fetch yet.
+    std::thread::sleep(Duration::from_millis(30));
+    stop.store(true, Ordering::SeqCst);
+    assert!(reader.join().expect("reader") > 0);
+    assert_eq!(lock(&h.state.st).layer, Layer::L2);
+    assert!(e.l2.reads() > 0);
+    assert!(e.tier.current_fetch(A).is_none() && !e.meta.state(A).in_l1);
+
+    // A second episode admits the blob again; the handle follows it to L1.
+    std::thread::sleep(GAP + GAP / 2);
+    assert_eq!(read_off(&h, 4096, 4096), &data[4096..8192]);
+    assert!(admissions(&m, "episodes", 1));
+    wait_until("fetch into L1", || e.meta.state(A).in_l1);
+    let l2_reads = e.l2.reads();
+    assert_eq!(read_off(&h, 500_000, 4096), &data[500_000..504_096]);
+    assert_eq!(e.l2.reads(), l2_reads, "served from L1 again");
+    assert_eq!(lock(&h.state.st).layer, Layer::L1);
+    e.tier.shutdown();
+}
+
+#[test]
+fn many_open_readers_do_not_fill_l1() {
+    // 40 blobs of 256 KiB in L2, all opened and read in two episodes, with
+    // an L1 of 4 MiB: before admission control every read fetched its
+    // blob and nothing could be evicted while it was open.
+    let mut c = admit_cfg();
+    c.min_free = MIB;
+    c.target_free = 2 * MIB;
+    c.evict_interval = Duration::from_millis(10);
+    let size = 256 << 10;
+    let l1_total = 4 * MIB;
+    let (e, m) = metrics_env_with(c, l1_total);
+    let mut handles = Vec::new();
+    for i in 0..40u64 {
+        let id = BlobId(0x1000 + u128::from(i));
+        e.l2.put(id, &pat(size));
+        e.meta.add_blob(id, size, false, true, false, 0);
+        e.meta.add_inode(100 + i, id, Policy::Tiered);
+        handles.push(e.tier.open_ino(100 + i, false).expect("open"));
+    }
+    e.tier.start().expect("start");
+    // Committed and temporary blobs.
+    let used = |e: &Env| l1_total - e.l1.space().expect("space").free;
+    let mut peak = 0;
+    for round in 0..3 {
+        for h in &handles {
+            assert_eq!(read_off(h, 0, 8192), &pat(8192)[..]);
+            peak = peak.max(used(&e));
+        }
+        if round < 2 {
+            std::thread::sleep(GAP + GAP / 2);
+        }
+    }
+    wait_until("fetches settle", || {
+        lock(&e.tier.busy).values().all(|b| b.fetch.is_none())
+    });
+    peak = peak.max(used(&e));
+    // At most min_free short of full, plus one fetch chunk of slack for
+    // a fetch that a reader fills while the check runs.
+    assert!(
+        peak <= l1_total - MIB + FETCH_CHUNK,
+        "L1 used {peak} of {l1_total}"
+    );
+    assert!(!admissions(&m, "episodes", 0), "some blobs were admitted");
+    e.tier.shutdown();
 }

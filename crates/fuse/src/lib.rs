@@ -29,6 +29,15 @@
 //! `fallocate` reserves L1 space instead of allocating it; see
 //! [`TierFs::op_fallocate`].
 //!
+//! A read of an evicted file is served by range, from L2 or through the
+//! chunks of a running fetch it needs, and the engine decides on its own
+//! when to fetch the whole blob into L1 (see the admission rule in
+//! `tierfs-tier`). An
+//! open for writing of an evicted file fetches it first and fails with
+//! `ENOSPC` if it does not fit into the free L1 space. The engine may evict
+//! a file that is open for reading; its handles go on reading from L2, so
+//! this crate needs no invalidation for it.
+//!
 //! Kernel page cache: with [`TierFs::with_keep_cache`], open and create
 //! reply with `FOPEN_KEEP_CACHE`, so the kernel keeps the cached pages of a
 //! file across opens. That is only correct while every content change
@@ -68,6 +77,8 @@
 //! - Truncation (`O_TRUNC` or `truncate`) opens the file for writing, so the
 //!   engine fetches the whole blob into L1 first if it was evicted, and
 //!   copies it first if it is shared (copy on write), even to truncate to 0.
+//!   If the evicted blob does not fit into the free L1 space, that open
+//!   fails with `ENOSPC`, like any open for writing of such a file.
 //! - An open counts as in use from the moment `op_open` starts. An unlink
 //!   that the kernel sends after its path lookup for that open but before
 //!   the FUSE open request arrives still deletes the file; the open then

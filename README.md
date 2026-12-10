@@ -29,8 +29,14 @@ database. So:
 - `cp` of a whole file (via `copy_file_range`) shares the blob, so copying
   from a pinned to a tiered directory writes no data. A later write to
   either file copies the blob first (copy on write).
-- A read of an evicted file is served from L2 by range right away, while the
-  whole blob is fetched back into L1 in the background.
+- A read of an evicted file is served from L2 by range right away. The
+  whole blob is fetched back into L1 only if it is read again in a second
+  episode within `admit_window`, or more than `admit_bytes` in one episode,
+  and only if it fits into the free L1 space (see
+  [Fetches and eviction](#fetches-and-eviction)).
+- Files that stay open for reading do not pin their data in L1: a clean,
+  uploaded file is evicted while it is open, and its handles go on reading
+  from L2.
 - With `encrypt = true`, a layer stores each blob in a chunked
   XChaCha20-Poly1305 format (64 KiB chunks, random access). L2 then only sees
   random blob names and ciphertext.
@@ -65,14 +71,51 @@ The main keys:
 | `[l1] encrypt`, `key_file` | encrypt L1 too, optional (default `false`) |
 | `[l2] path`, `encrypt`, `key_file` | remote layer, optional |
 | `[tiering]` | `upload_delay`, `upload_workers`, `fetch_workers`, `evict_interval` |
+| `[tiering]` | `episode_gap`, `admit_window`, `admit_bytes`, `max_fetch_fraction`: when a read fetches a whole blob (defaults `60s`, `30m`, `64M`, `0.25`) |
 | `[[rule]] path`, `policy` | prefix rules; the longest matching prefix wins |
 | `[[rule]] name` | optional value of the `rule` metrics label (default: the path) |
+
+`episode_gap` must be greater than 0, `admit_window` at least
+`episode_gap`, and `max_fetch_fraction` greater than 0 and at most 1.
+`admit_bytes = 0` fetches on the first read, as tierfs did before it had
+an admission rule.
 
 Without `[l2]` every path is pinned, and a `tiered` rule or default policy
 is an error. With `[l2]`, `min_free` and `target_free` are required. Sizes
 take K, M, G or T (powers of 1024) or plain bytes; durations take `ms`, `s`,
 `m` or `h`. Unknown keys are an error. A key file holds 32 raw bytes or 64
 hex characters and must not be readable by group or others.
+
+## Fetches and eviction
+
+A read of a file whose blob is not in L1 is served from L2 by range and
+does not write to L1 (read-through). tierfs counts the reads per blob in
+episodes: an episode is a run of reads with gaps shorter than
+`episode_gap`. Opening and closing the file does not start a new one. The
+whole blob is fetched into L1 in the background when
+
+- a second episode starts within `admit_window` after the previous one
+  ended, or
+- one episode has read more than `admit_bytes`, or
+- a pinned file uses the blob.
+
+Even then it stays on L2 if it is larger than `max_fetch_fraction` of the
+L1 filesystem, or if it does not fit into the free L1 space minus
+`min_free`, minus outstanding reservations, minus what running fetches
+still copy, after an eviction pass. Such a decision is retried at most
+once per `episode_gap`. tierfs keeps the episodes of up to 100,000 blobs in
+memory and forgets the least recently read ones beyond that, and all of
+them on restart.
+
+Writes are different: opening an evicted file for writing fetches the whole
+blob first, without the episode rule. If it does not fit into L1, the open
+fails with `ENOSPC` instead of filling the disk.
+
+The evictor evicts clean, uploaded, tiered files also while they are open
+for reading. Their handles notice it on their next read and continue from
+L2. The L1 copy is deleted at once; its space comes back when the last
+handle has let go of it, which idle handles do right away. A file open for
+writing, a dirty file and a pinned file are never evicted.
 
 ## Usage
 
@@ -114,6 +157,16 @@ coverage of evicted blobs, L1 and dirty-blob gauges, and FUSE operations and
 errors. The coverage and refetch series show whether evicting whole blobs
 wastes L1 space and L2 traffic.
 
+The fetch admission has its own series:
+
+- `tierfs_fetch_admissions_total{reason, rule}` counts the decisions on
+  reads of blobs not in L1. `reason` is `episodes`, `bytes` or `pinned`
+  when tierfs fetched the blob, and `denied_space` or `denied_size` when
+  the reads stayed on L2.
+- `tierfs_evict_open_blobs_total{rule}` counts evictions of files with open
+  read handles (they are also in `tierfs_evict_blobs_total`).
+- `tierfs_read_bytes_total{source="l2", rule}` is the read-through traffic.
+
 Every tiering series has a `rule` label: the `name` of the `[[rule]]` that
 matches the file (its path if it has no name), `default` for paths no rule
 matches, and `untracked` for events of blobs whose rule was never resolved.
@@ -151,9 +204,10 @@ times mean space pressure evicts blobs that are still in use.
 `tierfs_evict_residency_seconds` is the time a blob spent in L1, and
 `tierfs_refetch_interval_seconds` the time from an eviction to the refetch.
 
-Reading an evicted file copies each 64 KiB chunk it touches from L2 into the
-temporary L1 copy that the background fetch fills, so a later read of the
-same chunk comes from L1 and the fetch skips it. Every byte crosses L2 once.
+While a fetch runs, reading the file copies each 64 KiB chunk it touches
+from L2 into the temporary L1 copy that the fetch fills, so a later read of
+the same chunk comes from L1 and the fetch skips it. Within a fetch every
+byte crosses L2 once.
 
 ## Assumptions
 
@@ -395,7 +449,8 @@ above.
 
 This is a draft. Among others:
 
-- Truncating an evicted or shared file fetches or copies it first.
+- Truncating an evicted or shared file fetches or copies it first. If an
+  evicted file does not fit into L1, the truncation fails with `ENOSPC`.
 - `readdir` offsets are positions, so entries added or removed between two
   calls on one open directory can be skipped or repeated.
 - Eviction works on whole blobs; a large file is evicted or fetched as a

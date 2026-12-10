@@ -212,6 +212,11 @@ fn env() -> Env {
         upload_workers: 1,
         fetch_workers: 1,
         evict_interval: Duration::from_secs(3600),
+        // Admit every read at once.
+        episode_gap: Duration::from_secs(60),
+        admit_window: Duration::from_secs(1800),
+        admit_bytes: 0,
+        max_fetch_fraction: 1.0,
     };
     let tier = Tier::new(meta.clone(), l1.clone(), Some(l2.clone()), cfg);
     tier.start().unwrap();
@@ -520,4 +525,219 @@ fn statfs_follows_reservations_through_fallocate_and_truncate() {
     // running in parallel write megabytes to the same filesystem.
     assert!(after > during + 200_000, "{before} -> {during} -> {after}");
     e.fs.op_release(fh).unwrap();
+}
+
+/// An L1 store that pretends its filesystem has `cap` bytes: the free space
+/// is `cap` minus the bytes of the files under the store directory
+/// (temporary blobs included).
+struct CappedStore {
+    inner: LocalDirStore,
+    root: std::path::PathBuf,
+    cap: u64,
+    /// Held by `commit` and `space`, so the directory walk never misses a
+    /// blob that moves from `tmp/` to `blobs/`.
+    walk: std::sync::Mutex<()>,
+}
+
+/// Bytes of the files under `dir`, recursively.
+fn dir_bytes(dir: &std::path::Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_bytes(&e.path()),
+            Ok(_) => e.metadata().map(|m| m.len()).unwrap_or(0),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+impl BlobStore for CappedStore {
+    fn open(&self, id: BlobId, writable: bool) -> Result<Box<dyn BlobFile>> {
+        self.inner.open(id, writable)
+    }
+    fn create(&self, id: BlobId) -> Result<Box<dyn BlobFile>> {
+        self.inner.create(id)
+    }
+    fn commit(&self, id: BlobId) -> Result<()> {
+        let _walk = self.walk.lock().unwrap();
+        self.inner.commit(id)
+    }
+    fn abort(&self, id: BlobId) -> Result<()> {
+        self.inner.abort(id)
+    }
+    fn delete(&self, id: BlobId) -> Result<()> {
+        self.inner.delete(id)
+    }
+    fn exists(&self, id: BlobId) -> Result<bool> {
+        self.inner.exists(id)
+    }
+    fn space(&self) -> Result<Space> {
+        let _walk = self.walk.lock().unwrap();
+        Ok(Space {
+            total: self.cap,
+            free: self.cap.saturating_sub(dir_bytes(&self.root)),
+        })
+    }
+    fn list(&self) -> Result<Vec<BlobId>> {
+        self.inner.list()
+    }
+    fn allocated(&self, id: BlobId) -> Result<u64> {
+        self.inner.allocated(id)
+    }
+}
+
+/// Open file descriptors of this process that point at deleted files under
+/// `dir`.
+fn deleted_fds_under(dir: &std::path::Path) -> usize {
+    let prefix = dir.to_string_lossy().into_owned();
+    std::fs::read_dir("/proc/self/fd")
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| std::fs::read_link(e.path()).ok())
+                .map(|p| p.to_string_lossy().into_owned())
+                .filter(|p| p.starts_with(&prefix) && p.ends_with(" (deleted)"))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// Many tiered files stay open and are read in several episodes while L1
+/// is small. Before admission control every read of an evicted file
+/// fetched it into L1, and the evictor skipped open files, so L1 filled
+/// up. Now L1 stays below `cap - min_free`, open files are evicted, and
+/// their handles let go of the deleted L1 files.
+#[test]
+fn many_open_files_do_not_fill_a_small_l1() {
+    const MIB: u64 = 1 << 20;
+    let cap = 8 * MIB;
+    let min_free = 2 * MIB;
+    let files = 24u64;
+    let dir = tempfile::tempdir().unwrap();
+    let l1_root = dir.path().join("l1");
+    std::fs::create_dir(&l1_root).unwrap();
+    std::fs::create_dir(dir.path().join("l2")).unwrap();
+    let meta = Arc::new(SqliteMeta::open_in_memory(Policy::Tiered).unwrap());
+    let l1 = Arc::new(CappedStore {
+        inner: LocalDirStore::new(&l1_root).unwrap(),
+        root: l1_root.clone(),
+        cap,
+        walk: std::sync::Mutex::new(()),
+    });
+    let l2 = Arc::new(LocalDirStore::new(dir.path().join("l2")).unwrap());
+    let cfg = TierConfig {
+        min_free,
+        target_free: 3 * MIB,
+        upload_delay: Duration::ZERO,
+        upload_workers: 2,
+        fetch_workers: 2,
+        evict_interval: Duration::from_millis(20),
+        episode_gap: Duration::from_millis(50),
+        admit_window: Duration::from_secs(10),
+        admit_bytes: 64 * MIB,
+        max_fetch_fraction: 0.25,
+    };
+    let metrics = Arc::new(tierfs_metrics::Metrics::new());
+    let tier = Tier::with_metrics(
+        meta.clone(),
+        l1.clone(),
+        Some(l2.clone()),
+        cfg,
+        Some(metrics.clone()),
+    );
+    tier.start().unwrap();
+    let fs = TierFs::new(
+        meta.clone(),
+        tier.clone(),
+        Arc::new(Prefixes(vec!["/pin"])),
+        l1.clone(),
+    );
+    let data_of = |i: u64| -> Vec<u8> { (0..MIB).map(|b| ((b + i * 7) % 253) as u8).collect() };
+
+    // Write the files (L1 overflows the pretended cap for a while), then
+    // wait until they are uploaded and evicted below the threshold.
+    let mut inos = Vec::new();
+    for i in 0..files {
+        let (attr, fh) = fs
+            .op_create(ROOT_INO, n(&format!("f{i}")), 0o644, 0, RW, 0, 0)
+            .unwrap();
+        fs.op_write(fh, 0, &data_of(i)).unwrap();
+        fs.op_release(fh).unwrap();
+        inos.push(attr.ino);
+    }
+    fs.wait_reaper();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while dir_bytes(&l1_root) > cap - min_free {
+        assert!(Instant::now() < deadline, "setup: L1 never drained");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Watch the L1 usage while every file is open and read.
+    let stop = Arc::new(AtomicBool::new(false));
+    let peak = Arc::new(AtomicU64::new(0));
+    let watcher = {
+        let (stop, peak, l1) = (stop.clone(), peak.clone(), l1.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let used = cap - l1.space().unwrap().free;
+                peak.fetch_max(used, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })
+    };
+    let fhs: Vec<u64> = inos
+        .iter()
+        .map(|&ino| fs.op_open(ino, libc::O_RDONLY).unwrap())
+        .collect();
+    for round in 0..4u64 {
+        for (i, &fh) in fhs.iter().enumerate() {
+            let off = round * 128 * 1024;
+            let got = fs.op_read(fh, off, 64 * 1024).unwrap();
+            let want = data_of(i as u64);
+            assert_eq!(got, &want[off as usize..][..64 * 1024], "file {i}");
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    // Let running fetches end.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while dir_bytes(&l1_root.join("tmp")) > 0 {
+        assert!(Instant::now() < deadline, "fetches did not end");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    stop.store(true, Ordering::SeqCst);
+    watcher.join().unwrap();
+    let peak = peak.load(Ordering::SeqCst);
+    assert!(
+        peak <= cap - min_free + 64 * 1024,
+        "L1 used {peak} bytes of {cap} (min_free {min_free})"
+    );
+    let text = metrics.encode().unwrap();
+    let count = |series: &str| -> u64 {
+        text.lines()
+            .find_map(|l| l.strip_prefix(series).map(|v| v.trim().parse().unwrap()))
+            .unwrap_or(0)
+    };
+    assert!(
+        count("tierfs_fetch_admissions_total{reason=\"episodes\",rule=\"default\"}") > 0,
+        "{text}"
+    );
+    assert!(
+        count("tierfs_fetch_admissions_total{reason=\"denied_space\",rule=\"default\"}") > 0
+            || count("tierfs_evict_open_blobs_total{rule=\"default\"}") > 0,
+        "{text}"
+    );
+    // Idle handles of evicted files hold no deleted L1 file.
+    assert_eq!(deleted_fds_under(&l1_root), 0);
+    // Every file still reads correctly through its open handle.
+    for (i, &fh) in fhs.iter().enumerate() {
+        let got = fs.op_read(fh, 900 * 1024, 4096).unwrap();
+        assert_eq!(got, &data_of(i as u64)[900 * 1024..][..4096], "file {i}");
+    }
+    for fh in fhs {
+        fs.op_release(fh).unwrap();
+    }
+    fs.wait_reaper();
+    drop(fs);
+    tier.shutdown();
 }

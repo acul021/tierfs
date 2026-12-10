@@ -52,8 +52,16 @@ fn fresh_exposition_has_all_series() {
         "tierfs_dirty_blobs",
         "tierfs_dirty_bytes",
         "tierfs_open_handles",
+        "tierfs_evict_open_blobs_total{rule=\"default\"}",
     ] {
         assert_series(&t, name, "0");
+    }
+    for a in Admission::ALL {
+        let series = format!(
+            "tierfs_fetch_admissions_total{{reason=\"{}\",rule=\"default\"}}",
+            a.as_str()
+        );
+        assert_series(&t, &series, "0");
     }
     for origin in Origin::ALL {
         let origin = origin.as_str();
@@ -746,4 +754,37 @@ fn relabel_moves_later_events_to_the_new_rule() {
     let t = text(&m);
     assert_series(&t, "tierfs_evict_blobs_total{rule=\"bulk\"}", "1");
     assert_series(&t, "tierfs_evict_blobs_total{rule=\"/scratch\"}", "0");
+}
+
+#[test]
+fn admissions_open_evictions_and_reads_with_a_rule() {
+    let m = Metrics::new();
+    m.fetch_admission(Admission::Bytes, RuleLabel::DEFAULT);
+    m.fetch_admission(Admission::DeniedSpace, RuleLabel::DEFAULT);
+    m.fetch_admission(Admission::DeniedSpace, RuleLabel::DEFAULT);
+    let id = BlobId(7);
+    m.l1_restored(id, 4 * MIB, RuleLabel::DEFAULT);
+    m.evict_open(id);
+    m.evict(id, 4 * MIB, None);
+    // Untracked now: a second open eviction counts as untracked.
+    m.evict_open(id);
+    m.read_with_rule(RuleLabel::DEFAULT, Layer::L2, 1000);
+    let t = text(&m);
+    assert_series(
+        &t,
+        "tierfs_fetch_admissions_total{reason=\"bytes\",rule=\"default\"}",
+        "1",
+    );
+    assert_series(
+        &t,
+        "tierfs_fetch_admissions_total{reason=\"denied_space\",rule=\"default\"}",
+        "2",
+    );
+    assert_series(&t, "tierfs_evict_open_blobs_total{rule=\"default\"}", "1");
+    assert_series(&t, "tierfs_evict_open_blobs_total{rule=\"untracked\"}", "1");
+    assert_series(
+        &t,
+        "tierfs_read_bytes_total{source=\"l2\",rule=\"default\"}",
+        "1000",
+    );
 }

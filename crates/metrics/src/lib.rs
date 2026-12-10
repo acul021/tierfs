@@ -19,15 +19,22 @@
 //!   a write changes its size. Report sizes only after the `set_len` or
 //!   write that produced them succeeded. Tracked sizes are capped at
 //!   [`MAX_TRACKED_SIZE`].
-//! - Whole-blob fetch: call [`Metrics::fetch_started`] on every L2 read,
-//!   before that read's [`Metrics::read_at`], so the read counts toward the
-//!   coverage of the fetched copy. Repeated calls while a fetch is pending
-//!   keep the coverage gathered so far. Call [`Metrics::fetch`] only when a
-//!   copy into L1 actually completed and [`Metrics::fetch_failed`] only when
-//!   a copy failed. Call neither when the fetch found the blob already in
-//!   L1.
+//! - Whole-blob fetch: call [`Metrics::fetch_started`] on every read that
+//!   goes through a fetch in progress, before that read's
+//!   [`Metrics::read_at`], so the read counts toward the coverage of the
+//!   fetched copy. Repeated calls while a fetch is pending keep the coverage
+//!   gathered so far. Call [`Metrics::fetch`] only when a copy into L1
+//!   actually completed and [`Metrics::fetch_failed`] only when a copy
+//!   failed. Call neither when the fetch found the blob already in L1.
 //! - Report every read with [`Metrics::read_at`], including reads served
-//!   from L2 and reads served from the temporary blob of a fetch (as L1).
+//!   from L2 and reads served from the temporary blob of a fetch (as L1). A
+//!   read from L2 that starts no fetch (read-through) has no coverage entry:
+//!   report it with [`Metrics::read_with_rule`] and the rule the caller
+//!   looked up for the blob, so `read_bytes_total{source="l2"}` keeps its
+//!   rule.
+//! - Report every admission decision on a read of a blob not in L1 with
+//!   [`Metrics::fetch_admission`], and call [`Metrics::evict_open`] before
+//!   [`Metrics::evict`] for a blob evicted while read handles are open.
 //! - Bind the HTTP server ([`serve`], config key `metrics_listen`) to a
 //!   trusted interface only. It bounds the time per connection but not the
 //!   number of connections.
@@ -100,6 +107,26 @@
 //!   ones mean nobody wanted them anymore.
 //! - `evict_residency_seconds`: the time from creation, fetch or startup to
 //!   eviction.
+//!
+//! # Fetch admission and open evictions
+//!
+//! - `fetch_admissions_total{reason, rule}`: decisions on reads of blobs not
+//!   in L1. `reason` is one of `episodes`, `bytes`, `pinned` (admitted: the
+//!   engine fetches the whole blob) or `denied_space`, `denied_size`
+//!   (denied: the reads stay on L2). Reads that meet neither admission rule
+//!   make no decision and are not counted. Five reasons per rule, so the
+//!   series count is five times the rules plus two.
+//!   Admitted share per rule:
+//!   `sum by (rule) (rate(tierfs_fetch_admissions_total{reason=~"episodes|bytes|pinned"}[1h])) / sum by (rule) (rate(tierfs_fetch_admissions_total[1h]))`.
+//!   Many `denied_space` decisions mean L1 is too small for the blobs read
+//!   repeatedly; many `denied_size` ones that `max_fetch_fraction` keeps
+//!   large blobs on L2.
+//! - Read-through traffic, the bytes served from L2 without landing in L1
+//!   first, is `read_bytes_total{source="l2"}` per rule. It also contains
+//!   the chunks a read copies into a running fetch.
+//! - `evict_open_blobs_total{rule}`: evictions of blobs with open read
+//!   handles (also counted in `evict_blobs_total`). The handles go on
+//!   reading from L2.
 
 mod coverage;
 mod server;
@@ -299,6 +326,51 @@ struct SourceRuleLabels {
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct RuleLabels {
     rule: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct ReasonRuleLabels {
+    reason: &'static str,
+    rule: String,
+}
+
+/// An admission decision on a read of a blob that is not in L1: whether the
+/// engine starts a whole-blob fetch, and why. The values of the `reason`
+/// label of `fetch_admissions_total`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Admission {
+    /// Admitted: a second read episode within the admit window.
+    Episodes,
+    /// Admitted: one episode read more than the byte limit.
+    Bytes,
+    /// Admitted: a pinned inode uses the blob.
+    Pinned,
+    /// Denied: the blob does not fit into the free L1 space, even after
+    /// an eviction pass.
+    DeniedSpace,
+    /// Denied: the blob is larger than the allowed fraction of L1.
+    DeniedSize,
+}
+
+impl Admission {
+    /// Every decision, in declaration order.
+    pub const ALL: [Admission; 5] = [
+        Admission::Episodes,
+        Admission::Bytes,
+        Admission::Pinned,
+        Admission::DeniedSpace,
+        Admission::DeniedSize,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Admission::Episodes => "episodes",
+            Admission::Bytes => "bytes",
+            Admission::Pinned => "pinned",
+            Admission::DeniedSpace => "denied_space",
+            Admission::DeniedSize => "denied_size",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -513,6 +585,7 @@ pub struct Metrics {
     fetch_bytes: Family<RuleLabels, Counter>,
     fetch_blobs: Family<RuleLabels, Counter>,
     fetch_seconds: HistogramFamily<RuleLabels>,
+    fetch_admissions: Family<ReasonRuleLabels, Counter>,
 
     upload_bytes: Family<RuleLabels, Counter>,
     upload_blobs: Family<RuleLabels, Counter>,
@@ -522,6 +595,7 @@ pub struct Metrics {
 
     evict_bytes: Family<RuleLabels, Counter>,
     evict_blobs: Family<RuleLabels, Counter>,
+    evict_open_blobs: Family<RuleLabels, Counter>,
     evict_untracked_blobs: Counter,
     evict_untracked_bytes: Counter,
     evict_idle_seconds: HistogramFamily<RuleLabels>,
@@ -619,6 +693,7 @@ impl Metrics {
             fetch_bytes: Family::default(),
             fetch_blobs: Family::default(),
             fetch_seconds: Family::new_with_constructor(transfer_histogram),
+            fetch_admissions: Family::default(),
             upload_bytes: Family::default(),
             upload_blobs: Family::default(),
             upload_seconds: Family::new_with_constructor(transfer_histogram),
@@ -626,6 +701,7 @@ impl Metrics {
             upload_raced: Family::default(),
             evict_bytes: Family::default(),
             evict_blobs: Family::default(),
+            evict_open_blobs: Family::default(),
             evict_untracked_blobs: Counter::default(),
             evict_untracked_bytes: Counter::default(),
             evict_idle_seconds: Family::new_with_constructor(age_histogram),
@@ -716,6 +792,7 @@ impl Metrics {
                 &self.upload_raced,
                 &self.evict_bytes,
                 &self.evict_blobs,
+                &self.evict_open_blobs,
                 &self.refetch_blobs,
                 &self.refetch_bytes,
             ] {
@@ -732,6 +809,12 @@ impl Metrics {
             }
             let _ = self.l1_resident_bytes.get_or_create(&l);
             let _ = self.l1_resident_blobs.get_or_create(&l);
+            for a in Admission::ALL {
+                let _ = self.fetch_admissions.get_or_create(&ReasonRuleLabels {
+                    reason: a.as_str(),
+                    rule: l.rule.clone(),
+                });
+            }
             for origin in Origin::ALL {
                 let origin = origin.as_str();
                 for size in SIZE_CLASSES {
@@ -793,6 +876,11 @@ impl Metrics {
             self.fetch_seconds.clone(),
         );
         r.register(
+            "fetch_admissions",
+            "Decisions on reads of blobs not in L1 whether to fetch the whole blob, by reason (episodes, bytes, pinned: admitted; denied_space, denied_size: denied, the reads stay on L2) and rule",
+            self.fetch_admissions.clone(),
+        );
+        r.register(
             "upload_bytes",
             "Bytes of blobs uploaded from L1 to L2, by rule",
             self.upload_bytes.clone(),
@@ -826,6 +914,11 @@ impl Metrics {
             "evict_blobs",
             "Blobs evicted from L1, by rule",
             self.evict_blobs.clone(),
+        );
+        r.register(
+            "evict_open_blobs",
+            "Blobs evicted from L1 while read handles were open (they go on reading from L2), by rule",
+            self.evict_open_blobs.clone(),
         );
         r.register(
             "evict_untracked_blobs",
@@ -969,6 +1062,13 @@ impl Metrics {
         self.count_read(rule, source, bytes);
     }
 
+    /// A read of `bytes` bytes served from `source`, counted with `rule`.
+    /// For reads the coverage tracker does not cover, such as reads from L2
+    /// that start no fetch, where the caller knows the rule of the blob.
+    pub fn read_with_rule(&self, rule: RuleLabel, source: Layer, bytes: u64) {
+        self.count_read(rule, source, bytes);
+    }
+
     /// A write through the filesystem of `bytes` bytes to a file with `policy`.
     pub fn write(&self, policy: Policy, bytes: u64) {
         self.write_bytes
@@ -1090,6 +1190,25 @@ impl Metrics {
                 .get_or_create(&l)
                 .observe(interval.as_secs_f64());
         }
+    }
+
+    /// An admission decision on a read of a blob not in L1, for a blob with
+    /// rule label `rule`.
+    pub fn fetch_admission(&self, decision: Admission, rule: RuleLabel) {
+        self.fetch_admissions
+            .get_or_create(&ReasonRuleLabels {
+                reason: decision.as_str(),
+                rule: self.rule_name(rule).to_string(),
+            })
+            .inc();
+    }
+
+    /// Blob `id` is being evicted while read handles are open. Call it
+    /// before [`evict`](Self::evict), which drops the blob's tracking entry
+    /// and with it the rule.
+    pub fn evict_open(&self, id: BlobId) {
+        let l = self.rule_labels(self.coverage.rule_of(id).unwrap_or(RuleLabel::UNTRACKED));
+        self.evict_open_blobs.get_or_create(&l).inc();
     }
 
     /// Blob `id` of `bytes` bytes was uploaded to L2 in `elapsed`. `raced`

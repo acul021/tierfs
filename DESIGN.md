@@ -97,10 +97,33 @@ then marks it clean. If a write happens during the upload, the blob stays
 dirty and is uploaded again later.
 
 A read of a file whose blob is in L1 is served from L1. A read of an evicted
-file is served at once, by range, through a shared background fetch:
+file is served at once, by range. Whether it also brings the whole blob back
+into L1 is the admission rule:
 
-- The first read starts a fetch of the whole blob into a temporary blob in
-  L1. The fetch tracks which 64 KiB chunks it already holds.
+- Reads of one blob with gaps shorter than `episode_gap` form an episode.
+  Opens and closes do not split an episode.
+- A second episode within `admit_window` after the end of the previous
+  one, or an episode that read more than `admit_bytes`, admits the blob.
+  So does a pinned inode that uses it.
+- An admitted blob is still not fetched if it is larger than
+  `max_fetch_fraction` of the L1 filesystem, or if it does not fit into the
+  effective free space above `min_free` (free space minus outstanding
+  reservations minus the bytes running fetches still copy) even after an
+  eviction pass.
+- Until then, and for blobs that are denied, reads go to L2 directly and
+  write nothing to L1. A denied blob is asked about again after at most
+  `episode_gap`.
+
+The episodes live in a bounded in-memory map (100,000 blobs, least recently
+read dropped first) that only reads from L2 update. The motivation is an
+application that keeps many files open for a long time and reads each of
+them now and then: fetching every touched blob filled L1 to 100% while
+the evictor skipped the open files.
+
+An admitted read fetches through a shared fetch:
+
+- The admitting read starts a fetch of the whole blob into a temporary blob
+  in L1. The fetch tracks which 64 KiB chunks it already holds.
 - Each read copies the chunks of its range that are missing from L2 into the
   temporary blob and serves the range from there. A chunk that another
   thread is copying is waited for, not copied twice.
@@ -108,8 +131,10 @@ file is served at once, by range, through a shared background fetch:
   reads filled. When every chunk is present, the temporary blob is committed
   and the file is served from L1.
 
-Every byte crosses L2 once, and concurrent readers share one fetch. A write
-to an evicted file waits until the whole blob is in L1.
+Within a fetch every byte crosses L2 once, and concurrent readers share one
+fetch. A write to an evicted file waits until the whole blob is in L1. It
+skips the episode rule, but if the blob does not fit into L1 even after an
+eviction pass, the write fails with `ENOSPC`.
 
 A fetch, an upload, an eviction and a delete of the same blob never run at
 the same time. A delete cancels an upload or fetch in progress, which then
@@ -121,8 +146,20 @@ An eviction thread checks the free space of the L1 filesystem every
 `evict_interval`. When free space drops below `min_free`, it evicts the L1
 copies of clean tiered blobs, least recently used first, until `target_free`
 is free again. "Used" means opened or read. Writes and closes do not count.
-A blob is never evicted while it has an open handle, while it is dirty, or
+A blob is never evicted while it has an open writer, while it is dirty, or
 while any inode that uses it is pinned.
+
+Open read handles do not keep a blob in L1. The evictor marks the blob as
+not in L1, bumps an eviction counter of the blob, checks once more that no
+writer appeared and nothing was written (and undoes the eviction if one
+did), and deletes the L1 copy. A handle that reads from L1 compares that
+counter with the value it saw when it opened the L1 file, one atomic load
+per read. When the value changed, it drops the L1 file and reads from L2,
+or from a new L1 copy if the blob was fetched back meanwhile. Idle handles
+drop the file at once, so the space comes back without waiting for them.
+A reader cannot see wrong data across the switch: a clean blob without a
+writer has the same bytes in both layers, and a read still in flight on the
+deleted file reads the old file, which stays intact until it is closed.
 
 Eviction works on whole blobs. A large file is evicted or fetched as a
 whole.
@@ -168,6 +205,9 @@ does tierfs need to evict parts of a blob?
 The signals for that are the read coverage of a blob at eviction (how much
 of it was read while it was in L1, at 4 MiB granularity), refetches (blobs
 fetched back soon after they were evicted), and the idle time at eviction.
+The fetch admission reports its decisions by reason
+(`tierfs_fetch_admissions_total`), and evictions of open files have their
+own counter (`tierfs_evict_open_blobs_total`).
 Every tiering series has a `rule` label taken from the matching
 `[[rule]]`, so the answer can differ per directory. The number of series
 grows with the number of rules, not the number of files.
@@ -196,7 +236,8 @@ tierfs is correct only under these assumptions:
 The draft has these known gaps, collected from the crate docs:
 
 - Truncating a file (`O_TRUNC` or `truncate`) opens it for writing. If it
-  was evicted, the whole blob is fetched first. If it is shared, it is
+  was evicted, the whole blob is fetched first, and the truncation fails
+  with `ENOSPC` if the blob does not fit into L1. If it is shared, it is
   copied first, even to truncate to 0.
 - An unlink that the kernel sends after the path lookup of an open, but
   before the open request arrives, still deletes the file. The open then
