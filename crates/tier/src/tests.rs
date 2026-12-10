@@ -3755,7 +3755,8 @@ fn concurrent_admissions_cannot_share_free_bytes() {
     let (in_tx, in_rx) = mpsc::channel();
     let (resume_tx, resume_rx) = mpsc::channel::<()>();
     let (in_tx, resume_rx) = (Mutex::new(in_tx), Mutex::new(resume_rx));
-    let calls = AtomicUsize::new(0);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_seen = Arc::clone(&calls);
     *lock(&e.l1.s.on_space) = Some(Arc::new(move || {
         if calls.fetch_add(1, Ordering::SeqCst) == 1 {
             lock(&in_tx).send(()).ok();
@@ -3764,13 +3765,73 @@ fn concurrent_admissions_cannot_share_free_bytes() {
     }));
     let ta = std::thread::spawn(move || read_off(&ha, 0, 4096));
     in_rx.recv().expect("A in its space check");
-    // B's admission runs meanwhile (or waits for A's, with `reserving`).
+    // B's admission runs meanwhile, or waits for A's with `reserving`.
+    // Either way it gets that far before A goes on.
     let tb = std::thread::spawn(move || read_off(&hb, 0, 4096));
-    std::thread::sleep(Duration::from_millis(100));
+    wait_until("B waits for reserving or checks the space", || {
+        e.tier.reserving_waiters.load(Ordering::SeqCst) > 0 || calls_seen.load(Ordering::SeqCst) > 2
+    });
     resume_tx.send(()).expect("resume");
     assert_eq!(ta.join().expect("A"), &pat(4096)[..]);
     assert_eq!(tb.join().expect("B"), &pat(4096)[..]);
     // 3 MiB fit one 2 MiB fetch, not two.
     assert!(admissions(&m, "bytes", 1), "one admitted");
     assert!(admissions(&m, "denied_space", 1), "one denied");
+}
+
+/// A by-id reader moved to L2 by an eviction of `A` (in L1 and L2 as
+/// "cached", inode 2).
+fn by_id_reader_on_l2(e: &Env) -> Handle {
+    e.l1.put(A, b"cached");
+    e.l2.put(A, b"cached");
+    e.meta.add_blob(A, 6, true, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    let r = e.tier.open(A, false).expect("open");
+    assert_eq!(read_all(&r, 16), b"cached");
+    evict_now(e);
+    assert_eq!(read_all(&r, 16), b"cached");
+    assert_eq!(lock(&r.state.st).layer, Layer::L2);
+    r
+}
+
+fn evict_now(e: &Env) {
+    let claim = e.tier.try_claim(A).expect("claim");
+    assert!(e.tier.evict_one(&claim).expect("evict"));
+}
+
+/// Writes "NEW" through inode 2, uploads and evicts `A` again.
+fn rewrite_upload_evict(e: &Env) {
+    let w = e.tier.open_ino(2, true).expect("open writer");
+    w.write_at(b"NEW", 0).expect("write");
+    drop(w);
+    assert_eq!(e.tier.upload_pass().expect("upload"), 1);
+    evict_now(e);
+}
+
+#[test]
+fn failed_l1_open_does_not_consume_the_generation() {
+    let e = env_with(admit_cfg(), true, 1 << 40);
+    let r = by_id_reader_on_l2(&e);
+    e.tier.ensure_l1(A).expect("fetch back");
+    // The reader's switch to L1 fails once.
+    let saved = lock(&e.l1.s.committed).remove(&A).expect("L1 copy");
+    assert_eq!(read_all(&r, 16), b"cached");
+    assert_eq!(lock(&r.state.st).layer, Layer::L2);
+    lock(&e.l1.s.committed).insert(A, saved);
+    // No fetch from here on, so no new generation.
+    rewrite_upload_evict(&e);
+    assert_eq!(read_all(&r, 16), b"NEWhed", "no pre-upload bytes");
+}
+
+#[test]
+fn failed_l2_reopen_fails_the_read_instead_of_serving_old_bytes() {
+    let e = env_with(admit_cfg(), true, 1 << 40);
+    let r = by_id_reader_on_l2(&e);
+    e.tier.ensure_l1(A).expect("fetch back");
+    rewrite_upload_evict(&e);
+    let saved = lock(&e.l2.s.committed).remove(&A).expect("L2 copy");
+    let mut buf = [0u8; 16];
+    assert!(r.read_at(&mut buf, 0).is_err(), "no stale bytes");
+    lock(&e.l2.s.committed).insert(A, saved);
+    assert_eq!(read_all(&r, 16), b"NEWhed");
 }

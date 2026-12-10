@@ -257,6 +257,8 @@
 //! final. Only the space comes back late.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
@@ -449,6 +451,7 @@ impl FileState {
         self.layer = Layer::L1;
         self.writable = writable;
         self.evict_watch = Some(watch);
+        self.l2_last_write = None;
     }
 }
 
@@ -504,6 +507,9 @@ pub struct Tier {
     clock_skew: AtomicU64,
     metrics: Option<Arc<Metrics>>,
     outstanding: Mutex<Outstanding>,
+    /// Threads waiting for `reserving` (tests only).
+    #[cfg(test)]
+    reserving_waiters: AtomicUsize,
     /// Bytes of copies on write that passed the space check and are not
     /// committed or discarded yet (see `CowInflight`).
     cow_inflight: AtomicU64,
@@ -1089,6 +1095,8 @@ impl Tier {
             metrics,
             outstanding: Mutex::new(Outstanding::default()),
             cow_inflight: AtomicU64::new(0),
+            #[cfg(test)]
+            reserving_waiters: AtomicUsize::new(0),
             reserving: Mutex::new(()),
             stop: AtomicBool::new(false),
             sleep: Mutex::new(()),
@@ -1381,7 +1389,7 @@ impl Tier {
     /// `Error::NoSpace` if it still does not fit (a candidate can turn
     /// unevictable meanwhile, e.g. by being opened).
     pub fn reserve(&self, id: BlobId, bytes: u64) -> Result<u64> {
-        let _serial = lock(&self.reserving);
+        let _serial = self.lock_reserving();
         let old = self.reservation_of(id)?;
         if bytes <= old {
             return Ok(old);
@@ -1740,31 +1748,35 @@ impl Tier {
     /// claim ends between the layer check and the claim check, either the
     /// eviction completed (then no write slipped in and L2 is current) or
     /// its undo bumped `fetch_gen`, which the next call sees.
-    #[must_use]
-    fn maybe_switch_to_l1(&self, st: &mut FileState) -> bool {
+    ///
+    /// The generation counts as seen only once the state is settled: on L1,
+    /// or on L2 with the current L2 object. A failed L1 open leaves it
+    /// stale, so the next read checks again. A failed reopen of the L2
+    /// object drops the state's file and returns the error: the read fails
+    /// instead of serving the old object, and the next access reopens the
+    /// blob from its current layer.
+    fn maybe_switch_to_l1(&self, st: &mut FileState) -> Result<bool> {
         let gen = self.fetch_gen.load(Ordering::SeqCst);
         if st.l2_seen_gen == gen {
-            return true;
+            return Ok(true);
         }
         let watch = self.evict_watch(st.id);
         let bs = match self.meta.blob(st.id) {
             Ok(bs) => bs,
             Err(e) => {
                 warn!("tier: blob state of {}: {e}", st.id);
-                return true;
+                return Ok(true);
             }
         };
         if !bs.in_l1 && self.non_fetch_claim_held(st.id) {
-            return false;
+            return Ok(false);
         }
         if !bs.in_l1 && st.l2_last_write != Some(bs.last_write) {
             // Written in L1 since this state opened its L2 file (the blob
             // was fetched back, which bumped `fetch_gen`), uploaded and
             // evicted again: the upload replaced the L2 object, and the
             // open file may still be the old one. Open the current one.
-            let Some(l2) = self.l2.as_ref() else {
-                return true;
-            };
+            let l2 = self.l2.as_ref().ok_or(Error::NotFound)?;
             match l2.open(st.id, false) {
                 Ok(f) => {
                     debug!("tier: handle of {} reopened its L2 copy", st.id);
@@ -1772,25 +1784,29 @@ impl Tier {
                     st.l2_last_write = Some(bs.last_write);
                 }
                 Err(e) => {
-                    // Keep the generation stale, so the next read retries.
                     warn!("tier: cannot reopen L2 copy of {}: {e}", st.id);
-                    return true;
+                    st.file = None;
+                    st.l2_last_write = None;
+                    return Err(e);
                 }
             }
         }
-        st.l2_seen_gen = gen;
-        if bs.in_l1 {
-            match self.open_l1(st.id, false, bs.size) {
-                Ok(f) => {
-                    debug!("tier: handle of {} switched to L1", st.id);
-                    st.set_l1_file(f, false, watch);
-                }
-                // Evicted again since the layer check.
-                Err(Error::NotFound) => debug!("tier: L1 copy of {} gone again", st.id),
-                Err(e) => warn!("tier: cannot open L1 copy of {}: {e}", st.id),
-            }
+        if !bs.in_l1 {
+            st.l2_seen_gen = gen;
+            return Ok(true);
         }
-        true
+        match self.open_l1(st.id, false, bs.size) {
+            Ok(f) => {
+                debug!("tier: handle of {} switched to L1", st.id);
+                st.set_l1_file(f, false, watch);
+                st.l2_seen_gen = gen;
+            }
+            // Evicted again since the layer check: the next read checks
+            // again (the generation stays stale).
+            Err(Error::NotFound) => debug!("tier: L1 copy of {} gone again", st.id),
+            Err(e) => warn!("tier: cannot open L1 copy of {}: {e}", st.id),
+        }
+        Ok(true)
     }
 
     /// Copy on write of the blob `old` of `ino`, seen by `handle` at
@@ -1813,7 +1829,7 @@ impl Tier {
         // `reserving`; the copy itself runs without it, so its size counts
         // as in flight (`cow_inflight`) until it is committed or discarded.
         let inflight = {
-            let _serial = lock(&self.reserving);
+            let _serial = self.lock_reserving();
             let size = src.len()?;
             self.make_room(size).inspect_err(|e| {
                 if matches!(e, Error::NoSpace) {
@@ -2062,6 +2078,16 @@ impl Tier {
         lock(&self.busy).get(&id).and_then(|e| e.fetch.clone())
     }
 
+    /// Locks `reserving`. Tests can see who waits for it.
+    fn lock_reserving(&self) -> MutexGuard<'_, ()> {
+        #[cfg(test)]
+        self.reserving_waiters.fetch_add(1, Ordering::SeqCst);
+        let g = lock(&self.reserving);
+        #[cfg(test)]
+        self.reserving_waiters.fetch_sub(1, Ordering::SeqCst);
+        g
+    }
+
     /// The time the episode map works with. Tests move it forward with
     /// `clock_skew` instead of sleeping.
     fn episode_now(&self) -> Instant {
@@ -2114,7 +2140,7 @@ impl Tier {
     fn start_for_write(&self, id: BlobId) -> Result<Started> {
         loop {
             'held: {
-                let _serial = lock(&self.reserving);
+                let _serial = self.lock_reserving();
                 let held = lock(&self.busy).get(&id).map(|e| e.fetch.clone());
                 match held {
                     Some(Some(f)) => return Ok(Started::Fetch(f)),
@@ -2243,7 +2269,7 @@ impl Tier {
         let Some(reason) = admit else {
             return Admit::No(rule_out);
         };
-        let _serial = lock(&self.reserving);
+        let _serial = self.lock_reserving();
         if let Some(f) = self.current_fetch(id) {
             return Admit::Fetch(f);
         }
@@ -3273,7 +3299,7 @@ impl Handle {
         loop {
             let (file, id, on_l2) = {
                 let mut st = self.ready(false)?;
-                if st.layer == Layer::L2 && !self.tier.maybe_switch_to_l1(&mut st) {
+                if st.layer == Layer::L2 && !self.tier.maybe_switch_to_l1(&mut st)? {
                     let id = st.id;
                     drop(st);
                     self.tier.wait_claim_change(id);
