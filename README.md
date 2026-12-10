@@ -265,9 +265,11 @@ A systemd unit is in [`deploy/tierfs.service`](deploy/tierfs.service).
    and keep a copy outside the host. Without it the L2 data cannot be read.
 4. **Config.** Copy `examples/tierfs.toml` to `/etc/tierfs/config.toml` and
    adjust the paths and rules. Create the directories it names.
-5. **Unit.** Install the unit, adjust the paths in it, then
+5. **Unit.** Install the unit and adjust the mountpoint in it. Add the L1,
+   L2 and database paths with `RequiresMountsFor=` in a drop-in
+   (`systemctl edit tierfs`). Then
    `systemctl daemon-reload && systemctl enable --now tierfs.service`.
-   Check with `findmnt -t fuse.tierfs`.
+   Check with `findmnt --source tierfs`.
 6. **Backups.** Back up the metadata database regularly (for example with
    `sqlite3 meta.sqlite ".backup ..."`). The blobs alone carry no names.
 
@@ -416,7 +418,7 @@ On the first install the script prints these steps:
    from `/usr/local/share/tierfs/tierfs.toml.example`.
 2. Create the directories and the key file the config refers to.
 3. `systemctl enable --now tierfs.service`, then check
-   `systemctl status tierfs.service` and `findmnt -t fuse.tierfs`.
+   `systemctl status tierfs.service` and `findmnt --source tierfs`.
 
 #### Upgrades
 
@@ -427,9 +429,9 @@ do it in a maintenance window:
 1. Stop the applications that use the mount.
 2. `systemctl stop tierfs.service`. This unmounts and waits for the tier
    engine to shut down.
-3. Check with `findmnt -t fuse.tierfs` that the mount is gone.
+3. Check with `findmnt --source tierfs` that the mount is gone.
 4. `systemctl start tierfs.service`, then check `systemctl status
-   tierfs.service` and `findmnt -t fuse.tierfs`.
+   tierfs.service` and `findmnt --source tierfs`.
 5. Start the applications again.
 
 #### Rollback

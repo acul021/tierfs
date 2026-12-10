@@ -68,11 +68,11 @@ needs a maintenance window:
   2. Stop tierfs, which unmounts and waits for the tier engine to shut down:
        systemctl stop $UNIT_NAME
   3. Check that the mount is gone:
-       findmnt -t fuse.tierfs
+       findmnt --source tierfs
   4. Start tierfs and check that it mounted:
        systemctl start $UNIT_NAME
        systemctl status $UNIT_NAME
-       findmnt -t fuse.tierfs
+       findmnt --source tierfs
   5. Start the applications again.
 EOF
 }
@@ -92,7 +92,7 @@ First install. Before the first start:
   3. Enable and start the service:
        systemctl enable --now $UNIT_NAME
        systemctl status $UNIT_NAME
-       findmnt -t fuse.tierfs
+       findmnt --source tierfs
 EOF
 }
 

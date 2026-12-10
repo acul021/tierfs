@@ -1,5 +1,6 @@
 # systemd unit for tierfs. Adjust the paths to your config: the mountpoint
-# in ExecStartPre/ExecStartPost and the layer paths in RequiresMountsFor.
+# in ExecStartPre/ExecStartPost. Add the layer paths with RequiresMountsFor in
+# a drop-in (systemctl edit tierfs), see below.
 #
 # Containers that use the mount: start the container runtime (or the
 # containers) after this unit, and bind a parent directory of the
@@ -10,8 +11,11 @@
 Description=tierfs tiered FUSE filesystem
 After=network-online.target remote-fs.target local-fs.target
 Wants=network-online.target
-# The L1 directory and the L2 network mount must be there first.
-RequiresMountsFor=/srv/tierfs/l1 /mnt/remote/tierfs /var/lib/tierfs
+# The L1 directory and the L2 network mount must be there first. Set your
+# paths in a drop-in; a drop-in can add to this list but not remove from it,
+# so the unit itself names none. Example:
+#   [Unit]
+#   RequiresMountsFor=/srv/tierfs/l1 /mnt/remote/tierfs /var/lib/tierfs
 # A config error must not restart the service forever.
 StartLimitIntervalSec=600
 StartLimitBurst=5
