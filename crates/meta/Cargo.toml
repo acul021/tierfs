@@ -1,0 +1,13 @@
+[package]
+name = "tierfs-meta"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tierfs-core.workspace = true
+rusqlite = { version = "0.40", features = ["bundled"] }
+getrandom = "0.4"
+
+[dev-dependencies]
+tempfile = "3"

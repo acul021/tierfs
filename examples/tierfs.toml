@@ -1,0 +1,67 @@
+# Example tierfs config. Copy it to /etc/tierfs/config.toml and adjust the
+# paths. Unknown keys are an error.
+
+# Where the filesystem is mounted.
+mountpoint = "/mnt/tierfs"
+# SQLite metadata database (names, attributes, blob locations). Keep it on
+# local disk and back it up: without it the blobs are anonymous.
+db = "/var/lib/tierfs/meta.sqlite"
+# Policy of paths that no rule matches: "tiered" (default with [l2]) or
+# "pinned".
+default_policy = "tiered"
+# Let users other than the one running tierfs (and containers) use the
+# mount. A non-root daemon needs user_allow_other in /etc/fuse.conf.
+allow_other = true
+# Keep the kernel page cache of a file across opens, so re-reads of hot
+# data come from RAM. Default true.
+keep_cache = true
+# Prometheus metrics at http://<addr>/metrics. Bind to a trusted interface
+# only. Remove the key to disable the server.
+metrics_listen = "127.0.0.1:9477"
+
+[l1]
+# Local layer: pinned files live here, tiered files are cached here.
+#
+# Assumption: tierfs is the only allocator on this filesystem. fallocate
+# only records a reservation (nothing is allocated on disk), statfs reports
+# free space minus the outstanding reservations, and the evictor counts them
+# as used. If other processes (the OS, containers, logs) write to the same
+# filesystem, they can take space a reservation promised: a write into a
+# reserved range can then fail with ENOSPC although fallocate succeeded, and
+# eviction reacts late. Put this directory on a dedicated filesystem or
+# volume. If that is not possible, set min_free large enough to absorb the
+# growth of the other users and monitor tierfs_l1_free_bytes.
+path = "/srv/tierfs/l1"
+encrypt = false
+# Evict cached tiered files when free space (minus outstanding reservations)
+# drops below min_free, until target_free is free again. Sizes take K, M, G,
+# T (powers of 1024) or plain bytes.
+min_free = "10G"
+target_free = "20G"
+
+[l2]
+# Remote layer: any directory, typically on a network filesystem mount such
+# as CIFS/SMB or NFS. tierfs refuses to start if the directory is missing,
+# so an unmounted share does not fill the local disk.
+path = "/mnt/remote/tierfs"
+encrypt = true
+# 32 raw bytes or 64 hex characters, mode 600. Create it with
+#   head -c 32 /dev/urandom > /etc/tierfs/l2.key && chmod 600 /etc/tierfs/l2.key
+# and keep a copy somewhere safe: without it the L2 data is lost.
+key_file = "/etc/tierfs/l2.key"
+
+[tiering]
+# A tiered blob is uploaded once it was not written for this long.
+upload_delay = "60s"
+upload_workers = 2
+fetch_workers = 2
+evict_interval = "30s"
+
+# Prefix rules, matched by path components; the longest prefix wins.
+# `name` is optional: it is the value of the `rule` label of the metrics
+# (default: the path; "default" and "untracked" are reserved).
+# Files under /staging are still being written: keep them on L1.
+[[rule]]
+path = "/staging"
+policy = "pinned"
+name = "staging"

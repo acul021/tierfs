@@ -1,0 +1,422 @@
+# tierfs
+
+tierfs is a FUSE filesystem for Linux with two storage layers:
+
+- **L1** is a local directory, for fast random writes and as a cache.
+- **L2** is any other directory, typically on a network filesystem mount
+  such as CIFS/SMB or NFS. It can be encrypted.
+
+It is built for applications that write files randomly and then read them
+for a long time: write to fast local disk first, keep the long-lived copy on
+cheap remote storage, and serve reads from a local cache where possible.
+
+## How it works
+
+Every path has a policy, set by prefix rules in the config:
+
+- `pinned`: L1 is the storage. The file is never uploaded and never evicted.
+  Use it for files that are still being written randomly.
+- `tiered`: L2 is the storage and L1 is a cache. A file is uploaded once it
+  has not been written for `upload_delay`, and its L1 copy is evicted (least
+  recently used first) when L1 runs low on space.
+
+File contents live in blobs with random ids, names live in a SQLite
+database. So:
+
+- A rename or move is a metadata change, even from a pinned to a tiered
+  directory. Moving a finished file into a tiered directory costs no copy;
+  the upload happens in the background.
+- `cp` of a whole file (via `copy_file_range`) shares the blob, so copying
+  from a pinned to a tiered directory writes no data. A later write to
+  either file copies the blob first (copy on write).
+- A read of an evicted file is served from L2 by range right away, while the
+  whole blob is fetched back into L1 in the background.
+- With `encrypt = true`, a layer stores each blob in a chunked
+  XChaCha20-Poly1305 format (64 KiB chunks, random access). L2 then only sees
+  random blob names and ciphertext.
+
+`statfs` (`df`) reports the space of the L1 filesystem, minus the space
+that `fallocate` reserved but files have not used yet.
+
+## Building
+
+```sh
+cargo build --release -p tierfs-bin
+```
+
+The binary is `target/release/tierfs`. It needs no libfuse headers: it
+mounts through the `fusermount3` binary (package `fuse3`) when it does not
+run as root.
+
+## Configuration
+
+See [`examples/tierfs.toml`](examples/tierfs.toml) for a commented example.
+The main keys:
+
+| key | meaning |
+| --- | --- |
+| `mountpoint` | where the filesystem is mounted |
+| `db` | SQLite metadata database |
+| `default_policy` | policy of paths no rule matches |
+| `allow_other` | let other users (and containers) use the mount |
+| `keep_cache` | keep the kernel page cache of a file across opens (default `true`) |
+| `metrics_listen` | address of the Prometheus endpoint, optional |
+| `[l1] path`, `min_free`, `target_free` | local layer and eviction thresholds |
+| `[l1] encrypt`, `key_file` | encrypt L1 too, optional (default `false`) |
+| `[l2] path`, `encrypt`, `key_file` | remote layer, optional |
+| `[tiering]` | `upload_delay`, `upload_workers`, `fetch_workers`, `evict_interval` |
+| `[[rule]] path`, `policy` | prefix rules; the longest matching prefix wins |
+| `[[rule]] name` | optional value of the `rule` metrics label (default: the path) |
+
+Without `[l2]` every path is pinned, and a `tiered` rule or default policy
+is an error. With `[l2]`, `min_free` and `target_free` are required. Sizes
+take K, M, G or T (powers of 1024) or plain bytes; durations take `ms`, `s`,
+`m` or `h`. Unknown keys are an error. A key file holds 32 raw bytes or 64
+hex characters and must not be readable by group or others.
+
+## Usage
+
+```sh
+tierfs --config /etc/tierfs/config.toml        # mount, serve until SIGINT/SIGTERM
+tierfs fsck --config /etc/tierfs/config.toml   # compare stores and metadata
+tierfs --version
+```
+
+`--config` (or `-c`, or `--config=PATH`) defaults to
+`/etc/tierfs/config.toml`.
+
+On SIGINT, SIGTERM or SIGHUP tierfs unmounts. If files are still open, it
+detaches the mount lazily: the mountpoint disappears at once, open files keep
+working, and tierfs exits when the last one is closed. Then it stops the
+background workers (an upload or fetch in progress is aborted and retried at
+the next start).
+
+On a fresh filesystem the root directory belongs to the user that runs
+tierfs.
+
+`tierfs fsck` lists blobs present in a store but unknown to the metadata,
+blobs the metadata places in a layer that does not have them, and blobs that
+are in neither layer. It also lists blobs a store holds that the metadata
+does not mark in that layer (wasted space, not lost data). It exits with 0
+if everything matches, 1 if it found problems, and 2 on errors (for example
+a missing database). It opens the database read-only and needs no key, so it
+is safe to run while the filesystem is mounted, but only exact while it is
+not: work in progress shows up as transient differences.
+
+Logs go to stderr. `RUST_LOG` sets the level (`info` by default).
+
+## Metrics
+
+With `metrics_listen` set, `GET /metrics` returns OpenMetrics text with the
+prefix `tierfs_`: reads by layer (the L1 hit ratio), writes by policy,
+fetches, uploads, evictions, refetches soon after an eviction, the read
+coverage of evicted blobs, L1 and dirty-blob gauges, and FUSE operations and
+errors. The coverage and refetch series show whether evicting whole blobs
+wastes L1 space and L2 traffic.
+
+Every tiering series has a `rule` label: the `name` of the `[[rule]]` that
+matches the file (its path if it has no name), `default` for paths no rule
+matches, and `untracked` for events of blobs whose rule was never resolved.
+A blob gets its label when it lands in L1 (creation, fetch, or startup), and
+tierfs looks it up again when it uploads or evicts the blob. So a file
+written under one rule and moved under another counts its upload, eviction
+and coverage under its new location; reads in between keep the old label.
+The number of series grows with the number of rules, never with the number
+of files.
+
+Example queries (the crate docs of `tierfs-metrics` have more):
+
+```promql
+# Thrash rate per rule: refetches soon after an eviction, per eviction.
+sum by (rule) (rate(tierfs_refetch_blobs_total[1d]))
+  / sum by (rule) (rate(tierfs_evict_blobs_total[1d]))
+
+# Wasted fetch bytes per rule: unread bytes of fetched blobs per fetched byte.
+sum by (rule) (rate(tierfs_evict_coverage_bytes_total{kind="unread",origin="fetched"}[1d]))
+  / sum by (rule) (rate(tierfs_fetch_bytes_total[1d]))
+
+# Read coverage of fetched blobs over 1 GiB, per rule.
+sum by (rule) (rate(tierfs_evict_coverage_bytes_total{kind="read",origin="fetched",size="gt1g"}[1d]))
+  / sum by (rule) (rate(tierfs_evict_coverage_bytes_total{origin="fetched",size="gt1g"}[1d]))
+
+# The same over all rules. Both sides of a ratio need the same labels, so
+# sum away every label that differs (here rule and kind), or use plain sum.
+sum(rate(tierfs_evict_coverage_bytes_total{kind="read",origin="fetched",size="gt1g"}[1d]))
+  / sum(rate(tierfs_evict_coverage_bytes_total{origin="fetched",size="gt1g"}[1d]))
+```
+
+`tierfs_evict_idle_seconds` is the time since the last access when a blob was
+evicted (an access is an open or a read, not a write or a close): many short
+times mean space pressure evicts blobs that are still in use.
+`tierfs_evict_residency_seconds` is the time a blob spent in L1, and
+`tierfs_refetch_interval_seconds` the time from an eviction to the refetch.
+
+Reading an evicted file copies each 64 KiB chunk it touches from L2 into the
+temporary L1 copy that the background fetch fills, so a later read of the
+same chunk comes from L1 and the fetch skips it. Every byte crosses L2 once.
+
+## Assumptions
+
+**One tierfs instance per database, L1 and L2, and no outside changes to
+the blobs.** With `keep_cache`, a second instance or an outside edit of a
+blob gives stale reads, even after a reopen. The daemon takes an exclusive
+lock on `<db>.lock` and refuses to start if another process holds it
+(`tierfs fsck` only reads and runs without it).
+
+**tierfs is the only allocator on the L1 filesystem.** The L1 directory
+should sit on a filesystem (partition or volume) that nothing else writes
+to. tierfs relies on this in these places:
+
+- `fallocate` only records a reservation in the metadata and allocates
+  nothing on disk. Mode 0 also extends the file (the new range reads as
+  zeros), `FALLOC_FL_KEEP_SIZE` only reserves, other modes return
+  `EOPNOTSUPP`. A file that shares its blob with a copy is made private
+  first. A truncation cuts the reservation down, and it is dropped when the
+  blob is evicted from L1 or deleted.
+- `fallocate` checks against the effective free space: it returns `ENOSPC`
+  when `free - outstanding - request` would drop below `min_free` after
+  evicting everything evictable, even if the disk physically has room. This
+  also applies without L2, where nothing can be evicted.
+- `statfs` reports free space minus the outstanding reservations (reserved
+  bytes the file has not allocated yet).
+- The evictor counts outstanding reservations as used space.
+
+**What breaks if the assumption doesn't hold.** If other processes share the
+L1 filesystem (the OS, containers, logs, other caches), they can take space
+that tierfs has promised to a reservation. A write into a reserved range can
+then fail with `ENOSPC`, although `fallocate` succeeded. Eviction also
+reacts late, because space taken by others only shows up in the next check
+of the free space.
+
+**Mitigations when a dedicated filesystem isn't possible.** Set `min_free`
+large enough to absorb the other users' growth, and monitor
+`tierfs_l1_free_bytes`.
+
+## Setting up a host
+
+A systemd unit is in [`deploy/tierfs.service`](deploy/tierfs.service).
+
+1. **L1.** Give L1 a dedicated filesystem or volume (see
+   [Assumptions](#assumptions)). Plan its size for all pinned data plus a
+   cache for tiered data, and set `min_free` and `target_free` so that
+   eviction starts well before the disk is full.
+2. **L2.** Mount the remote storage (for example a kernel CIFS or NFS
+   mount) and create a directory for tierfs on it. tierfs refuses to start
+   if the directory is missing, so an unmounted share cannot fill the local
+   disk. Use a kernel mount, not another FUSE layer with its own cache: tierfs
+   already caches in L1.
+3. **Key.** With `encrypt = true`, create the key file
+   (`head -c 32 /dev/urandom > /etc/tierfs/l2.key; chmod 600 /etc/tierfs/l2.key`)
+   and keep a copy outside the host. Without it the L2 data cannot be read.
+4. **Config.** Copy `examples/tierfs.toml` to `/etc/tierfs/config.toml` and
+   adjust the paths and rules. Create the directories it names.
+5. **Unit.** Install the unit, adjust the paths in it, then
+   `systemctl daemon-reload && systemctl enable --now tierfs.service`.
+   Check with `findmnt -t fuse.tierfs`.
+6. **Backups.** Back up the metadata database regularly (for example with
+   `sqlite3 meta.sqlite ".backup ..."`). The blobs alone carry no names.
+
+**Containers.** For containers to see the mount, start them after
+`tierfs.service`, run tierfs in the host mount namespace (the unit sets no
+`PrivateMounts` or similar), and bind a parent directory of the mountpoint
+into the container with `rslave` (or `rshared`) propagation, for example
+`-v /mnt:/mnt:rslave`. A plain bind of the mountpoint itself keeps showing
+the old, dead mount after tierfs restarts.
+
+**Restarts.** Stop the applications that use the mount before stopping
+tierfs. Otherwise the unmount is lazy and tierfs keeps running until they
+close their files (systemd kills it after `TimeoutStopSec`).
+
+**Moving data in.** Copy existing data in through the mount (into a pinned
+path to keep it local, or a tiered path to upload it). Writing into the
+store directories directly bypasses the metadata.
+
+## Releases and deployment
+
+### CI
+
+`.github/workflows/ci.yml` runs on pushes to `main`, on tags, and on pull
+requests. A branch push without a pull request runs no CI, so each change
+runs once. Pull requests from forks use the `pull_request` trigger, so they
+get a read-only token and no secrets. A new push to a pull request cancels
+the run still going for it. Runs on `main` and on tags are never cancelled.
+
+All workflows default to `contents: read`. Only the `publish` job of the
+release workflow has write access.
+
+The CI workflow has three jobs:
+
+- `lint` runs `cargo fmt --all --check` and
+  `cargo clippy --workspace --all-targets --all-features -- -D warnings`.
+- `test` runs `cargo test --workspace --all-features`.
+- `mount` installs `fuse3`, checks that `/dev/fuse` exists, runs the ignored
+  mount tests (`cargo test --workspace --all-features -- --ignored`), builds
+  the `tierfs` binary and runs `tests/e2e.sh` with `TIERFS_BIN` set to the
+  debug binary.
+
+The `mount` job is required. GitHub-hosted Ubuntu runners are virtual
+machines with `/dev/fuse` and passwordless sudo, so a real FUSE mount is
+expected to work there. This is not confirmed until the first green run. If a
+runner can't mount, the job fails with an error that names the cause. The job
+is never skipped. If mounting on the runners turns out not to work, set
+`continue-on-error: true` on the job and note that in this section.
+
+All jobs use the Rust toolchain pinned in the `toolchain:` input of
+`dtolnay/rust-toolchain` (1.99.1 when this was written). Raise it by hand.
+Dependabot does not update it.
+
+Every action is pinned to a full commit SHA, with the tag as a trailing
+comment. Dependabot checks cargo dependencies and the pinned actions weekly
+and opens pull requests that update both the SHA and the comment.
+
+### What the release depends on
+
+The release workflow assumes:
+
+- the binary crate is `tierfs-bin` with `version.workspace = true`, and its
+  binary `tierfs` supports `--version`;
+- `examples/tierfs.toml`, `deploy/tierfs.service` and `README.md` exist at
+  these paths in the repository;
+- `tests/e2e.sh` reads the path of the binary from `TIERFS_BIN`.
+
+### Releasing
+
+1. Set `version` in `[workspace.package]` of `Cargo.toml` to the new version
+   and run `cargo build` so `Cargo.lock` picks it up. Commit both.
+2. Tag the commit and push the tag:
+
+   ```sh
+   git tag -a v0.2.0 -m "tierfs 0.2.0"
+   git push origin v0.2.0
+   ```
+
+3. The `build` job of `.github/workflows/release.yml` runs with read-only
+   permissions. It fails if the tag doesn't match the version of the
+   `tierfs-bin` crate. It builds a static `x86_64-unknown-linux-musl` binary
+   with `musl-tools`, checks with `file` and `ldd` that the binary has no
+   dynamic dependencies, and runs `tierfs --version`. It packages
+   `tierfs-<version>-x86_64-linux-musl.tar.gz`, a directory with:
+   - the `tierfs` binary,
+   - the example config `tierfs.toml`,
+   - the systemd unit `tierfs.service`,
+   - `install.sh`,
+   - `README.md`.
+
+   The tarball is reproducible: entries are sorted by name, owned by uid and
+   gid 0, and carry the commit time as mtime. `SHA256SUMS` holds its
+   checksum.
+4. The `publish` job creates a build provenance attestation for the tarball
+   and the GitHub release with the tarball and `SHA256SUMS`. A tag with a
+   hyphen, such as `v0.2.0-rc1`, becomes a pre-release. Re-running the job
+   for an existing release replaces its assets.
+
+To check where a tarball came from:
+
+```sh
+gh attestation verify tierfs-0.2.0-x86_64-linux-musl.tar.gz --repo acul021/tierfs
+```
+
+### Installing a release
+
+Run `install.sh` by hand as root on the target host. Take it from the same
+release tag you install, not from `main`:
+
+```sh
+v=0.2.0
+curl -fsSLO "https://raw.githubusercontent.com/acul021/tierfs/v$v/deploy/install.sh"
+sudo bash install.sh "$v"
+```
+
+After the first install, the script of the installed release is also at
+`/usr/local/share/tierfs/install.sh`.
+
+The script:
+
+1. Downloads the tarball and `SHA256SUMS` from the public release with curl,
+   over HTTPS only, redirects included. With `TIERFS_USE_GH=1` it uses
+   `gh release download` instead.
+2. Verifies the tarball against `SHA256SUMS` and stops on a mismatch, before
+   it extracts or installs anything. With `TIERFS_VERIFY_ATTESTATION=1` it
+   also runs `gh attestation verify` on the tarball.
+3. Refuses a tarball with entries outside its top directory, or with
+   anything other than regular files and directories, such as symlinks.
+   It extracts without keeping the owners from the tarball.
+4. Saves the current binary as `/usr/local/bin/tierfs.prev` and the current
+   unit as `/usr/local/share/tierfs/tierfs.service.prev`, then installs the
+   new binary. Every file is written to a temp file and renamed into place,
+   so a running tierfs keeps its old binary. If the installed binary is
+   already the same version, the script leaves the binary and the saved
+   pair alone. Temp files are removed if the script fails.
+5. Installs `/etc/systemd/system/tierfs.service` only if it differs from the
+   installed unit, and then runs `systemctl daemon-reload`.
+6. Installs the example config as `/usr/local/share/tierfs/tierfs.toml.example`.
+   It never touches the live config.
+7. Prints the next steps. It never starts or restarts the service.
+
+#### First install
+
+On the first install the script prints these steps:
+
+1. Create the config at the path the unit passes to `--config`, starting
+   from `/usr/local/share/tierfs/tierfs.toml.example`.
+2. Create the directories and the key file the config refers to.
+3. `systemctl enable --now tierfs.service`, then check
+   `systemctl status tierfs.service` and `findmnt -t fuse.tierfs`.
+
+#### Upgrades
+
+The new binary takes effect when the service next starts. Restarting a FUSE
+mount while applications have files open in it breaks those applications, so
+do it in a maintenance window:
+
+1. Stop the applications that use the mount.
+2. `systemctl stop tierfs.service`. This unmounts and waits for the tier
+   engine to shut down.
+3. Check with `findmnt -t fuse.tierfs` that the mount is gone.
+4. `systemctl start tierfs.service`, then check `systemctl status
+   tierfs.service` and `findmnt -t fuse.tierfs`.
+5. Start the applications again.
+
+#### Rollback
+
+```sh
+sudo bash /usr/local/share/tierfs/install.sh --rollback
+```
+
+This swaps `/usr/local/bin/tierfs.prev` with `/usr/local/bin/tierfs`, and
+the saved unit with the installed unit if they differ (followed by
+`systemctl daemon-reload`). It swaps with `mv --exchange` where the system
+supports it. Elsewhere it uses a hard link and a rename, so the binary path
+always exists. A second `--rollback` restores the newer version. Like an
+install, it does not restart the mount. Restart it with the upgrade steps
+above.
+
+## Known limitations
+
+This is a draft. Among others:
+
+- Truncating an evicted or shared file fetches or copies it first.
+- `readdir` offsets are positions, so entries added or removed between two
+  calls on one open directory can be skipped or repeated.
+- Eviction works on whole blobs; a large file is evicted or fetched as a
+  whole.
+- Write metrics use the policy a file had when it was opened.
+- The crate docs (`cargo doc --open`) list the known gaps of each layer.
+  [DESIGN.md](DESIGN.md) summarizes them.
+
+## Tests
+
+```sh
+cargo test --workspace --all-features
+cargo test --workspace --all-features -- --ignored   # mount tests
+tests/e2e.sh                                          # real mount in a temp dir
+```
+
+`tests/e2e.sh` needs `/dev/fuse`, `fusermount3`, `curl` and `sha256sum`. It
+mounts in a temporary directory with a local directory as an encrypted L2,
+and always unmounts, also on failure. Set `TIERFS_BIN` to test an existing
+binary and `E2E_KEEP=1` to keep the work directory.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

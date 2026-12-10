@@ -1,0 +1,1248 @@
+//! Prometheus metrics of tierfs.
+//!
+//! [`Metrics`] holds every series and offers typed methods for the tier and
+//! fuse layers, so callers never deal with metric names or label strings.
+//! Share it as `Arc<Metrics>`; all methods take `&self`. [`serve`] exposes
+//! it over HTTP in the OpenMetrics text format.
+//!
+//! The main question these metrics answer is whether whole-blob eviction is
+//! good enough. The signals for that are `evict_coverage_ratio` (how much of
+//! a blob was read while it was in L1) and `refetch_*` (blobs fetched back
+//! from L2 soon after they were evicted). Coverage is measured by the
+//! [`CoverageTracker`] inside `Metrics`.
+//!
+//! Integration notes:
+//! - At startup, call [`Metrics::l1_restored`] for every blob already in L1.
+//!   Evictions of blobs the tracker does not know only count in
+//!   `evict_untracked_*`.
+//! - Call [`Metrics::l1_resident`] when a blob is created in L1 and whenever
+//!   a write changes its size. Report sizes only after the `set_len` or
+//!   write that produced them succeeded. Tracked sizes are capped at
+//!   [`MAX_TRACKED_SIZE`].
+//! - Whole-blob fetch: call [`Metrics::fetch_started`] on every L2 read,
+//!   before that read's [`Metrics::read_at`], so the read counts toward the
+//!   coverage of the fetched copy. Repeated calls while a fetch is pending
+//!   keep the coverage gathered so far. Call [`Metrics::fetch`] only when a
+//!   copy into L1 actually completed and [`Metrics::fetch_failed`] only when
+//!   a copy failed. Call neither when the fetch found the blob already in
+//!   L1.
+//! - Report every read with [`Metrics::read_at`], including reads served
+//!   from L2 and reads served from the temporary blob of a fetch (as L1).
+//! - Bind the HTTP server ([`serve`], config key `metrics_listen`) to a
+//!   trusted interface only. It bounds the time per connection but not the
+//!   number of connections.
+//!
+//! Reading the coverage metrics: origin "written" includes the reads an
+//! application makes while writing and verifying a file, so it overstates
+//! how much of a blob is used later. For the decision on chunk-wise eviction,
+//! use the series with origin="fetched".
+//!
+//! # The `rule` label
+//!
+//! Every tiering series (reads, fetches, uploads, evictions, refetches,
+//! coverage, idle and residency times, the per-rule L1 gauges) has a `rule`
+//! label: the `name` of the config rule whose path matches the blob, the
+//! rule path if the rule has no name, or "default" if no rule matches.
+//! Cardinality is bounded by the number of rules plus two.
+//!
+//! A blob's rule is resolved when its tracking entry starts (creation in
+//! L1, fetch, or restore at startup), from the paths of the inodes that
+//! reference it ([`Metrics::rule_for_paths`] with the first path), and is
+//! stored on the entry. Reads use the stored rule. The tier engine resolves
+//! it again at upload and at eviction ([`Metrics::relabel`], one path
+//! lookup per upload or eviction), so a file written under one rule and
+//! moved under another counts its upload, eviction, coverage, idle and
+//! residency time under the rule of its current location. Reads before the
+//! next upload or eviction keep the old label.
+//! Events of blobs without an entry (for example an upload of a blob that
+//! was in L1 before a restart without metrics) use `rule="untracked"`.
+//!
+//! Example PromQL. Per rule, the read coverage of fetched blobs over 1 GiB:
+//!
+//! ```text
+//! sum by (rule) (rate(tierfs_evict_coverage_bytes_total{kind="read",origin="fetched",size="gt1g"}[1d]))
+//!   / sum by (rule) (rate(tierfs_evict_coverage_bytes_total{origin="fetched",size="gt1g"}[1d]))
+//! ```
+//!
+//! The same over all rules: plain `sum` on both sides. Both sides of a
+//! ratio must end up with the same labels: `sum without (rule)` alone keeps
+//! `kind` on one side only and matches nothing, so drop every label that
+//! differs (`sum without (rule, kind)` on both sides) or use plain `sum`:
+//!
+//! ```text
+//! sum(rate(tierfs_evict_coverage_bytes_total{kind="read",origin="fetched",size="gt1g"}[1d]))
+//!   / sum(rate(tierfs_evict_coverage_bytes_total{origin="fetched",size="gt1g"}[1d]))
+//! ```
+//!
+//! The L1 hit ratio by bytes, aggregated over rules:
+//!
+//! ```text
+//! sum(rate(tierfs_read_bytes_total{source="l1"}[5m]))
+//!   / sum(rate(tierfs_read_bytes_total[5m]))
+//! ```
+//!
+//! For a single series family without other differing labels, such as
+//! `tierfs_fetch_bytes_total`, `sum without (rule)` is the aggregate view.
+//!
+//! # Thrashing and waste
+//!
+//! - Thrash rate, refetches per eviction (per rule; plain `sum` on both
+//!   sides for the total):
+//!   `sum by (rule) (rate(tierfs_refetch_blobs_total[1d])) / sum by (rule) (rate(tierfs_evict_blobs_total[1d]))`.
+//!   `refetch_interval_seconds` shows how soon the refetches come.
+//! - Wasted fetch bytes, unread bytes of fetched blobs per fetched byte:
+//!   `sum by (rule) (rate(tierfs_evict_coverage_bytes_total{kind="unread",origin="fetched"}[1d])) / sum by (rule) (rate(tierfs_fetch_bytes_total[1d]))`.
+//!   This counts a blob when it is evicted, so it lags the fetches.
+//! - `evict_idle_seconds`: the time since the last access at eviction. The
+//!   engine updates the last access on open and on reads (at most once a
+//!   second per handle), not on writes or close. Many short idle times mean
+//!   space pressure evicts blobs that are still in use (thrashing); long
+//!   ones mean nobody wanted them anymore.
+//! - `evict_residency_seconds`: the time from creation, fetch or startup to
+//!   eviction.
+
+mod coverage;
+mod server;
+
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use prometheus_client::encoding::EncodeLabelSet;
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::family::Family;
+use prometheus_client::metrics::gauge::Gauge;
+use prometheus_client::metrics::histogram::{exponential_buckets, Histogram};
+use prometheus_client::registry::Registry;
+use tierfs_core::{BlobId, Error, Layer, Policy, Result};
+
+pub use coverage::{Coverage, CoverageTracker, Origin, GRANULE, MAX_TRACKED_SIZE};
+pub use server::{serve, serve_listener};
+
+/// Buckets of `evict_coverage_ratio`.
+pub const COVERAGE_BUCKETS: [f64; 7] = [0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0];
+
+/// Value of the `rule` label for blobs whose path matches no config rule.
+pub const DEFAULT_RULE: &str = "default";
+/// Value of the `rule` label for events of blobs the coverage tracker does
+/// not know (so their rule was never resolved).
+pub const UNTRACKED_RULE: &str = "untracked";
+
+/// The value of the `rule` label of a blob, resolved once when its tracking
+/// entry starts (see [`Metrics::rule_for_paths`]). Cheap to copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RuleLabel(u32);
+
+impl RuleLabel {
+    /// `rule="default"`: the path matches no config rule.
+    pub const DEFAULT: RuleLabel = RuleLabel(0);
+    /// `rule="untracked"`.
+    pub const UNTRACKED: RuleLabel = RuleLabel(1);
+}
+
+/// Maps a path inside the mount to the config rule that matches it.
+/// Implemented by the binary on top of the config.
+pub trait RuleMatcher: Send + Sync {
+    /// Index into the rule names given to [`Metrics::with_rules`] of the
+    /// rule that matches `path`, or `None` if no rule matches.
+    fn rule_index(&self, path: &Path) -> Option<usize>;
+}
+
+/// Settings of [`Metrics`].
+#[derive(Clone, Debug)]
+pub struct MetricsConfig {
+    /// A fetch of a blob within this time after its eviction counts as a
+    /// refetch.
+    pub refetch_window: Duration,
+    /// Most entries in the refetch map. This bounds the entries, including
+    /// stale ones left by a blob evicted twice or forgotten, so the number of
+    /// live evictions remembered can be lower. When full, the oldest entry is
+    /// dropped (counted in `refetch_dropped_total` if it was live). Each
+    /// entry costs about 100 bytes.
+    pub refetch_capacity: usize,
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        MetricsConfig {
+            refetch_window: Duration::from_secs(24 * 3600),
+            refetch_capacity: 100_000,
+        }
+    }
+}
+
+/// FUSE operations, the values of the `op` label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FuseOp {
+    Lookup,
+    Forget,
+    Getattr,
+    Setattr,
+    Readlink,
+    Mknod,
+    Mkdir,
+    Unlink,
+    Rmdir,
+    Symlink,
+    Rename,
+    Link,
+    Open,
+    Read,
+    Write,
+    Flush,
+    Release,
+    Fsync,
+    Opendir,
+    Readdir,
+    Releasedir,
+    Fsyncdir,
+    Statfs,
+    Setxattr,
+    Getxattr,
+    Listxattr,
+    Removexattr,
+    Access,
+    Create,
+    Fallocate,
+    Lseek,
+    CopyFileRange,
+    /// Any operation not listed above.
+    Other,
+}
+
+impl FuseOp {
+    /// Every operation, in declaration order.
+    pub const ALL: [FuseOp; 33] = [
+        FuseOp::Lookup,
+        FuseOp::Forget,
+        FuseOp::Getattr,
+        FuseOp::Setattr,
+        FuseOp::Readlink,
+        FuseOp::Mknod,
+        FuseOp::Mkdir,
+        FuseOp::Unlink,
+        FuseOp::Rmdir,
+        FuseOp::Symlink,
+        FuseOp::Rename,
+        FuseOp::Link,
+        FuseOp::Open,
+        FuseOp::Read,
+        FuseOp::Write,
+        FuseOp::Flush,
+        FuseOp::Release,
+        FuseOp::Fsync,
+        FuseOp::Opendir,
+        FuseOp::Readdir,
+        FuseOp::Releasedir,
+        FuseOp::Fsyncdir,
+        FuseOp::Statfs,
+        FuseOp::Setxattr,
+        FuseOp::Getxattr,
+        FuseOp::Listxattr,
+        FuseOp::Removexattr,
+        FuseOp::Access,
+        FuseOp::Create,
+        FuseOp::Fallocate,
+        FuseOp::Lseek,
+        FuseOp::CopyFileRange,
+        FuseOp::Other,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FuseOp::Lookup => "lookup",
+            FuseOp::Forget => "forget",
+            FuseOp::Getattr => "getattr",
+            FuseOp::Setattr => "setattr",
+            FuseOp::Readlink => "readlink",
+            FuseOp::Mknod => "mknod",
+            FuseOp::Mkdir => "mkdir",
+            FuseOp::Unlink => "unlink",
+            FuseOp::Rmdir => "rmdir",
+            FuseOp::Symlink => "symlink",
+            FuseOp::Rename => "rename",
+            FuseOp::Link => "link",
+            FuseOp::Open => "open",
+            FuseOp::Read => "read",
+            FuseOp::Write => "write",
+            FuseOp::Flush => "flush",
+            FuseOp::Release => "release",
+            FuseOp::Fsync => "fsync",
+            FuseOp::Opendir => "opendir",
+            FuseOp::Readdir => "readdir",
+            FuseOp::Releasedir => "releasedir",
+            FuseOp::Fsyncdir => "fsyncdir",
+            FuseOp::Statfs => "statfs",
+            FuseOp::Setxattr => "setxattr",
+            FuseOp::Getxattr => "getxattr",
+            FuseOp::Listxattr => "listxattr",
+            FuseOp::Removexattr => "removexattr",
+            FuseOp::Access => "access",
+            FuseOp::Create => "create",
+            FuseOp::Fallocate => "fallocate",
+            FuseOp::Lseek => "lseek",
+            FuseOp::CopyFileRange => "copy_file_range",
+            FuseOp::Other => "other",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct SourceRuleLabels {
+    source: &'static str,
+    rule: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct RuleLabels {
+    rule: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct PolicyLabels {
+    policy: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct CoverageLabels {
+    origin: &'static str,
+    size: &'static str,
+    rule: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct CoverageBytesLabels {
+    kind: &'static str,
+    origin: &'static str,
+    size: &'static str,
+    rule: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct OpLabels {
+    op: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct OpErrnoLabels {
+    op: &'static str,
+    errno: Cow<'static, str>,
+}
+
+fn layer_label(l: Layer) -> &'static str {
+    match l {
+        Layer::L1 => "l1",
+        Layer::L2 => "l2",
+    }
+}
+
+fn layer_index(l: Layer) -> usize {
+    match l {
+        Layer::L1 => 0,
+        Layer::L2 => 1,
+    }
+}
+
+fn policy_label(p: Policy) -> PolicyLabels {
+    PolicyLabels {
+        policy: match p {
+            Policy::Pinned => "pinned",
+            Policy::Tiered => "tiered",
+        },
+    }
+}
+
+/// Values of the `size` label of `evict_coverage_ratio`.
+const SIZE_CLASSES: [&str; 3] = ["le4m", "le1g", "gt1g"];
+
+fn size_class(size: u64) -> &'static str {
+    if size <= 4 << 20 {
+        "le4m"
+    } else if size <= 1 << 30 {
+        "le1g"
+    } else {
+        "gt1g"
+    }
+}
+
+/// The `errno` label: the symbolic name for common values, the number for
+/// other values in 1..=133 (the Linux errno range), "other" beyond that.
+fn errno_label(errno: i32) -> Cow<'static, str> {
+    let name = match errno {
+        libc::EPERM => "EPERM",
+        libc::ENOENT => "ENOENT",
+        libc::EINTR => "EINTR",
+        libc::EIO => "EIO",
+        libc::ENXIO => "ENXIO",
+        libc::EBADF => "EBADF",
+        libc::EAGAIN => "EAGAIN",
+        libc::ENOMEM => "ENOMEM",
+        libc::EACCES => "EACCES",
+        libc::EBUSY => "EBUSY",
+        libc::EEXIST => "EEXIST",
+        libc::EXDEV => "EXDEV",
+        libc::ENOTDIR => "ENOTDIR",
+        libc::EISDIR => "EISDIR",
+        libc::EINVAL => "EINVAL",
+        libc::EFBIG => "EFBIG",
+        libc::ENOSPC => "ENOSPC",
+        libc::EROFS => "EROFS",
+        libc::EMLINK => "EMLINK",
+        libc::ERANGE => "ERANGE",
+        libc::ENAMETOOLONG => "ENAMETOOLONG",
+        libc::ENOSYS => "ENOSYS",
+        libc::ENOTEMPTY => "ENOTEMPTY",
+        libc::ELOOP => "ELOOP",
+        libc::ENODATA => "ENODATA",
+        libc::EOPNOTSUPP => "EOPNOTSUPP",
+        libc::ETIMEDOUT => "ETIMEDOUT",
+        libc::ESTALE => "ESTALE",
+        libc::EDQUOT => "EDQUOT",
+        n if (1..=133).contains(&n) => return Cow::Owned(n.to_string()),
+        _ => "other",
+    };
+    Cow::Borrowed(name)
+}
+
+type U64Gauge = Gauge<u64, AtomicU64>;
+type HistogramFamily<L> = Family<L, Histogram, fn() -> Histogram>;
+
+fn coverage_histogram() -> Histogram {
+    Histogram::new(COVERAGE_BUCKETS)
+}
+
+/// Recent evictions, for refetch detection. Bounded by `capacity`.
+///
+/// Each eviction gets a generation number. `order` may hold stale entries
+/// for ids that were evicted again later (or forgotten); an entry in `order`
+/// is live only if `by_id` has the same generation for its id.
+struct RecentEvictions {
+    window: Duration,
+    capacity: usize,
+    next_gen: u64,
+    by_id: HashMap<BlobId, (Instant, u64)>,
+    order: VecDeque<(Instant, u64, BlobId)>,
+}
+
+impl RecentEvictions {
+    fn new(window: Duration, capacity: usize) -> Self {
+        RecentEvictions {
+            window,
+            capacity,
+            next_gen: 0,
+            by_id: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    /// Pops the oldest entry. Returns true if it was live.
+    fn pop_front(&mut self) -> bool {
+        if let Some((_, gen, id)) = self.order.pop_front() {
+            if self.by_id.get(&id).map(|&(_, g)| g) == Some(gen) {
+                self.by_id.remove(&id);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some(&(t, _, _)) = self.order.front() {
+            if now.saturating_duration_since(t) <= self.window {
+                break;
+            }
+            self.pop_front();
+        }
+    }
+
+    /// Records an eviction. Returns the number of live evictions dropped
+    /// (before their window ended) to stay within the capacity.
+    fn evicted(&mut self, id: BlobId, now: Instant) -> u64 {
+        self.prune(now);
+        if self.capacity == 0 {
+            return 1;
+        }
+        let gen = self.next_gen;
+        self.next_gen += 1;
+        self.by_id.insert(id, (now, gen));
+        self.order.push_back((now, gen, id));
+        let mut dropped = 0;
+        while self.order.len() > self.capacity {
+            if self.pop_front() {
+                dropped += 1;
+            }
+        }
+        dropped
+    }
+
+    /// The time since the eviction of `id` if that was within the window.
+    /// Forgets the eviction.
+    fn fetched(&mut self, id: BlobId, now: Instant) -> Option<Duration> {
+        self.prune(now);
+        let (t, _) = self.by_id.remove(&id)?;
+        let since = now.saturating_duration_since(t);
+        (since <= self.window).then_some(since)
+    }
+
+    fn forget(&mut self, id: BlobId) {
+        // The stale entry in `order` is skipped when it is popped.
+        self.by_id.remove(&id);
+    }
+}
+
+/// All tierfs metrics. Cheap to share as `Arc<Metrics>`.
+pub struct Metrics {
+    registry: Registry,
+    coverage: CoverageTracker,
+    recent_evictions: Mutex<RecentEvictions>,
+    /// Values of the `rule` label, indexed by [`RuleLabel`]: "default",
+    /// "untracked", then the configured rules.
+    rule_names: Vec<String>,
+    matcher: Option<Arc<dyn RuleMatcher>>,
+
+    read_bytes: Family<SourceRuleLabels, Counter>,
+    read_ops: Family<SourceRuleLabels, Counter>,
+    /// Handles of the read series, indexed by rule label and then by
+    /// `layer_index`, so a read does not look up the family.
+    read_by_rule: Vec<[(Counter, Counter); 2]>,
+    write_bytes: Family<PolicyLabels, Counter>,
+
+    fetch_bytes: Family<RuleLabels, Counter>,
+    fetch_blobs: Family<RuleLabels, Counter>,
+    fetch_seconds: HistogramFamily<RuleLabels>,
+
+    upload_bytes: Family<RuleLabels, Counter>,
+    upload_blobs: Family<RuleLabels, Counter>,
+    upload_seconds: HistogramFamily<RuleLabels>,
+    upload_failures: Family<RuleLabels, Counter>,
+    upload_raced: Family<RuleLabels, Counter>,
+
+    evict_bytes: Family<RuleLabels, Counter>,
+    evict_blobs: Family<RuleLabels, Counter>,
+    evict_untracked_blobs: Counter,
+    evict_untracked_bytes: Counter,
+    evict_idle_seconds: HistogramFamily<RuleLabels>,
+    evict_residency_seconds: HistogramFamily<RuleLabels>,
+    refetch_blobs: Family<RuleLabels, Counter>,
+    refetch_bytes: Family<RuleLabels, Counter>,
+    refetch_interval_seconds: HistogramFamily<RuleLabels>,
+    refetch_dropped: Counter,
+    evict_coverage_ratio: HistogramFamily<CoverageLabels>,
+    evict_coverage_bytes: Family<CoverageBytesLabels, Counter>,
+
+    l1_used_bytes: U64Gauge,
+    l1_free_bytes: U64Gauge,
+    l1_blobs: U64Gauge,
+    l1_resident_bytes: Family<RuleLabels, U64Gauge>,
+    l1_resident_blobs: Family<RuleLabels, U64Gauge>,
+    dirty_blobs: U64Gauge,
+    dirty_bytes: U64Gauge,
+    open_handles: U64Gauge,
+
+    fuse_ops: Family<OpLabels, Counter>,
+    fuse_errors: Family<OpErrnoLabels, Counter>,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Buckets for whole-blob transfer times: 0.1 s to about 27 minutes.
+fn transfer_buckets() -> impl Iterator<Item = f64> {
+    exponential_buckets(0.1, 2.0, 15)
+}
+
+fn transfer_histogram() -> Histogram {
+    Histogram::new(transfer_buckets())
+}
+
+/// Buckets for `refetch_interval_seconds`: 10 s to about 1.9 days.
+fn refetch_interval_histogram() -> Histogram {
+    Histogram::new(exponential_buckets(10.0, 2.0, 15))
+}
+
+/// Buckets for the idle and residency times at eviction: 1 s to about 48
+/// days, in steps of 4x.
+fn age_histogram() -> Histogram {
+    Histogram::new(exponential_buckets(1.0, 4.0, 12))
+}
+
+impl Metrics {
+    /// Metrics without config rules: every blob gets `rule="default"`.
+    pub fn new() -> Self {
+        Self::with_config(MetricsConfig::default())
+    }
+
+    /// Metrics without config rules, with `config`.
+    pub fn with_config(config: MetricsConfig) -> Self {
+        Self::build(config, Vec::new(), None)
+    }
+
+    /// Metrics with the `rule` label taken from config rules. `names` are
+    /// the label values of the rules; `matcher` maps a path to an index into
+    /// `names`. Paths no rule matches get `rule="default"`. The names should
+    /// be unique and differ from "default" and "untracked" (the config
+    /// checks that).
+    pub fn with_rules(
+        config: MetricsConfig,
+        names: Vec<String>,
+        matcher: Arc<dyn RuleMatcher>,
+    ) -> Self {
+        Self::build(config, names, Some(matcher))
+    }
+
+    fn build(
+        config: MetricsConfig,
+        names: Vec<String>,
+        matcher: Option<Arc<dyn RuleMatcher>>,
+    ) -> Self {
+        let mut rule_names = vec![DEFAULT_RULE.to_string(), UNTRACKED_RULE.to_string()];
+        rule_names.extend(names);
+        let m = Metrics {
+            registry: Registry::with_prefix("tierfs"),
+            coverage: CoverageTracker::new(),
+            recent_evictions: Mutex::new(RecentEvictions::new(
+                config.refetch_window,
+                config.refetch_capacity,
+            )),
+            rule_names,
+            matcher,
+            read_bytes: Family::default(),
+            read_ops: Family::default(),
+            read_by_rule: Vec::new(),
+            write_bytes: Family::default(),
+            fetch_bytes: Family::default(),
+            fetch_blobs: Family::default(),
+            fetch_seconds: Family::new_with_constructor(transfer_histogram),
+            upload_bytes: Family::default(),
+            upload_blobs: Family::default(),
+            upload_seconds: Family::new_with_constructor(transfer_histogram),
+            upload_failures: Family::default(),
+            upload_raced: Family::default(),
+            evict_bytes: Family::default(),
+            evict_blobs: Family::default(),
+            evict_untracked_blobs: Counter::default(),
+            evict_untracked_bytes: Counter::default(),
+            evict_idle_seconds: Family::new_with_constructor(age_histogram),
+            evict_residency_seconds: Family::new_with_constructor(age_histogram),
+            refetch_blobs: Family::default(),
+            refetch_bytes: Family::default(),
+            refetch_interval_seconds: Family::new_with_constructor(refetch_interval_histogram),
+            refetch_dropped: Counter::default(),
+            evict_coverage_ratio: Family::new_with_constructor(coverage_histogram),
+            evict_coverage_bytes: Family::default(),
+            l1_used_bytes: U64Gauge::default(),
+            l1_free_bytes: U64Gauge::default(),
+            l1_blobs: U64Gauge::default(),
+            l1_resident_bytes: Family::default(),
+            l1_resident_blobs: Family::default(),
+            dirty_blobs: U64Gauge::default(),
+            dirty_bytes: U64Gauge::default(),
+            open_handles: U64Gauge::default(),
+            fuse_ops: Family::default(),
+            fuse_errors: Family::default(),
+        };
+        m.register()
+    }
+
+    fn rule_labels(&self, rule: RuleLabel) -> RuleLabels {
+        RuleLabels {
+            rule: self.rule_name(rule).to_string(),
+        }
+    }
+
+    /// The label value of `rule`.
+    pub fn rule_name(&self, rule: RuleLabel) -> &str {
+        self.rule_names
+            .get(rule.0 as usize)
+            .map(String::as_str)
+            .unwrap_or(DEFAULT_RULE)
+    }
+
+    /// The rule label of a blob with these paths (from
+    /// `MetaStore::blob_paths`): the rule matching the first path, or
+    /// "default" if no rule matches it, there is no path, or no rules were
+    /// configured.
+    pub fn rule_for_paths(&self, paths: &[PathBuf]) -> RuleLabel {
+        let (Some(m), Some(p)) = (&self.matcher, paths.first()) else {
+            return RuleLabel::DEFAULT;
+        };
+        match m.rule_index(p) {
+            Some(i) if i + 2 < self.rule_names.len() => RuleLabel((i + 2) as u32),
+            _ => RuleLabel::DEFAULT,
+        }
+    }
+
+    /// Every label value except "untracked", which only shows up once
+    /// something untracked happens.
+    fn configured_rules(&self) -> impl Iterator<Item = RuleLabel> {
+        (0..self.rule_names.len() as u32)
+            .map(RuleLabel)
+            .filter(|r| *r != RuleLabel::UNTRACKED)
+    }
+
+    fn register(mut self) -> Self {
+        // Create the fixed label values up front so the series exist at 0
+        // and rate ratios in Grafana work before the first event.
+        let rules: Vec<RuleLabel> = (0..self.rule_names.len() as u32).map(RuleLabel).collect();
+        for &r in &rules {
+            let rule = self.rule_name(r).to_string();
+            let pair = |l: Layer| {
+                let labels = SourceRuleLabels {
+                    source: layer_label(l),
+                    rule: rule.clone(),
+                };
+                (
+                    self.read_bytes.get_or_create(&labels).clone(),
+                    self.read_ops.get_or_create(&labels).clone(),
+                )
+            };
+            let handles = [pair(Layer::L1), pair(Layer::L2)];
+            self.read_by_rule.push(handles);
+        }
+        for r in self.configured_rules().collect::<Vec<_>>() {
+            let l = self.rule_labels(r);
+            for f in [
+                &self.fetch_bytes,
+                &self.fetch_blobs,
+                &self.upload_bytes,
+                &self.upload_blobs,
+                &self.upload_failures,
+                &self.upload_raced,
+                &self.evict_bytes,
+                &self.evict_blobs,
+                &self.refetch_blobs,
+                &self.refetch_bytes,
+            ] {
+                let _ = f.get_or_create(&l);
+            }
+            for f in [
+                &self.fetch_seconds,
+                &self.upload_seconds,
+                &self.evict_idle_seconds,
+                &self.evict_residency_seconds,
+                &self.refetch_interval_seconds,
+            ] {
+                let _ = f.get_or_create(&l);
+            }
+            let _ = self.l1_resident_bytes.get_or_create(&l);
+            let _ = self.l1_resident_blobs.get_or_create(&l);
+            for origin in Origin::ALL {
+                let origin = origin.as_str();
+                for size in SIZE_CLASSES {
+                    let _ = self.evict_coverage_ratio.get_or_create(&CoverageLabels {
+                        origin,
+                        size,
+                        rule: l.rule.clone(),
+                    });
+                    for kind in ["read", "unread"] {
+                        let _ = self
+                            .evict_coverage_bytes
+                            .get_or_create(&CoverageBytesLabels {
+                                kind,
+                                origin,
+                                size,
+                                rule: l.rule.clone(),
+                            });
+                    }
+                }
+            }
+        }
+        for p in [Policy::Pinned, Policy::Tiered] {
+            let _ = self.write_bytes.get_or_create(&policy_label(p));
+        }
+        for op in FuseOp::ALL {
+            let _ = self.fuse_ops.get_or_create(&OpLabels { op: op.as_str() });
+        }
+
+        let r = &mut self.registry;
+        // Counter names get the `_total` suffix from the encoder.
+        r.register(
+            "read_bytes",
+            "Bytes read through the filesystem, by the layer that served them and the rule of the blob",
+            self.read_bytes.clone(),
+        );
+        r.register(
+            "read_ops",
+            "Read operations, by the layer that served them and the rule of the blob",
+            self.read_ops.clone(),
+        );
+        r.register(
+            "write_bytes",
+            "Bytes written through the filesystem, by policy",
+            self.write_bytes.clone(),
+        );
+        r.register(
+            "fetch_bytes",
+            "Bytes of whole blobs fetched from L2 into L1, by rule",
+            self.fetch_bytes.clone(),
+        );
+        r.register(
+            "fetch_blobs",
+            "Whole blobs fetched from L2 into L1, by rule",
+            self.fetch_blobs.clone(),
+        );
+        r.register(
+            "fetch_seconds",
+            "Time to fetch a whole blob from L2 into L1, by rule",
+            self.fetch_seconds.clone(),
+        );
+        r.register(
+            "upload_bytes",
+            "Bytes of blobs uploaded from L1 to L2, by rule",
+            self.upload_bytes.clone(),
+        );
+        r.register(
+            "upload_blobs",
+            "Blobs uploaded from L1 to L2, by rule",
+            self.upload_blobs.clone(),
+        );
+        r.register(
+            "upload_seconds",
+            "Time to upload a blob from L1 to L2, by rule",
+            self.upload_seconds.clone(),
+        );
+        r.register(
+            "upload_failures",
+            "Failed blob uploads, by rule",
+            self.upload_failures.clone(),
+        );
+        r.register(
+            "upload_raced",
+            "Uploads after which the blob stayed dirty because it was written during the upload, by rule",
+            self.upload_raced.clone(),
+        );
+        r.register(
+            "evict_bytes",
+            "Bytes of blobs evicted from L1, by rule",
+            self.evict_bytes.clone(),
+        );
+        r.register(
+            "evict_blobs",
+            "Blobs evicted from L1, by rule",
+            self.evict_blobs.clone(),
+        );
+        r.register(
+            "evict_untracked_blobs",
+            "Evicted blobs that the coverage tracker did not know",
+            self.evict_untracked_blobs.clone(),
+        );
+        r.register(
+            "evict_untracked_bytes",
+            "Bytes of evicted blobs that the coverage tracker did not know",
+            self.evict_untracked_bytes.clone(),
+        );
+        r.register(
+            "evict_idle_seconds",
+            "Time since the last access of a blob when it was evicted, by rule. Short times mean space pressure evicts blobs still in use",
+            self.evict_idle_seconds.clone(),
+        );
+        r.register(
+            "evict_residency_seconds",
+            "Time a blob spent in L1, from creation, fetch or startup to eviction, by rule",
+            self.evict_residency_seconds.clone(),
+        );
+        r.register(
+            "refetch_blobs",
+            "Blobs fetched from L2 again within the refetch window after their eviction, by rule",
+            self.refetch_blobs.clone(),
+        );
+        r.register(
+            "refetch_bytes",
+            "Bytes of blobs fetched from L2 again within the refetch window after their eviction, by rule",
+            self.refetch_bytes.clone(),
+        );
+        r.register(
+            "refetch_interval_seconds",
+            "Time from the eviction of a blob to its refetch within the refetch window, by rule",
+            self.refetch_interval_seconds.clone(),
+        );
+        r.register("refetch_dropped", "Evictions dropped from the refetch map before their window ended because the map was full", self.refetch_dropped.clone());
+        r.register("evict_coverage_ratio", "Fraction of a blob's bytes read while it was in L1, observed at eviction (4 MiB granularity), by how it got into L1, its size and rule. origin=written includes the reads of the writing application; use origin=fetched to judge chunk-wise eviction", self.evict_coverage_ratio.clone());
+        r.register(
+            "evict_coverage_bytes",
+            "Bytes of evicted blobs that were read or unread while in L1 (4 MiB granularity), by origin, size and rule. origin=written includes the reads of the writing application; use origin=fetched to judge chunk-wise eviction",
+            self.evict_coverage_bytes.clone(),
+        );
+        r.register(
+            "l1_used_bytes",
+            "Bytes of blobs in L1",
+            self.l1_used_bytes.clone(),
+        );
+        r.register(
+            "l1_free_bytes",
+            "Free bytes of the L1 filesystem",
+            self.l1_free_bytes.clone(),
+        );
+        r.register("l1_blobs", "Blobs in L1", self.l1_blobs.clone());
+        r.register(
+            "l1_resident_bytes",
+            "Bytes of the blobs in L1 that the coverage tracker knows, by rule",
+            self.l1_resident_bytes.clone(),
+        );
+        r.register(
+            "l1_resident_blobs",
+            "Blobs in L1 that the coverage tracker knows, by rule",
+            self.l1_resident_blobs.clone(),
+        );
+        r.register(
+            "dirty_blobs",
+            "Blobs modified in L1 and not yet uploaded",
+            self.dirty_blobs.clone(),
+        );
+        r.register(
+            "dirty_bytes",
+            "Bytes of blobs modified in L1 and not yet uploaded",
+            self.dirty_bytes.clone(),
+        );
+        r.register(
+            "open_handles",
+            "Open file handles",
+            self.open_handles.clone(),
+        );
+        r.register(
+            "fuse_ops",
+            "FUSE operations, by operation",
+            self.fuse_ops.clone(),
+        );
+        r.register(
+            "fuse_errors",
+            "FUSE operations that returned an error, by operation and errno",
+            self.fuse_errors.clone(),
+        );
+        self
+    }
+
+    fn evictions(&self) -> MutexGuard<'_, RecentEvictions> {
+        self.recent_evictions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The coverage tracker. Callers normally use the methods of `Metrics`
+    /// instead.
+    pub fn coverage(&self) -> &CoverageTracker {
+        &self.coverage
+    }
+
+    /// Renders all series in the OpenMetrics text format, ending in `# EOF`.
+    pub fn encode(&self) -> Result<String> {
+        let mut out = String::new();
+        prometheus_client::encoding::text::encode(&mut out, &self.registry)
+            .map_err(|e| Error::Other(format!("encode metrics: {e}")))?;
+        Ok(out)
+    }
+
+    // -- reads and writes --
+
+    fn count_read(&self, rule: RuleLabel, source: Layer, bytes: u64) {
+        let handles = self
+            .read_by_rule
+            .get(rule.0 as usize)
+            .unwrap_or(&self.read_by_rule[RuleLabel::UNTRACKED.0 as usize]);
+        let (b, o) = &handles[layer_index(source)];
+        b.inc_by(bytes);
+        o.inc();
+    }
+
+    /// A read through the filesystem of `bytes` bytes, served from `source`,
+    /// of a blob the caller does not name. Counted with `rule="untracked"`.
+    pub fn read(&self, source: Layer, bytes: u64) {
+        self.count_read(RuleLabel::UNTRACKED, source, bytes);
+    }
+
+    /// A read of `bytes` bytes at `off` of blob `id`, served from `source`.
+    /// Records the range in the coverage tracker and counts the read with
+    /// the rule of the blob, if the blob is tracked (otherwise with
+    /// `rule="untracked"`). Use it for reads served from L2 during a fetch
+    /// too: the range then counts toward the coverage of the fetched copy.
+    pub fn read_at(&self, id: BlobId, source: Layer, off: u64, bytes: u64) {
+        let rule = self
+            .coverage
+            .on_read(id, off, bytes)
+            .unwrap_or(RuleLabel::UNTRACKED);
+        self.count_read(rule, source, bytes);
+    }
+
+    /// A write through the filesystem of `bytes` bytes to a file with `policy`.
+    pub fn write(&self, policy: Policy, bytes: u64) {
+        self.write_bytes
+            .get_or_create(&policy_label(policy))
+            .inc_by(bytes);
+    }
+
+    // -- L1 residency --
+
+    /// Blob `id` was created or written in L1 and has `size` bytes. Call it
+    /// on create and whenever a write changes the size. Starts coverage
+    /// tracking with origin "written" and the rule `rule` returns, or
+    /// updates the size of a tracked blob (keeping its origin and rule).
+    /// `rule` is only called for an untracked blob, without any lock held.
+    pub fn l1_resident(&self, id: BlobId, size: u64, rule: impl FnOnce() -> RuleLabel) {
+        if !self.coverage.resize_tracked(id, size, None) {
+            self.coverage
+                .on_l1_resident(id, size, Origin::Written, rule());
+        }
+    }
+
+    /// Blob `id` of `size` bytes was found in L1 at startup. The integration
+    /// must call this for every L1 blob when it starts, otherwise their
+    /// evictions only count in `evict_untracked_*`. Origin "restored"; the
+    /// residency starts now.
+    pub fn l1_restored(&self, id: BlobId, size: u64, rule: RuleLabel) {
+        self.coverage
+            .on_l1_resident(id, size, Origin::Restored, rule);
+    }
+
+    /// Re-resolves the rule of a tracked blob (the file may have moved under
+    /// another rule since its entry started) and stores it on the entry.
+    /// `rule` is only called for a tracked blob. Call it before reporting an
+    /// upload or an eviction.
+    pub fn relabel(&self, id: BlobId, rule: impl FnOnce() -> RuleLabel) {
+        if self.coverage.rule_of(id).is_some() {
+            self.coverage.set_rule(id, rule());
+        }
+    }
+
+    /// Blob `id` was deleted: drop its coverage and eviction records.
+    pub fn forget(&self, id: BlobId) {
+        self.coverage.forget(id);
+        self.evictions().forget(id);
+    }
+
+    // -- fetch, upload, evict --
+
+    /// Starts or keeps a "fetched" entry of `size` bytes. `rule` is only
+    /// called when a new entry is needed.
+    fn ensure_fetched_entry(&self, id: BlobId, size: u64, rule: impl FnOnce() -> RuleLabel) {
+        if !self
+            .coverage
+            .resize_tracked(id, size, Some(Origin::Fetched))
+        {
+            self.coverage.start(id, size, Origin::Fetched, rule());
+        }
+    }
+
+    /// A whole-blob fetch of `id` (`size` bytes) from L2 into L1 is wanted.
+    /// Call it on every L2 read, before that read's
+    /// [`read_at`](Self::read_at), so L2 reads count toward the coverage of
+    /// the fetched copy.
+    ///
+    /// Idempotent while a fetch is pending: an entry with origin "fetched"
+    /// is kept (only resized, its read bits and rule stay). An entry of
+    /// another origin is replaced by a fresh "fetched" one with the rule
+    /// `rule` returns. `rule` is only called when a new entry starts.
+    pub fn fetch_started(&self, id: BlobId, size: u64, rule: impl FnOnce() -> RuleLabel) {
+        self.ensure_fetched_entry(id, size, rule);
+    }
+
+    /// A copy from L2 into L1 failed. Drops the coverage entry. Do not call
+    /// it when the fetch was skipped because the blob was already in L1.
+    /// Does not touch the refetch record.
+    pub fn fetch_failed(&self, id: BlobId) {
+        self.coverage.forget(id);
+    }
+
+    /// A copy of a whole blob of `bytes` bytes from L2 into L1 completed in
+    /// `elapsed`. Call it only for a copy that actually happened, not when
+    /// the fetch found the blob already in L1. Counts a refetch (and its
+    /// interval) if the blob was evicted within the refetch window. Keeps
+    /// the "fetched" entry from [`fetch_started`](Self::fetch_started)
+    /// (resized to `bytes`); without one, starts a fresh "fetched" entry
+    /// with the rule `rule` returns, replacing an entry of another origin.
+    /// The residency of the blob starts now.
+    pub fn fetch(
+        &self,
+        id: BlobId,
+        bytes: u64,
+        elapsed: Duration,
+        rule: impl FnOnce() -> RuleLabel,
+    ) {
+        self.fetch_at(id, bytes, elapsed, Instant::now(), rule);
+    }
+
+    fn fetch_at(
+        &self,
+        id: BlobId,
+        bytes: u64,
+        elapsed: Duration,
+        now: Instant,
+        rule: impl FnOnce() -> RuleLabel,
+    ) {
+        self.ensure_fetched_entry(id, bytes, rule);
+        self.coverage.restart_residency(id, now);
+        let rule = self.coverage.rule_of(id).unwrap_or(RuleLabel::UNTRACKED);
+        let l = self.rule_labels(rule);
+        self.fetch_bytes.get_or_create(&l).inc_by(bytes);
+        self.fetch_blobs.get_or_create(&l).inc();
+        self.fetch_seconds
+            .get_or_create(&l)
+            .observe(elapsed.as_secs_f64());
+        if let Some(interval) = self.evictions().fetched(id, now) {
+            self.refetch_blobs.get_or_create(&l).inc();
+            self.refetch_bytes.get_or_create(&l).inc_by(bytes);
+            self.refetch_interval_seconds
+                .get_or_create(&l)
+                .observe(interval.as_secs_f64());
+        }
+    }
+
+    /// Blob `id` of `bytes` bytes was uploaded to L2 in `elapsed`. `raced`
+    /// is true if a write during the upload left the blob dirty.
+    pub fn upload(&self, id: BlobId, bytes: u64, elapsed: Duration, raced: bool) {
+        let l = self.rule_labels(self.coverage.rule_of(id).unwrap_or(RuleLabel::UNTRACKED));
+        self.upload_bytes.get_or_create(&l).inc_by(bytes);
+        self.upload_blobs.get_or_create(&l).inc();
+        self.upload_seconds
+            .get_or_create(&l)
+            .observe(elapsed.as_secs_f64());
+        if raced {
+            self.upload_raced.get_or_create(&l).inc();
+        }
+    }
+
+    /// An upload of blob `id` failed.
+    pub fn upload_failed(&self, id: BlobId) {
+        let l = self.rule_labels(self.coverage.rule_of(id).unwrap_or(RuleLabel::UNTRACKED));
+        self.upload_failures.get_or_create(&l).inc();
+    }
+
+    /// Blob `id` of `bytes` bytes was evicted from L1, `idle` after its last
+    /// access (`None` if unknown). Observes its read coverage and residency
+    /// if it was tracked (blobs of size 0 add only to the byte counters,
+    /// which they leave unchanged), counts it as untracked otherwise, and
+    /// remembers the eviction for refetch detection.
+    pub fn evict(&self, id: BlobId, bytes: u64, idle: Option<Duration>) {
+        self.evict_at(id, bytes, idle, Instant::now());
+    }
+
+    fn evict_at(&self, id: BlobId, bytes: u64, idle: Option<Duration>, now: Instant) {
+        let rule = match self.coverage.on_evict_at(id, now) {
+            Some(c) => {
+                let rule = self.rule_name(c.rule).to_string();
+                let origin = c.origin.as_str();
+                let size = size_class(c.size);
+                if c.size > 0 {
+                    self.evict_coverage_ratio
+                        .get_or_create(&CoverageLabels {
+                            origin,
+                            size,
+                            rule: rule.clone(),
+                        })
+                        .observe(c.read_bytes as f64 / c.size as f64);
+                }
+                self.evict_coverage_bytes
+                    .get_or_create(&CoverageBytesLabels {
+                        kind: "read",
+                        origin,
+                        size,
+                        rule: rule.clone(),
+                    })
+                    .inc_by(c.read_bytes);
+                self.evict_coverage_bytes
+                    .get_or_create(&CoverageBytesLabels {
+                        kind: "unread",
+                        origin,
+                        size,
+                        rule: rule.clone(),
+                    })
+                    .inc_by(c.size - c.read_bytes);
+                let l = RuleLabels { rule };
+                self.evict_residency_seconds
+                    .get_or_create(&l)
+                    .observe(c.resident.as_secs_f64());
+                l
+            }
+            None => {
+                self.evict_untracked_blobs.inc();
+                self.evict_untracked_bytes.inc_by(bytes);
+                self.rule_labels(RuleLabel::UNTRACKED)
+            }
+        };
+        self.evict_bytes.get_or_create(&rule).inc_by(bytes);
+        self.evict_blobs.get_or_create(&rule).inc();
+        if let Some(idle) = idle {
+            self.evict_idle_seconds
+                .get_or_create(&rule)
+                .observe(idle.as_secs_f64());
+        }
+        let dropped = self.evictions().evicted(id, now);
+        self.refetch_dropped.inc_by(dropped);
+    }
+
+    /// Sets `l1_resident_bytes` and `l1_resident_blobs` per rule from the
+    /// coverage tracker. Costs one pass over the tracked blobs.
+    pub fn update_resident_gauges(&self) {
+        let by_rule = self.coverage.by_rule();
+        // Tracked entries never carry "untracked", so that gauge would
+        // always be 0: only the configured rules and "default" are set.
+        for r in self.configured_rules() {
+            let (blobs, bytes) = by_rule.get(&r).copied().unwrap_or_default();
+            let l = self.rule_labels(r);
+            self.l1_resident_blobs.get_or_create(&l).set(blobs);
+            self.l1_resident_bytes.get_or_create(&l).set(bytes);
+        }
+    }
+
+    // -- gauges --
+
+    pub fn set_l1_used_bytes(&self, v: u64) {
+        self.l1_used_bytes.set(v);
+    }
+
+    pub fn set_l1_free_bytes(&self, v: u64) {
+        self.l1_free_bytes.set(v);
+    }
+
+    pub fn set_l1_blobs(&self, v: u64) {
+        self.l1_blobs.set(v);
+    }
+
+    pub fn set_dirty_blobs(&self, v: u64) {
+        self.dirty_blobs.set(v);
+    }
+
+    pub fn set_dirty_bytes(&self, v: u64) {
+        self.dirty_bytes.set(v);
+    }
+
+    pub fn set_open_handles(&self, v: u64) {
+        self.open_handles.set(v);
+    }
+
+    // -- fuse --
+
+    /// A FUSE operation was handled (successful or not).
+    pub fn fuse_op(&self, op: FuseOp) {
+        self.fuse_ops
+            .get_or_create(&OpLabels { op: op.as_str() })
+            .inc();
+    }
+
+    /// A FUSE operation returned `errno` (positive, e.g. `libc::ENOENT`).
+    /// Call in addition to [`fuse_op`](Self::fuse_op).
+    pub fn fuse_error(&self, op: FuseOp, errno: i32) {
+        self.fuse_errors
+            .get_or_create(&OpErrnoLabels {
+                op: op.as_str(),
+                errno: errno_label(errno),
+            })
+            .inc();
+    }
+
+    /// Counts `op` and, if `result` is an error, its errno.
+    pub fn fuse_result<T>(&self, op: FuseOp, result: &Result<T>) {
+        self.fuse_op(op);
+        if let Err(e) = result {
+            self.fuse_error(op, e.errno());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

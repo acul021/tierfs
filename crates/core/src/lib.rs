@@ -1,0 +1,412 @@
+//! Shared types and traits of tierfs. This crate is the contract between the
+//! other crates, so a change here touches all of them.
+//!
+//! Model: the filesystem namespace (directories, names, inodes, attributes)
+//! lives in a [`MetaStore`]. File contents live in blobs, addressed by
+//! [`BlobId`], in one or two [`BlobStore`]s (L1 = local disk, L2 = remote,
+//! e.g. a CIFS mount). Names never reach a blob store, so renames and moves are
+//! metadata operations, and a whole-file copy can share one blob.
+//!
+//! Each inode has a [`Policy`]:
+//! - `Pinned`: L1 is the storage. The blob is never uploaded and never evicted.
+//! - `Tiered`: L2 is the storage and L1 is a cache. The blob is uploaded after
+//!   it was written, and its L1 copy may be evicted once L2 has it.
+//!
+//! A blob can be shared by several inodes (whole-file copy). It is uploaded
+//! if at least one referencing inode is Tiered (refs > pinned_refs), and its
+//! L1 copy may be evicted only if no referencing inode is Pinned
+//! (pinned_refs == 0). So copying a pinned file into a tiered directory costs
+//! no data copy: the shared blob gets uploaded and stays in L1 until the
+//! pinned original is gone.
+
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub enum Error {
+    NotFound,
+    Exists,
+    NotEmpty,
+    NotDir,
+    IsDir,
+    /// Operation not supported (e.g. a rename flag we do not implement).
+    Unsupported,
+    /// Bad argument from the caller.
+    Invalid(String),
+    /// Authentication failure or malformed data in a blob store.
+    Corrupt(String),
+    /// Not enough space in a layer.
+    NoSpace,
+    Io(std::io::Error),
+    Other(String),
+}
+
+impl Error {
+    /// The errno FUSE should return for this error.
+    pub fn errno(&self) -> i32 {
+        match self {
+            Error::NotFound => libc::ENOENT,
+            Error::Exists => libc::EEXIST,
+            Error::NotEmpty => libc::ENOTEMPTY,
+            Error::NotDir => libc::ENOTDIR,
+            Error::IsDir => libc::EISDIR,
+            Error::Unsupported => libc::EOPNOTSUPP,
+            Error::Invalid(_) => libc::EINVAL,
+            Error::Corrupt(_) => libc::EIO,
+            Error::NoSpace => libc::ENOSPC,
+            Error::Io(e) => e.raw_os_error().unwrap_or(libc::EIO),
+            Error::Other(_) => libc::EIO,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::NotFound => write!(f, "not found"),
+            Error::Exists => write!(f, "already exists"),
+            Error::NotEmpty => write!(f, "directory not empty"),
+            Error::NotDir => write!(f, "not a directory"),
+            Error::IsDir => write!(f, "is a directory"),
+            Error::Unsupported => write!(f, "operation not supported"),
+            Error::Invalid(m) => write!(f, "invalid argument: {m}"),
+            Error::Corrupt(m) => write!(f, "corrupt data: {m}"),
+            Error::NoSpace => write!(f, "no space left"),
+            Error::Io(e) => write!(f, "io: {e}"),
+            Error::Other(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        match e.kind() {
+            std::io::ErrorKind::NotFound => Error::NotFound,
+            std::io::ErrorKind::AlreadyExists => Error::Exists,
+            _ => Error::Io(e),
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+// ---------------------------------------------------------------------------
+// Ids, layers, policy
+// ---------------------------------------------------------------------------
+
+/// Random 128-bit id of a blob. Rendered as 32 lowercase hex chars.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BlobId(pub u128);
+
+impl BlobId {
+    pub fn to_hex(&self) -> String {
+        format!("{:032x}", self.0)
+    }
+    pub fn from_hex(s: &str) -> Result<Self> {
+        if s.len() != 32 {
+            return Err(Error::Invalid(format!("blob id {s:?}")));
+        }
+        u128::from_str_radix(s, 16)
+            .map(BlobId)
+            .map_err(|_| Error::Invalid(format!("blob id {s:?}")))
+    }
+}
+
+impl fmt::Debug for BlobId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "BlobId({})", self.to_hex())
+    }
+}
+
+impl fmt::Display for BlobId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Layer {
+    L1,
+    L2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Policy {
+    /// L1 is the storage; never uploaded, never evicted.
+    Pinned,
+    /// L2 is the storage; L1 is an evictable cache.
+    Tiered,
+}
+
+/// Maps a path inside the mount (absolute, starting at "/") to its policy.
+/// Implemented by `tierfs-config`.
+pub trait PolicyResolver: Send + Sync {
+    fn policy_for(&self, path: &Path) -> Policy;
+}
+
+// ---------------------------------------------------------------------------
+// Blob stores
+// ---------------------------------------------------------------------------
+
+/// Free and total bytes of the filesystem a store lives on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Space {
+    pub total: u64,
+    pub free: u64,
+}
+
+/// An open blob. Offsets and lengths are plaintext bytes: an encrypting
+/// wrapper hides its chunk format behind this trait.
+///
+/// Holes: bytes never written read as zeros (like a sparse file).
+#[allow(clippy::len_without_is_empty)]
+pub trait BlobFile: Send + Sync {
+    /// Reads up to `buf.len()` bytes at `offset`. Returns fewer only at end of
+    /// blob; returns 0 at or past the end.
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize>;
+    /// Writes all of `buf` at `offset`, growing the blob if needed.
+    fn write_at(&self, buf: &[u8], offset: u64) -> Result<()>;
+    /// Truncates or extends (with zeros) to `len`.
+    fn set_len(&self, len: u64) -> Result<()>;
+    /// Plaintext length.
+    fn len(&self) -> Result<u64>;
+    /// Flushes data and metadata to stable storage.
+    fn sync(&self) -> Result<()>;
+}
+
+/// A flat store of blobs keyed by [`BlobId`]. One instance per layer.
+///
+/// Writes to a new blob go to a temporary object first: `create` opens it,
+/// `commit` makes it visible under its id atomically (replacing an existing
+/// blob with that id), `abort` drops it. `open(id, true)` edits a committed
+/// blob in place; L1 uses that for random writes by applications.
+pub trait BlobStore: Send + Sync {
+    /// Opens a committed blob. Error::NotFound if absent.
+    fn open(&self, id: BlobId, writable: bool) -> Result<Box<dyn BlobFile>>;
+    /// Creates an empty temporary blob for `id`, replacing an earlier
+    /// uncommitted one.
+    fn create(&self, id: BlobId) -> Result<Box<dyn BlobFile>>;
+    /// Atomically publishes the temporary blob of `id`. The caller has called
+    /// `sync` on it and dropped its handle.
+    fn commit(&self, id: BlobId) -> Result<()>;
+    /// Deletes the temporary blob of `id` if there is one.
+    fn abort(&self, id: BlobId) -> Result<()>;
+    /// Deletes the committed blob. Ok if already absent.
+    fn delete(&self, id: BlobId) -> Result<()>;
+    fn exists(&self, id: BlobId) -> Result<bool>;
+    /// Space of the underlying filesystem.
+    fn space(&self) -> Result<Space>;
+    /// All committed blob ids (for garbage collection and fsck). May be slow.
+    fn list(&self) -> Result<Vec<BlobId>>;
+    /// Plaintext bytes of the committed blob `id` that are physically
+    /// allocated (holes excluded). Used to tell how much of a `fallocate`
+    /// reservation is still outstanding, so an approximation is fine. The
+    /// default is the blob length, which treats every blob as fully
+    /// allocated.
+    fn allocated(&self, id: BlobId) -> Result<u64> {
+        self.open(id, false)?.len()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metadata
+// ---------------------------------------------------------------------------
+
+pub type Ino = u64;
+pub const ROOT_INO: Ino = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileKind {
+    File,
+    Dir,
+    Symlink,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attr {
+    pub ino: Ino,
+    pub kind: FileKind,
+    /// Plaintext size for files, target length for symlinks, 0 for dirs.
+    pub size: u64,
+    /// Permission bits only (no file type bits).
+    pub perm: u16,
+    pub uid: u32,
+    pub gid: u32,
+    pub nlink: u32,
+    pub atime: SystemTime,
+    pub mtime: SystemTime,
+    pub ctime: SystemTime,
+    /// Effective policy of this inode (meaningful for files).
+    pub policy: Policy,
+}
+
+/// Fields to change in `setattr`; `None` leaves a field alone.
+/// A size change only updates metadata: the caller resizes the blob.
+#[derive(Clone, Debug, Default)]
+pub struct SetAttr {
+    pub size: Option<u64>,
+    pub perm: Option<u16>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub atime: Option<SystemTime>,
+    pub mtime: Option<SystemTime>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirEntry {
+    pub ino: Ino,
+    pub name: OsString,
+    pub kind: FileKind,
+}
+
+/// Parameters for creating an inode.
+#[derive(Clone, Debug)]
+pub struct NewNode {
+    pub kind: FileKind,
+    pub perm: u16,
+    pub uid: u32,
+    pub gid: u32,
+    /// For symlinks: the target. Ignored otherwise.
+    pub symlink_target: Option<PathBuf>,
+}
+
+/// Where a blob's bytes are, as far as metadata knows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlobState {
+    pub id: BlobId,
+    /// Plaintext size.
+    pub size: u64,
+    /// L1 holds a complete, current copy.
+    pub in_l1: bool,
+    /// L2 holds a complete copy (current unless `dirty`).
+    pub in_l2: bool,
+    /// L1 was modified after the last successful upload (or was never uploaded).
+    pub dirty: bool,
+    /// Number of inodes referencing this blob.
+    pub refs: u32,
+    /// Number of referencing inodes whose policy is Pinned.
+    pub pinned_refs: u32,
+    /// Last open or read through the filesystem, for LRU eviction.
+    pub last_access: SystemTime,
+    /// Last write, for the upload delay.
+    pub last_write: SystemTime,
+}
+
+impl BlobState {
+    pub fn is_pinned(&self) -> bool {
+        self.pinned_refs > 0
+    }
+}
+
+/// What the caller has to do after a namespace change.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Released {
+    /// Blobs whose last reference went away: delete them from L1 and L2.
+    pub orphaned: Vec<BlobId>,
+}
+
+/// Change of a blob's layer flags. `None` leaves a flag alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LayerUpdate {
+    pub in_l1: Option<bool>,
+    pub in_l2: Option<bool>,
+    pub dirty: Option<bool>,
+}
+
+/// Persistent namespace and blob bookkeeping. All methods are atomic
+/// (one transaction each) and safe to call from many threads.
+///
+/// Files get a fresh blob at creation. Hard links share the inode; a
+/// whole-file clone shares the blob between two inodes (copy on write is the
+/// caller's job, see `replace_blob`).
+pub trait MetaStore: Send + Sync {
+    // -- namespace --
+    fn lookup(&self, parent: Ino, name: &OsStr) -> Result<Attr>;
+    fn getattr(&self, ino: Ino) -> Result<Attr>;
+    fn setattr(&self, ino: Ino, set: &SetAttr) -> Result<Attr>;
+    /// Entries of a directory, without "." and "..", in a stable order.
+    /// `offset` is the number of entries to skip.
+    fn readdir(&self, dir: Ino, offset: u64) -> Result<Vec<DirEntry>>;
+    /// Creates a file, dir or symlink. `policy` is the policy of the new
+    /// path, resolved by the caller. A file gets a new empty blob
+    /// (in_l1 = true, dirty = true; the caller creates it in L1).
+    fn create(&self, parent: Ino, name: &OsStr, node: &NewNode, policy: Policy) -> Result<Attr>;
+    fn unlink(&self, parent: Ino, name: &OsStr) -> Result<Released>;
+    fn rmdir(&self, parent: Ino, name: &OsStr) -> Result<()>;
+    /// Moves `name` to `new_name`, replacing a non-directory target or an
+    /// empty directory target. Does not change policies; call `retag`.
+    fn rename(
+        &self,
+        parent: Ino,
+        name: &OsStr,
+        new_parent: Ino,
+        new_name: &OsStr,
+    ) -> Result<Released>;
+    fn link(&self, ino: Ino, new_parent: Ino, new_name: &OsStr) -> Result<Attr>;
+    fn readlink(&self, ino: Ino) -> Result<PathBuf>;
+    /// Paths of an inode (several with hard links), absolute from the mount root.
+    fn paths(&self, ino: Ino) -> Result<Vec<PathBuf>>;
+    /// Paths of every inode that references blob `id` (several with hard
+    /// links or whole-file copies), absolute from the mount root, in a
+    /// stable order. Used to label metrics by config rule, so it is called
+    /// when a blob starts being tracked, not on every read.
+    ///
+    /// The default returns `Error::Unsupported`; callers then fall back to
+    /// the default label. Implementations that cannot answer may keep the
+    /// default.
+    fn blob_paths(&self, id: BlobId) -> Result<Vec<PathBuf>> {
+        let _ = id;
+        Err(Error::Unsupported)
+    }
+    /// Recomputes the policy of `ino` and everything below it with
+    /// `resolver` (an inode is Pinned if any of its paths is) and updates the
+    /// pinned_refs of the affected blobs.
+    fn retag(&self, ino: Ino, resolver: &dyn PolicyResolver) -> Result<()>;
+
+    // -- blobs --
+    fn blob_of(&self, ino: Ino) -> Result<BlobId>;
+    fn blob(&self, id: BlobId) -> Result<BlobState>;
+    /// Points `dst` (a file) at the blob of `src` (a file), dropping the old
+    /// blob of `dst`. Used for whole-file copies. Updates size of `dst`.
+    fn share_blob(&self, src: Ino, dst: Ino) -> Result<Released>;
+    /// Points `ino` at a new blob `new` (already present in L1, dirty) with
+    /// the given size. Used for copy on write when a shared blob is written.
+    fn replace_blob(&self, ino: Ino, new: BlobId, size: u64) -> Result<Released>;
+    fn update_layers(&self, id: BlobId, update: LayerUpdate) -> Result<()>;
+    /// Records a write: sets dirty, last_write = now, and the blob size (also
+    /// the size of every inode referencing it).
+    fn record_write(&self, id: BlobId, size: u64, now: SystemTime) -> Result<()>;
+    fn record_access(&self, id: BlobId, now: SystemTime) -> Result<()>;
+    /// refs > pinned_refs (at least one Tiered reference), dirty, in L1,
+    /// last_write <= `quiet_since`; oldest write first.
+    fn upload_candidates(&self, quiet_since: SystemTime, limit: usize) -> Result<Vec<BlobState>>;
+    /// pinned_refs == 0, in L1 and L2, not dirty; least recently accessed first.
+    fn eviction_candidates(&self, limit: usize) -> Result<Vec<BlobState>>;
+    /// Sum of sizes of blobs in L1.
+    fn l1_bytes(&self) -> Result<u64>;
+
+    // -- reservations (fallocate) --
+    /// Sets the reservation of blob `id` to `bytes`: the L1 space a
+    /// `fallocate` promised to the file. 0 clears it. The reservation goes
+    /// away with the blob. `Error::NotFound` if the blob does not exist.
+    fn set_reservation(&self, id: BlobId, bytes: u64) -> Result<()>;
+    /// Sets the reservation of blob `id` to `new` only if it is `expected`
+    /// now (compare and set). Returns false, changing nothing, if the
+    /// reservation differs or the blob does not exist. Every change other
+    /// than a fresh reservation uses this, so it cannot undo a concurrent
+    /// enlargement.
+    fn set_reservation_if(&self, id: BlobId, expected: u64, new: u64) -> Result<bool>;
+    /// The reservation of blob `id` (0 if it has none). `Error::NotFound`
+    /// if the blob does not exist.
+    fn reservation(&self, id: BlobId) -> Result<u64>;
+    /// All blobs with a reservation above 0, with their reserved bytes.
+    fn reservations(&self) -> Result<Vec<(BlobId, u64)>>;
+}

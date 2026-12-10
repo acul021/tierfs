@@ -1,0 +1,11 @@
+[package]
+name = "tierfs-tier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tierfs-core.workspace = true
+tierfs-metrics.workspace = true
+libc.workspace = true
+log = "0.4"

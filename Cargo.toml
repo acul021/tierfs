@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+tierfs-core = { path = "crates/core" }
+tierfs-crypt = { path = "crates/crypt" }
+tierfs-store = { path = "crates/store" }
+tierfs-meta = { path = "crates/meta" }
+tierfs-config = { path = "crates/config" }
+tierfs-tier = { path = "crates/tier" }
+tierfs-fuse = { path = "crates/fuse" }
+tierfs-metrics = { path = "crates/metrics" }
+libc = "0.2"

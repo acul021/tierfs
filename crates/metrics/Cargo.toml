@@ -1,0 +1,10 @@
+[package]
+name = "tierfs-metrics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tierfs-core.workspace = true
+libc.workspace = true
+prometheus-client = "0.26"

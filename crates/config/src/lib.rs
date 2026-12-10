@@ -1,0 +1,1284 @@
+//! TOML configuration of tierfs and the prefix-rule [`PolicyResolver`].
+//!
+//! [`Config::load`] reads a file, [`Config::from_str`] (via [`FromStr`])
+//! parses a string. Both validate the whole config before they return, so a
+//! `Config` value is always consistent: paths are absolute, sizes and
+//! durations are parsed, and the rules are normalized and sorted for
+//! matching.
+//!
+//! Defaults for optional keys:
+//! - `default_policy`: `tiered` if `[l2]` is present, otherwise `pinned`.
+//! - `allow_other`: `false`.
+//! - `keep_cache`: `true`, so the kernel keeps its page cache of a file
+//!   across opens.
+//! - `metrics_listen`: unset, so no metrics HTTP server. A socket address
+//!   such as `"127.0.0.1:9477"` starts one.
+//! - `encrypt`: `false` in both layers.
+//! - `[l1] min_free` and `target_free`: required when `[l2]` is present
+//!   (they drive eviction). Without `[l2]` nothing is evicted and they
+//!   default to 0.
+//! - `[tiering]`: `upload_delay = "60s"`, `upload_workers = 2`,
+//!   `fetch_workers = 2`, `evict_interval = "30s"`.
+//! - `[[rule]] name`: the rule path. The name is the value of the `rule`
+//!   label of the metrics. Paths that no rule matches use `rule="default"`.
+//!   Names must be unique, not blank, at most 64 characters, and
+//!   `default` and `untracked` are reserved.
+//!
+//! Unknown keys are an error, so a typo does not silently fall back to a
+//! default.
+
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
+use std::str::FromStr;
+use std::time::Duration;
+
+use serde::Deserialize;
+use tierfs_core::{Error, Policy, PolicyResolver, Result};
+
+/// The parsed and validated configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// Where the filesystem is mounted.
+    pub mountpoint: PathBuf,
+    /// Path of the SQLite metadata database.
+    pub db: PathBuf,
+    /// Pass `allow_other` to FUSE, so users other than the mounting one can
+    /// access the mount.
+    pub allow_other: bool,
+    /// Keep the kernel page cache of a file across opens
+    /// (`FOPEN_KEEP_CACHE`). With `false`, every open drops it.
+    pub keep_cache: bool,
+    /// Address of the Prometheus metrics HTTP server, if any.
+    pub metrics_listen: Option<SocketAddr>,
+    pub l1: L1Config,
+    /// `None` means there is no remote layer and every path is pinned.
+    pub l2: Option<L2Config>,
+    pub tiering: TieringConfig,
+    /// The prefix rules and the default policy (see [`Rules`]). This is the
+    /// only place the default policy is stored: use
+    /// `rules.default_policy()`.
+    pub rules: Rules,
+}
+
+/// The local layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct L1Config {
+    pub path: PathBuf,
+    pub encrypt: bool,
+    /// Set if and only if `encrypt` is true.
+    pub key_file: Option<PathBuf>,
+    /// Eviction starts when the free space of the L1 filesystem drops below
+    /// this many bytes.
+    pub min_free: u64,
+    /// Eviction stops once this many bytes are free. Always `>= min_free`.
+    pub target_free: u64,
+}
+
+/// The remote layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct L2Config {
+    pub path: PathBuf,
+    pub encrypt: bool,
+    /// Set if and only if `encrypt` is true.
+    pub key_file: Option<PathBuf>,
+}
+
+/// Timing and worker counts of the tier engine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TieringConfig {
+    /// A blob is uploaded once it was not written for this long.
+    pub upload_delay: Duration,
+    pub upload_workers: usize,
+    pub fetch_workers: usize,
+    pub evict_interval: Duration,
+}
+
+impl Default for TieringConfig {
+    fn default() -> Self {
+        TieringConfig {
+            upload_delay: Duration::from_secs(60),
+            upload_workers: 2,
+            fetch_workers: 2,
+            evict_interval: Duration::from_secs(30),
+        }
+    }
+}
+
+/// One `[[rule]]` entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rule {
+    /// Absolute, lexically normalized path inside the mount: no `.` or `..`
+    /// components and no trailing slash.
+    pub path: PathBuf,
+    pub policy: Policy,
+    /// Value of the `rule` label of the metrics. `None` means the path
+    /// (rendered as text). [`Rules::new`] fills it in, so every rule of a
+    /// [`Rules`] has a name.
+    pub name: Option<String>,
+}
+
+impl Rule {
+    /// The metrics label of this rule: its name, or its path.
+    pub fn label(&self) -> String {
+        match &self.name {
+            Some(n) => n.clone(),
+            None => self.path.display().to_string(),
+        }
+    }
+}
+
+/// Longest rule name, in characters.
+pub const MAX_RULE_NAME: usize = 64;
+
+/// Values of the `rule` label that a rule name may not take: the label of
+/// unmatched paths and the label of blobs the metrics do not track.
+pub const RESERVED_RULE_NAMES: [&str; 2] = ["default", "untracked"];
+
+/// The prefix rules plus the default policy. Implements [`PolicyResolver`].
+///
+/// The rules are sorted by descending component count, so the first rule
+/// that matches a path is the longest matching prefix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rules {
+    rules: Vec<Rule>,
+    default_policy: Policy,
+}
+
+impl Rules {
+    /// Builds a rule set. Rule paths must be absolute and must not contain
+    /// `..`. Duplicate paths (after normalization) are an error. A rule
+    /// without a name gets its normalized path as name. Given names must
+    /// not be blank or longer than [`MAX_RULE_NAME`] characters; all names
+    /// must be unique and not one of [`RESERVED_RULE_NAMES`].
+    pub fn new(rules: Vec<Rule>, default_policy: Policy) -> Result<Rules> {
+        let mut out: Vec<Rule> = Vec::with_capacity(rules.len());
+        for rule in rules {
+            let path = normalize_rule_path(&rule.path)?;
+            if out.iter().any(|r| r.path == path) {
+                return Err(invalid(format!("duplicate rule path {}", path.display())));
+            }
+            let name = match rule.name {
+                Some(n) => {
+                    if n.trim().is_empty() {
+                        return Err(invalid(format!(
+                            "rule {}: name must not be empty",
+                            path.display()
+                        )));
+                    }
+                    if n.chars().count() > MAX_RULE_NAME {
+                        return Err(invalid(format!(
+                            "rule {}: name is longer than {MAX_RULE_NAME} characters",
+                            path.display()
+                        )));
+                    }
+                    if RESERVED_RULE_NAMES.contains(&n.as_str()) {
+                        return Err(invalid(format!(
+                            "rule {}: name {n:?} is reserved",
+                            path.display()
+                        )));
+                    }
+                    n
+                }
+                None => path.display().to_string(),
+            };
+            if out.iter().any(|r| r.name.as_deref() == Some(name.as_str())) {
+                return Err(invalid(format!("duplicate rule name {name:?}")));
+            }
+            out.push(Rule {
+                path,
+                policy: rule.policy,
+                name: Some(name),
+            });
+        }
+        // Equal lengths keep config order. That does not affect matching,
+        // because two distinct paths with the same component count cannot
+        // both be a prefix of one path.
+        out.sort_by_key(|r| std::cmp::Reverse(r.path.components().count()));
+        Ok(Rules {
+            rules: out,
+            default_policy,
+        })
+    }
+
+    /// The rules in matching order (longest path first).
+    pub fn rules(&self) -> &[Rule] {
+        &self.rules
+    }
+
+    pub fn default_policy(&self) -> Policy {
+        self.default_policy
+    }
+
+    /// The position in [`Rules::rules`] of the rule that matches `path`
+    /// (the longest matching prefix), or `None` if no rule matches. Paths
+    /// are normalized like in `policy_for`.
+    pub fn rule_index(&self, path: &Path) -> Option<usize> {
+        let path = normalize_query_path(path);
+        self.rules.iter().position(|r| path.starts_with(&r.path))
+    }
+
+    /// The metrics labels of the rules, in the order of [`Rules::rules`].
+    pub fn labels(&self) -> Vec<String> {
+        self.rules.iter().map(Rule::label).collect()
+    }
+}
+
+impl PolicyResolver for Rules {
+    /// Matches by whole path components: `/staging` matches
+    /// `/staging` and `/staging/a`, not `/stagingX`. The query path
+    /// is normalized lexically first: a relative path counts as relative to
+    /// the mount root, `.` is dropped, and `..` removes the previous
+    /// component (never going above the root).
+    fn policy_for(&self, path: &Path) -> Policy {
+        self.rule_index(path)
+            .map(|i| self.rules[i].policy)
+            .unwrap_or(self.default_policy)
+    }
+}
+
+impl PolicyResolver for Config {
+    fn policy_for(&self, path: &Path) -> Policy {
+        self.rules.policy_for(path)
+    }
+}
+
+impl Config {
+    /// Reads and validates the config file at `path`.
+    pub fn load(path: impl AsRef<Path>) -> Result<Config> {
+        let path = path.as_ref();
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            Error::Io(std::io::Error::new(
+                e.kind(),
+                format!("reading config {}: {e}", path.display()),
+            ))
+        })?;
+        text.parse().map_err(|e| match e {
+            Error::Invalid(m) => Error::Invalid(format!("{}: {m}", path.display())),
+            other => other,
+        })
+    }
+}
+
+impl FromStr for Config {
+    type Err = Error;
+
+    /// Parses and validates a config from TOML text.
+    fn from_str(s: &str) -> Result<Config> {
+        let raw: RawConfig = toml::from_str(s).map_err(|e| invalid(e.to_string()))?;
+        raw.validate()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Raw (serde) form
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    mountpoint: PathBuf,
+    db: PathBuf,
+    default_policy: Option<RawPolicy>,
+    #[serde(default)]
+    allow_other: bool,
+    #[serde(default = "default_true")]
+    keep_cache: bool,
+    metrics_listen: Option<String>,
+    l1: RawL1,
+    l2: Option<RawL2>,
+    tiering: Option<RawTiering>,
+    #[serde(default, rename = "rule")]
+    rules: Vec<RawRule>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawL1 {
+    path: PathBuf,
+    #[serde(default)]
+    encrypt: bool,
+    key_file: Option<PathBuf>,
+    min_free: Option<RawSize>,
+    target_free: Option<RawSize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawL2 {
+    path: PathBuf,
+    #[serde(default)]
+    encrypt: bool,
+    key_file: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTiering {
+    upload_delay: Option<String>,
+    upload_workers: Option<usize>,
+    fetch_workers: Option<usize>,
+    evict_interval: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRule {
+    path: PathBuf,
+    policy: RawPolicy,
+    name: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum RawPolicy {
+    Pinned,
+    Tiered,
+}
+
+impl From<RawPolicy> for Policy {
+    fn from(p: RawPolicy) -> Policy {
+        match p {
+            RawPolicy::Pinned => Policy::Pinned,
+            RawPolicy::Tiered => Policy::Tiered,
+        }
+    }
+}
+
+/// A size is either a TOML integer (bytes) or a string like `"10G"`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawSize {
+    Bytes(u64),
+    Text(String),
+}
+
+impl RawSize {
+    fn to_bytes(&self, key: &str) -> Result<u64> {
+        match self {
+            RawSize::Bytes(n) => Ok(*n),
+            RawSize::Text(s) => parse_size(s).map_err(|m| invalid(format!("{key}: {m}"))),
+        }
+    }
+}
+
+impl RawConfig {
+    fn validate(self) -> Result<Config> {
+        check_absolute("mountpoint", &self.mountpoint)?;
+        check_absolute("db", &self.db)?;
+        let metrics_listen = self
+            .metrics_listen
+            .map(|s| {
+                s.parse::<SocketAddr>().map_err(|e| {
+                    invalid(format!(
+                        "metrics_listen: {s:?} is not an address like 127.0.0.1:9477: {e}"
+                    ))
+                })
+            })
+            .transpose()?;
+
+        // L1
+        check_absolute("l1.path", &self.l1.path)?;
+        let l1_key = check_key("l1", self.l1.encrypt, self.l1.key_file)?;
+        let min_free = self
+            .l1
+            .min_free
+            .map(|s| s.to_bytes("l1.min_free"))
+            .transpose()?;
+        let target_free = self
+            .l1
+            .target_free
+            .map(|s| s.to_bytes("l1.target_free"))
+            .transpose()?;
+        let (min_free, target_free) = match (min_free, target_free, self.l2.is_some()) {
+            (Some(min), Some(target), _) => (min, target),
+            (min, target, false) => {
+                // Without L2 nothing is evicted. A missing value defaults to
+                // 0 for min_free and to min_free for target_free, so the
+                // pair stays consistent.
+                let min = min.unwrap_or(0);
+                (min, target.unwrap_or(min))
+            }
+            (_, _, true) => {
+                return Err(invalid(
+                    "l1.min_free and l1.target_free are required when [l2] is configured",
+                ))
+            }
+        };
+        if target_free < min_free {
+            return Err(invalid(format!(
+                "l1.target_free ({target_free}) must be >= l1.min_free ({min_free})"
+            )));
+        }
+        let l1 = L1Config {
+            path: self.l1.path,
+            encrypt: self.l1.encrypt,
+            key_file: l1_key,
+            min_free,
+            target_free,
+        };
+
+        // L2
+        let l2 = match self.l2 {
+            None => None,
+            Some(raw) => {
+                check_absolute("l2.path", &raw.path)?;
+                let key_file = check_key("l2", raw.encrypt, raw.key_file)?;
+                Some(L2Config {
+                    path: raw.path,
+                    encrypt: raw.encrypt,
+                    key_file,
+                })
+            }
+        };
+
+        // Tiering
+        let defaults = TieringConfig::default();
+        let tiering = match self.tiering {
+            None => defaults,
+            Some(raw) => {
+                let upload_delay = match raw.upload_delay {
+                    Some(s) => parse_duration(&s)
+                        .map_err(|m| invalid(format!("tiering.upload_delay: {m}")))?,
+                    None => defaults.upload_delay,
+                };
+                let evict_interval = match raw.evict_interval {
+                    Some(s) => parse_duration(&s)
+                        .map_err(|m| invalid(format!("tiering.evict_interval: {m}")))?,
+                    None => defaults.evict_interval,
+                };
+                if evict_interval.is_zero() {
+                    return Err(invalid("tiering.evict_interval must be greater than 0"));
+                }
+                let upload_workers = raw.upload_workers.unwrap_or(defaults.upload_workers);
+                let fetch_workers = raw.fetch_workers.unwrap_or(defaults.fetch_workers);
+                if upload_workers == 0 {
+                    return Err(invalid("tiering.upload_workers must be at least 1"));
+                }
+                if fetch_workers == 0 {
+                    return Err(invalid("tiering.fetch_workers must be at least 1"));
+                }
+                TieringConfig {
+                    upload_delay,
+                    upload_workers,
+                    fetch_workers,
+                    evict_interval,
+                }
+            }
+        };
+
+        // Policies
+        let default_policy = match self.default_policy {
+            Some(p) => p.into(),
+            None if l2.is_some() => Policy::Tiered,
+            None => Policy::Pinned,
+        };
+        if l2.is_none() && default_policy == Policy::Tiered {
+            return Err(invalid("default_policy = \"tiered\" needs an [l2] section"));
+        }
+        let mut rules = Vec::with_capacity(self.rules.len());
+        for raw in self.rules {
+            let policy: Policy = raw.policy.into();
+            if l2.is_none() && policy == Policy::Tiered {
+                return Err(invalid(format!(
+                    "rule {} is tiered but there is no [l2] section",
+                    raw.path.display()
+                )));
+            }
+            rules.push(Rule {
+                path: raw.path,
+                policy,
+                name: raw.name,
+            });
+        }
+        let rules = Rules::new(rules, default_policy)?;
+
+        check_no_nesting(&self.mountpoint, &self.db, &l1, l2.as_ref())?;
+
+        Ok(Config {
+            mountpoint: self.mountpoint,
+            db: self.db,
+            allow_other: self.allow_other,
+            keep_cache: self.keep_cache,
+            metrics_listen,
+            l1,
+            l2,
+            tiering,
+            rules,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn default_true() -> bool {
+    true
+}
+
+fn invalid(m: impl fmt::Display) -> Error {
+    Error::Invalid(format!("config: {m}"))
+}
+
+fn check_absolute(key: &str, path: &Path) -> Result<()> {
+    if path.is_absolute() {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "{key} must be an absolute path, got {:?}",
+            path.display().to_string()
+        )))
+    }
+}
+
+/// Returns the key file to keep: required and absolute when `encrypt` is
+/// true. A key file without `encrypt` is rejected, because it suggests the
+/// user expected encryption.
+fn check_key(layer: &str, encrypt: bool, key_file: Option<PathBuf>) -> Result<Option<PathBuf>> {
+    match (encrypt, key_file) {
+        (true, Some(k)) => {
+            check_absolute(&format!("{layer}.key_file"), &k)?;
+            Ok(Some(k))
+        }
+        (true, None) => Err(invalid(format!(
+            "{layer}.key_file is required when {layer}.encrypt = true"
+        ))),
+        (false, Some(_)) => Err(invalid(format!(
+            "{layer}.key_file is set but {layer}.encrypt is false"
+        ))),
+        (false, None) => Ok(None),
+    }
+}
+
+/// Rejects layouts where a layer or the database lives inside the FUSE
+/// mount (tierfs would call into itself and deadlock), where the mountpoint
+/// lives inside a layer or the database path, and where L1 and L2 are the
+/// same directory or nested. Paths are compared lexically after
+/// normalization; symlinks are not resolved.
+fn check_no_nesting(
+    mountpoint: &Path,
+    db: &Path,
+    l1: &L1Config,
+    l2: Option<&L2Config>,
+) -> Result<()> {
+    let mnt = normalize_query_path(mountpoint);
+    let mut others = vec![
+        ("db", normalize_query_path(db)),
+        ("l1.path", normalize_query_path(&l1.path)),
+    ];
+    if let Some(l2) = l2 {
+        others.push(("l2.path", normalize_query_path(&l2.path)));
+    }
+    for (key, path) in &others {
+        if path.starts_with(&mnt) {
+            return Err(invalid(format!(
+                "{key} ({}) must not be inside mountpoint ({})",
+                path.display(),
+                mnt.display()
+            )));
+        }
+        if mnt.starts_with(path) {
+            return Err(invalid(format!(
+                "mountpoint ({}) must not be inside {key} ({})",
+                mnt.display(),
+                path.display()
+            )));
+        }
+    }
+    if let Some(l2) = l2 {
+        let a = normalize_query_path(&l1.path);
+        let b = normalize_query_path(&l2.path);
+        if a == b {
+            return Err(invalid(format!(
+                "l1.path and l2.path are the same directory ({})",
+                a.display()
+            )));
+        }
+        if a.starts_with(&b) || b.starts_with(&a) {
+            return Err(invalid(format!(
+                "l1.path ({}) and l2.path ({}) must not be nested",
+                a.display(),
+                b.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Normalizes a rule path: it must be absolute without `..`. `.` components
+/// and trailing or repeated slashes are dropped.
+fn normalize_rule_path(path: &Path) -> Result<PathBuf> {
+    let shown = path.display().to_string();
+    if !path.is_absolute() {
+        return Err(invalid(format!("rule path {shown:?} must be absolute")));
+    }
+    let mut out = PathBuf::from("/");
+    for c in path.components() {
+        match c {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(n) => out.push(n),
+            Component::ParentDir => {
+                return Err(invalid(format!(
+                    "rule path {shown:?} must not contain \"..\""
+                )))
+            }
+            Component::Prefix(_) => {
+                return Err(invalid(format!("rule path {shown:?} has a prefix")))
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Lexical normalization of a path inside the mount. Never fails.
+fn normalize_query_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::from("/");
+    for c in path.components() {
+        match c {
+            Component::Normal(n) => out.push(n),
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
+    out
+}
+
+/// Splits `"60s"` into `(60, "s")`. The number must be plain decimal digits.
+fn split_number<'a>(s: &'a str, what: &str) -> std::result::Result<(u64, &'a str), String> {
+    let t = s.trim();
+    let end = t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
+    let (num, unit) = t.split_at(end);
+    if num.is_empty() {
+        return Err(format!("bad {what} {s:?}: expected a whole number"));
+    }
+    let n = num
+        .parse()
+        .map_err(|_| format!("bad {what} {s:?}: number too large"))?;
+    Ok((n, unit.trim()))
+}
+
+/// Parses `"123"`, `"10K"`, `"10M"`, `"10G"`, `"10T"` (powers of 1024).
+/// The unit is case-insensitive. A K, M, G or T unit may be followed by
+/// `B` or `iB` (`"10GiB"`, `"10GB"`), which mean the same thing. A plain
+/// `B` without a K, M, G or T unit (`"10B"`) means bytes. Any other suffix,
+/// such as `"10iB"`, is an error.
+pub fn parse_size(s: &str) -> std::result::Result<u64, String> {
+    let (n, unit) = split_number(s, "size")?;
+    let unit = unit.to_ascii_uppercase();
+    let (prefix, suffix) = match unit.chars().next() {
+        Some(c @ ('K' | 'M' | 'G' | 'T')) => (Some(c), &unit[1..]),
+        _ => (None, unit.as_str()),
+    };
+    let shift = match (prefix, suffix) {
+        (None, "" | "B") => 0,
+        (Some('K'), "" | "B" | "IB") => 10,
+        (Some('M'), "" | "B" | "IB") => 20,
+        (Some('G'), "" | "B" | "IB") => 30,
+        (Some('T'), "" | "B" | "IB") => 40,
+        _ => return Err(format!("bad size {s:?}: unit must be K, M, G or T")),
+    };
+    n.checked_mul(1u64 << shift)
+        .ok_or_else(|| format!("bad size {s:?}: too large"))
+}
+
+/// Parses `"500ms"`, `"60s"`, `"5m"`, `"1h"`. A unit is required.
+pub fn parse_duration(s: &str) -> std::result::Result<Duration, String> {
+    let (n, unit) = split_number(s, "duration")?;
+    let ms_per_unit: u64 = match unit {
+        "ms" => 1,
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "" => return Err(format!("bad duration {s:?}: missing unit (ms, s, m, h)")),
+        _ => return Err(format!("bad duration {s:?}: unit must be ms, s, m or h")),
+    };
+    n.checked_mul(ms_per_unit)
+        .map(Duration::from_millis)
+        .ok_or_else(|| format!("bad duration {s:?}: too large"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXAMPLE: &str = r#"
+mountpoint = "/mnt/pool"
+db = "/var/lib/tierfs/meta.sqlite"
+default_policy = "tiered"
+allow_other = true
+
+[l1]
+path = "/srv/tierfs/l1"
+encrypt = false
+min_free = "10G"      # evict when free space on the L1 filesystem drops below this
+target_free = "20G"   # evict until this much is free
+
+[l2]
+path = "/mnt/remote/tierfs"
+encrypt = true
+key_file = "/etc/tierfs/l2.key"
+
+[tiering]
+upload_delay = "60s"   # a blob is uploaded once it was not written for this long
+upload_workers = 2
+fetch_workers = 2
+evict_interval = "30s"
+
+[[rule]]
+path = "/staging"
+policy = "pinned"
+
+[[rule]]
+path = "/scratch"
+policy = "pinned"
+"#;
+
+    const MINIMAL_PINNED: &str = r#"
+mountpoint = "/mnt/pool"
+db = "/var/lib/tierfs/meta.sqlite"
+[l1]
+path = "/srv/tierfs/l1"
+"#;
+
+    fn parse(s: &str) -> Result<Config> {
+        s.parse()
+    }
+
+    /// Asserts that `s` fails with `Error::Invalid` whose message contains
+    /// `needle`.
+    fn assert_invalid(s: &str, needle: &str) {
+        match parse(s) {
+            Err(Error::Invalid(m)) => {
+                assert!(m.contains(needle), "message {m:?} lacks {needle:?}")
+            }
+            other => panic!("expected Invalid containing {needle:?}, got {other:?}"),
+        }
+    }
+
+    fn example_with(from: &str, to: &str) -> String {
+        assert!(EXAMPLE.contains(from), "{from:?} not in example");
+        EXAMPLE.replacen(from, to, 1)
+    }
+
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    #[test]
+    fn metrics_listen_is_optional_and_parsed() {
+        assert_eq!(parse(EXAMPLE).unwrap().metrics_listen, None);
+        let c = parse(&format!("metrics_listen = \"127.0.0.1:9477\"\n{EXAMPLE}")).unwrap();
+        assert_eq!(c.metrics_listen, Some("127.0.0.1:9477".parse().unwrap()));
+        assert_invalid(
+            &format!("metrics_listen = \"localhost\"\n{EXAMPLE}"),
+            "metrics_listen",
+        );
+    }
+
+    #[test]
+    fn rule_names_default_to_the_path() {
+        let c = parse(&example_with(
+            "path = \"/scratch\"\npolicy = \"pinned\"",
+            "path = \"/scratch/\"\npolicy = \"pinned\"\nname = \"tmp\"",
+        ))
+        .unwrap();
+        let mut labels = c.rules.labels();
+        labels.sort();
+        assert_eq!(labels, vec!["/staging".to_string(), "tmp".to_string()]);
+        let i = c.rules.rule_index(Path::new("/scratch/x/y")).unwrap();
+        assert_eq!(c.rules.rules()[i].label(), "tmp");
+        let i = c.rules.rule_index(Path::new("/staging")).unwrap();
+        assert_eq!(c.rules.rules()[i].label(), "/staging");
+        assert_eq!(c.rules.rule_index(Path::new("/other/file")), None);
+    }
+
+    #[test]
+    fn rule_names_are_checked() {
+        let named = |name: &str| {
+            example_with(
+                "path = \"/scratch\"\npolicy = \"pinned\"",
+                &format!("path = \"/scratch\"\npolicy = \"pinned\"\nname = {name:?}"),
+            )
+        };
+        assert_invalid(&named(""), "must not be empty");
+        assert_invalid(&named("  "), "must not be empty");
+        assert_invalid(&named(&"x".repeat(65)), "longer than 64");
+        assert!(parse(&named(&"x".repeat(64))).is_ok());
+        assert_invalid(&named("default"), "reserved");
+        assert_invalid(&named("untracked"), "reserved");
+        // Clashes with the default name (the path) of the other rule.
+        assert_invalid(&named("/staging"), "duplicate rule name");
+        assert!(parse(&named("scratch")).is_ok());
+    }
+
+    #[test]
+    fn keep_cache_defaults_to_true() {
+        assert!(parse(EXAMPLE).unwrap().keep_cache);
+        assert!(parse(MINIMAL_PINNED).unwrap().keep_cache);
+        let c = parse(&format!("keep_cache = false\n{EXAMPLE}")).unwrap();
+        assert!(!c.keep_cache);
+        assert_invalid(&format!("keep_cache = \"no\"\n{EXAMPLE}"), "keep_cache");
+    }
+
+    #[test]
+    fn parses_example() {
+        let c = Config::from_str(EXAMPLE).unwrap();
+        assert_eq!(c.mountpoint, p("/mnt/pool"));
+        assert_eq!(c.db, p("/var/lib/tierfs/meta.sqlite"));
+        assert_eq!(c.rules.default_policy(), Policy::Tiered);
+        assert!(c.allow_other);
+        assert_eq!(
+            c.l1,
+            L1Config {
+                path: p("/srv/tierfs/l1"),
+                encrypt: false,
+                key_file: None,
+                min_free: 10 << 30,
+                target_free: 20 << 30,
+            }
+        );
+        assert_eq!(
+            c.l2,
+            Some(L2Config {
+                path: p("/mnt/remote/tierfs"),
+                encrypt: true,
+                key_file: Some(p("/etc/tierfs/l2.key")),
+            })
+        );
+        assert_eq!(
+            c.tiering,
+            TieringConfig {
+                upload_delay: Duration::from_secs(60),
+                upload_workers: 2,
+                fetch_workers: 2,
+                evict_interval: Duration::from_secs(30),
+            }
+        );
+        let rules: Vec<_> = c
+            .rules
+            .rules()
+            .iter()
+            .map(|r| (r.path.clone(), r.policy))
+            .collect();
+        assert_eq!(
+            rules,
+            vec![
+                (p("/staging"), Policy::Pinned),
+                (p("/scratch"), Policy::Pinned)
+            ]
+        );
+        assert_eq!(c.policy_for(Path::new("/staging/x.tmp")), Policy::Pinned);
+        assert_eq!(c.policy_for(Path::new("/archive/file.bin")), Policy::Tiered);
+    }
+
+    #[test]
+    fn load_from_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tierfs.toml");
+        std::fs::write(&path, EXAMPLE).unwrap();
+        let c = Config::load(&path).unwrap();
+        assert_eq!(c, parse(EXAMPLE).unwrap());
+
+        let missing = dir.path().join("missing.toml");
+        match Config::load(&missing) {
+            Err(Error::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+                assert!(e.to_string().contains("missing.toml"));
+            }
+            other => panic!("expected Io error, got {other:?}"),
+        }
+
+        std::fs::write(&path, "mountpoint = 1").unwrap();
+        match Config::load(&path) {
+            Err(Error::Invalid(m)) => assert!(m.contains("tierfs.toml")),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn minimal_without_l2_is_all_pinned() {
+        let c = parse(MINIMAL_PINNED).unwrap();
+        assert_eq!(c.l2, None);
+        assert_eq!(c.rules.default_policy(), Policy::Pinned);
+        assert!(!c.allow_other);
+        assert_eq!(c.l1.min_free, 0);
+        assert_eq!(c.l1.target_free, 0);
+        assert_eq!(c.tiering, TieringConfig::default());
+        assert_eq!(c.policy_for(Path::new("/anything")), Policy::Pinned);
+    }
+
+    #[test]
+    fn default_policy_is_tiered_with_l2() {
+        let s = example_with("default_policy = \"tiered\"\n", "");
+        assert_eq!(parse(&s).unwrap().rules.default_policy(), Policy::Tiered);
+    }
+
+    #[test]
+    fn tiered_without_l2_is_error() {
+        let s = format!("{MINIMAL_PINNED}\n[[rule]]\npath = \"/archive\"\npolicy = \"tiered\"\n");
+        assert_invalid(&s, "no [l2]");
+        let s = format!("default_policy = \"tiered\"\n{MINIMAL_PINNED}");
+        assert_invalid(&s, "needs an [l2]");
+    }
+
+    #[test]
+    fn relative_paths_rejected() {
+        assert_invalid(
+            &example_with("\"/mnt/pool\"", "\"mnt/pool\""),
+            "mountpoint must be an absolute",
+        );
+        assert_invalid(
+            &example_with("\"/var/lib/tierfs/meta.sqlite\"", "\"meta.sqlite\""),
+            "db must be an absolute",
+        );
+        assert_invalid(
+            &example_with("\"/srv/tierfs/l1\"", "\"l1\""),
+            "l1.path must be an absolute",
+        );
+        assert_invalid(
+            &example_with("\"/mnt/remote/tierfs\"", "\"./archive\""),
+            "l2.path must be an absolute",
+        );
+        assert_invalid(
+            &example_with("\"/etc/tierfs/l2.key\"", "\"l2.key\""),
+            "l2.key_file must be an absolute",
+        );
+    }
+
+    #[test]
+    fn target_free_below_min_free_rejected() {
+        assert_invalid(&example_with("\"20G\"", "\"5G\""), "must be >= l1.min_free");
+        // Equal is fine.
+        parse(&example_with("\"20G\"", "\"10G\"")).unwrap();
+    }
+
+    #[test]
+    fn free_space_required_with_l2() {
+        assert_invalid(
+            &example_with("target_free = \"20G\"", ""),
+            "required when [l2]",
+        );
+        assert_invalid(
+            &example_with("min_free = \"10G\"", ""),
+            "required when [l2]",
+        );
+    }
+
+    #[test]
+    fn layers_and_db_not_nested_with_mountpoint() {
+        // A layer or the database inside the mount.
+        assert_invalid(
+            &example_with("\"/srv/tierfs/l1\"", "\"/mnt/pool/l1\""),
+            "l1.path (/mnt/pool/l1) must not be inside mountpoint",
+        );
+        assert_invalid(
+            &example_with("\"/mnt/remote/tierfs\"", "\"/mnt/pool/./archive/\""),
+            "l2.path (/mnt/pool/archive) must not be inside mountpoint",
+        );
+        assert_invalid(
+            &example_with(
+                "\"/var/lib/tierfs/meta.sqlite\"",
+                "\"/mnt/pool/meta.sqlite\"",
+            ),
+            "db (/mnt/pool/meta.sqlite) must not be inside mountpoint",
+        );
+        assert_invalid(
+            &example_with("\"/srv/tierfs/l1\"", "\"/mnt/pool\""),
+            "l1.path (/mnt/pool) must not be inside mountpoint",
+        );
+        // The mountpoint inside a layer or the database path.
+        assert_invalid(
+            &example_with("\"/mnt/pool\"", "\"/srv/tierfs/l1/mnt\""),
+            "mountpoint (/srv/tierfs/l1/mnt) must not be inside l1.path",
+        );
+        assert_invalid(
+            &example_with("\"/mnt/pool\"", "\"/mnt/remote/tierfs/pool\""),
+            "mountpoint (/mnt/remote/tierfs/pool) must not be inside l2.path",
+        );
+        assert_invalid(
+            &example_with("\"/mnt/pool\"", "\"/var/lib/tierfs/meta.sqlite/x\""),
+            "must not be inside db",
+        );
+        // A sibling whose name shares a prefix is fine.
+        parse(&example_with("\"/srv/tierfs/l1\"", "\"/mnt/pool2/l1\"")).unwrap();
+    }
+
+    #[test]
+    fn l1_and_l2_not_same_or_nested() {
+        assert_invalid(
+            &example_with("\"/mnt/remote/tierfs\"", "\"/srv/tierfs/l1/\""),
+            "same directory",
+        );
+        assert_invalid(
+            &example_with("\"/mnt/remote/tierfs\"", "\"/srv/tierfs/l1/l2\""),
+            "must not be nested",
+        );
+        assert_invalid(
+            &example_with("\"/mnt/remote/tierfs\"", "\"/srv/tierfs\""),
+            "must not be nested",
+        );
+        parse(&example_with(
+            "\"/mnt/remote/tierfs\"",
+            "\"/srv/tierfs/l2\"",
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn key_file_required_when_encrypting() {
+        assert_invalid(
+            &example_with("key_file = \"/etc/tierfs/l2.key\"\n", ""),
+            "l2.key_file is required",
+        );
+        assert_invalid(
+            &example_with("encrypt = false\n", "encrypt = true\n"),
+            "l1.key_file is required",
+        );
+        let s = example_with(
+            "encrypt = false\n",
+            "encrypt = true\nkey_file = \"/etc/tierfs/l1.key\"\n",
+        );
+        assert_eq!(
+            parse(&s).unwrap().l1.key_file,
+            Some(p("/etc/tierfs/l1.key"))
+        );
+        assert_invalid(
+            &example_with("encrypt = true\n", "encrypt = false\n"),
+            "key_file is set but l2.encrypt is false",
+        );
+    }
+
+    #[test]
+    fn duplicate_rule_paths_rejected() {
+        let s = format!("{EXAMPLE}\n[[rule]]\npath = \"/scratch\"\npolicy = \"tiered\"\n");
+        assert_invalid(&s, "duplicate rule path /scratch");
+        // Equal after normalization.
+        let s = format!("{EXAMPLE}\n[[rule]]\npath = \"/staging/\"\npolicy = \"pinned\"\n");
+        assert_invalid(&s, "duplicate rule path /staging");
+        let s = format!("{EXAMPLE}\n[[rule]]\npath = \"//scratch/.\"\npolicy = \"pinned\"\n");
+        assert_invalid(&s, "duplicate rule path /scratch");
+    }
+
+    #[test]
+    fn bad_rule_paths_rejected() {
+        let s = format!("{EXAMPLE}\n[[rule]]\npath = \"archive\"\npolicy = \"tiered\"\n");
+        assert_invalid(&s, "must be absolute");
+        let s = format!("{EXAMPLE}\n[[rule]]\npath = \"/archive/../etc\"\npolicy = \"tiered\"\n");
+        assert_invalid(&s, "must not contain \"..\"");
+    }
+
+    #[test]
+    fn unknown_keys_and_bad_values_rejected() {
+        assert_invalid(&example_with("allow_other", "allow_others"), "allow_others");
+        assert_invalid(
+            &example_with("policy = \"pinned\"", "policy = \"cached\""),
+            "cached",
+        );
+        assert_invalid(&example_with("\"10G\"", "\"10X\""), "l1.min_free");
+        assert_invalid(&example_with("\"60s\"", "\"60\""), "tiering.upload_delay");
+        assert_invalid(
+            &example_with("\"30s\"", "\"0s\""),
+            "evict_interval must be greater",
+        );
+        assert_invalid(
+            &example_with("upload_workers = 2", "upload_workers = 0"),
+            "upload_workers",
+        );
+        assert_invalid(
+            &example_with("fetch_workers = 2", "fetch_workers = 0"),
+            "fetch_workers",
+        );
+        assert_invalid(
+            &example_with("mountpoint = \"/mnt/pool\"\n", ""),
+            "mountpoint",
+        );
+    }
+
+    #[test]
+    fn size_as_integer() {
+        let s = example_with("\"10G\"", "1048576");
+        assert_eq!(parse(&s).unwrap().l1.min_free, 1 << 20);
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(parse_size("0"), Ok(0));
+        assert_eq!(parse_size("123"), Ok(123));
+        assert_eq!(parse_size("1K"), Ok(1024));
+        assert_eq!(parse_size("2M"), Ok(2 << 20));
+        assert_eq!(parse_size("10G"), Ok(10 << 30));
+        assert_eq!(parse_size("3T"), Ok(3 << 40));
+        assert_eq!(parse_size("10g"), Ok(10 << 30));
+        assert_eq!(parse_size("10GiB"), Ok(10 << 30));
+        assert_eq!(parse_size("10 GB"), Ok(10 << 30));
+        assert_eq!(parse_size("5B"), Ok(5));
+        assert_eq!(parse_size("5b"), Ok(5));
+        assert_eq!(parse_size("1kib"), Ok(1024));
+        assert!(parse_size("10ib").is_err());
+        assert!(parse_size("10iB").is_err());
+        assert!(parse_size("10GiBB").is_err());
+        assert!(parse_size("10KG").is_err());
+        assert!(parse_size("").is_err());
+        assert!(parse_size("G").is_err());
+        assert!(parse_size("-1G").is_err());
+        assert!(parse_size("1.5G").is_err());
+        assert!(parse_size("10P").is_err());
+        assert!(parse_size("99999999999T").is_err());
+        assert!(parse_size("999999999999999999999").is_err());
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("250ms"), Ok(Duration::from_millis(250)));
+        assert_eq!(parse_duration("60s"), Ok(Duration::from_secs(60)));
+        assert_eq!(parse_duration("5m"), Ok(Duration::from_secs(300)));
+        assert_eq!(parse_duration("2h"), Ok(Duration::from_secs(7200)));
+        assert_eq!(parse_duration("0s"), Ok(Duration::ZERO));
+        assert!(parse_duration("60").is_err());
+        assert!(parse_duration("s").is_err());
+        assert!(parse_duration("1d").is_err());
+        assert!(parse_duration("1.5s").is_err());
+        assert!(parse_duration("-1s").is_err());
+    }
+
+    fn rules(list: &[(&str, Policy)], default: Policy) -> Rules {
+        Rules::new(
+            list.iter()
+                .map(|(path, policy)| Rule {
+                    path: p(path),
+                    policy: *policy,
+                    name: None,
+                })
+                .collect(),
+            default,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn prefix_matches_whole_components() {
+        let r = rules(&[("/staging", Policy::Pinned)], Policy::Tiered);
+        let at = |s: &str| r.policy_for(Path::new(s));
+        assert_eq!(at("/staging"), Policy::Pinned);
+        assert_eq!(at("/staging/"), Policy::Pinned);
+        assert_eq!(at("/staging/a"), Policy::Pinned);
+        assert_eq!(at("/staging/a/b/c"), Policy::Pinned);
+        assert_eq!(at("/stagingX"), Policy::Tiered);
+        assert_eq!(at("/stagingX/a"), Policy::Tiered);
+        assert_eq!(at("/stag"), Policy::Tiered);
+        assert_eq!(at("/"), Policy::Tiered);
+        assert_eq!(at("/archive/staging"), Policy::Tiered);
+    }
+
+    #[test]
+    fn longest_prefix_wins() {
+        let r = rules(
+            &[
+                ("/data", Policy::Pinned),
+                ("/data/archive", Policy::Tiered),
+                ("/data/archive/hot", Policy::Pinned),
+            ],
+            Policy::Tiered,
+        );
+        let at = |s: &str| r.policy_for(Path::new(s));
+        assert_eq!(at("/data/x"), Policy::Pinned);
+        assert_eq!(at("/data/archive"), Policy::Tiered);
+        assert_eq!(at("/data/archive/x"), Policy::Tiered);
+        assert_eq!(at("/data/archive/hot/x"), Policy::Pinned);
+        assert_eq!(at("/data/archivehot"), Policy::Pinned);
+        assert_eq!(at("/other"), Policy::Tiered);
+
+        // The config order does not matter.
+        let r2 = rules(
+            &[
+                ("/data/archive/hot", Policy::Pinned),
+                ("/data/archive", Policy::Tiered),
+                ("/data", Policy::Pinned),
+            ],
+            Policy::Tiered,
+        );
+        for s in [
+            "/data/x",
+            "/data/archive/x",
+            "/data/archive/hot/x",
+            "/other",
+        ] {
+            assert_eq!(r2.policy_for(Path::new(s)), at(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn root_rule() {
+        let r = rules(
+            &[("/", Policy::Pinned), ("/archive", Policy::Tiered)],
+            Policy::Tiered,
+        );
+        let at = |s: &str| r.policy_for(Path::new(s));
+        assert_eq!(at("/"), Policy::Pinned);
+        assert_eq!(at("/a"), Policy::Pinned);
+        assert_eq!(at("/a/b"), Policy::Pinned);
+        assert_eq!(at("/archive"), Policy::Tiered);
+        assert_eq!(at("/archive/a"), Policy::Tiered);
+        assert_eq!(at("/archives"), Policy::Pinned);
+        assert_eq!(r.rules()[0].path, p("/archive"));
+        assert_eq!(r.rules()[1].path, p("/"));
+    }
+
+    #[test]
+    fn root_rule_in_config() {
+        let s = format!("{EXAMPLE}\n[[rule]]\npath = \"/\"\npolicy = \"pinned\"\n");
+        let c = parse(&s).unwrap();
+        assert_eq!(c.policy_for(Path::new("/archive/a")), Policy::Pinned);
+        assert_eq!(c.policy_for(Path::new("/")), Policy::Pinned);
+    }
+
+    #[test]
+    fn trailing_slashes_in_rules() {
+        let r = rules(&[("/staging/", Policy::Pinned)], Policy::Tiered);
+        assert_eq!(r.rules()[0].path, p("/staging"));
+        assert_eq!(r.policy_for(Path::new("/staging")), Policy::Pinned);
+        assert_eq!(r.policy_for(Path::new("/staging/a")), Policy::Pinned);
+        assert_eq!(r.policy_for(Path::new("/stagingX")), Policy::Tiered);
+    }
+
+    #[test]
+    fn dot_dot_in_query_is_resolved_lexically() {
+        let r = rules(&[("/staging", Policy::Pinned)], Policy::Tiered);
+        let at = |s: &str| r.policy_for(Path::new(s));
+        assert_eq!(at("/staging/../archive/a"), Policy::Tiered);
+        assert_eq!(at("/archive/../staging/a"), Policy::Pinned);
+        assert_eq!(at("/../../staging"), Policy::Pinned);
+        assert_eq!(at("/staging/./a"), Policy::Pinned);
+        // A relative path counts from the mount root.
+        assert_eq!(at("staging/a"), Policy::Pinned);
+    }
+
+    #[test]
+    fn rules_new_rejects_dot_dot_and_relative() {
+        let bad = |path: &str| {
+            Rules::new(
+                vec![Rule {
+                    path: p(path),
+                    policy: Policy::Pinned,
+                    name: None,
+                }],
+                Policy::Tiered,
+            )
+        };
+        assert!(matches!(bad(".."), Err(Error::Invalid(_))));
+        assert!(matches!(bad("/a/.."), Err(Error::Invalid(_))));
+        assert!(matches!(bad("/a/../b"), Err(Error::Invalid(_))));
+        assert!(matches!(bad("a"), Err(Error::Invalid(_))));
+        assert!(matches!(bad(""), Err(Error::Invalid(_))));
+        assert!(bad("/a/./b").is_ok());
+    }
+
+    #[test]
+    fn config_is_a_policy_resolver_object() {
+        let c: Box<dyn PolicyResolver> = Box::new(parse(EXAMPLE).unwrap());
+        assert_eq!(c.policy_for(Path::new("/scratch/t")), Policy::Pinned);
+    }
+}

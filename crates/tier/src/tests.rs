@@ -1,0 +1,2781 @@
+//! Tests of the tier engine against in-memory fakes of `BlobStore` and
+//! `MetaStore`.
+
+use super::*;
+use std::ffi::OsStr;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
+use std::sync::mpsc;
+use std::time::Instant;
+use tierfs_core::{
+    Attr, BlobState, DirEntry, NewNode, Policy, PolicyResolver, Released, SetAttr, Space,
+};
+
+// ---------------------------------------------------------------------------
+// Fake blob store
+// ---------------------------------------------------------------------------
+
+type Data = Arc<Mutex<Vec<u8>>>;
+
+/// Blocks the first read of one blob after it is armed until the test
+/// lets it go.
+struct Gate {
+    id: BlobId,
+    started: mpsc::Sender<()>,
+    resume: mpsc::Receiver<()>,
+}
+
+struct Shared {
+    committed: Mutex<HashMap<BlobId, Data>>,
+    tmp: Mutex<HashMap<BlobId, Data>>,
+    total: u64,
+    reads: AtomicUsize,
+    /// Bytes returned by all reads.
+    read_bytes: AtomicU64,
+    gate: Mutex<Option<Gate>>,
+    /// Called before every data write, with the blob id.
+    on_write: Mutex<Option<WriteHook>>,
+    /// Sleep in every read after the gate.
+    read_delay: Mutex<Duration>,
+    /// Number of upcoming `delete` calls that fail.
+    fail_deletes: AtomicUsize,
+    /// Data writes fail while set.
+    fail_writes: AtomicBool,
+    /// The next data write at exactly this offset fails (once).
+    fail_write_at: Mutex<Option<u64>>,
+    /// The next read at exactly this offset fails (once), after the gate.
+    fail_read_at: Mutex<Option<u64>>,
+}
+
+type WriteHook = Box<dyn Fn(BlobId) + Send + Sync>;
+
+struct MemStore {
+    s: Arc<Shared>,
+}
+
+struct MemFile {
+    id: BlobId,
+    data: Data,
+    s: Arc<Shared>,
+    writable: bool,
+}
+
+impl MemStore {
+    fn new(total: u64) -> Arc<Self> {
+        Arc::new(MemStore {
+            s: Arc::new(Shared {
+                committed: Mutex::new(HashMap::new()),
+                tmp: Mutex::new(HashMap::new()),
+                total,
+                reads: AtomicUsize::new(0),
+                read_bytes: AtomicU64::new(0),
+                gate: Mutex::new(None),
+                on_write: Mutex::new(None),
+                read_delay: Mutex::new(Duration::ZERO),
+                fail_deletes: AtomicUsize::new(0),
+                fail_writes: AtomicBool::new(false),
+                fail_write_at: Mutex::new(None),
+                fail_read_at: Mutex::new(None),
+            }),
+        })
+    }
+    fn put(&self, id: BlobId, bytes: &[u8]) {
+        lock(&self.s.committed).insert(id, Arc::new(Mutex::new(bytes.to_vec())));
+    }
+    fn get(&self, id: BlobId) -> Option<Vec<u8>> {
+        lock(&self.s.committed).get(&id).map(|d| lock(d).clone())
+    }
+    fn has(&self, id: BlobId) -> bool {
+        lock(&self.s.committed).contains_key(&id)
+    }
+    fn reads(&self) -> usize {
+        self.s.reads.load(Ordering::SeqCst)
+    }
+    fn read_bytes(&self) -> u64 {
+        self.s.read_bytes.load(Ordering::SeqCst)
+    }
+    /// Arms the gate. Returns (started receiver, resume sender).
+    fn arm_gate(&self, id: BlobId) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        *lock(&self.s.gate) = Some(Gate {
+            id,
+            started: started_tx,
+            resume: resume_rx,
+        });
+        (started_rx, resume_tx)
+    }
+}
+
+impl BlobFile for MemFile {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
+        self.s.reads.fetch_add(1, Ordering::SeqCst);
+        let gate = {
+            let mut g = lock(&self.s.gate);
+            if g.as_ref().is_some_and(|g| g.id == self.id) {
+                g.take()
+            } else {
+                None
+            }
+        };
+        if let Some(g) = gate {
+            g.started.send(()).ok();
+            g.resume.recv().ok();
+        }
+        {
+            let mut at = lock(&self.s.fail_read_at);
+            if *at == Some(offset) {
+                *at = None;
+                return Err(Error::Other("injected read failure at offset".into()));
+            }
+        }
+        let delay = *lock(&self.s.read_delay);
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        let d = lock(&self.data);
+        let off = offset as usize;
+        if off >= d.len() {
+            return Ok(0);
+        }
+        let n = buf.len().min(d.len() - off);
+        buf[..n].copy_from_slice(&d[off..off + n]);
+        self.s.read_bytes.fetch_add(n as u64, Ordering::SeqCst);
+        Ok(n)
+    }
+    fn write_at(&self, buf: &[u8], offset: u64) -> Result<()> {
+        if !self.writable {
+            return Err(Error::Invalid("read-only".into()));
+        }
+        if let Some(hook) = lock(&self.s.on_write).as_ref() {
+            hook(self.id);
+        }
+        {
+            let mut at = lock(&self.s.fail_write_at);
+            if *at == Some(offset) {
+                *at = None;
+                return Err(Error::Other("injected write failure at offset".into()));
+            }
+        }
+        if self.s.fail_writes.load(Ordering::SeqCst) {
+            return Err(Error::Other("injected write failure".into()));
+        }
+        let mut d = lock(&self.data);
+        let end = offset as usize + buf.len();
+        if d.len() < end {
+            d.resize(end, 0);
+        }
+        d[offset as usize..end].copy_from_slice(buf);
+        Ok(())
+    }
+    fn set_len(&self, len: u64) -> Result<()> {
+        lock(&self.data).resize(len as usize, 0);
+        Ok(())
+    }
+    fn len(&self) -> Result<u64> {
+        Ok(lock(&self.data).len() as u64)
+    }
+    fn sync(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl BlobStore for MemStore {
+    fn open(&self, id: BlobId, writable: bool) -> Result<Box<dyn BlobFile>> {
+        let data = lock(&self.s.committed)
+            .get(&id)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        Ok(Box::new(MemFile {
+            id,
+            data,
+            s: Arc::clone(&self.s),
+            writable,
+        }))
+    }
+    fn create(&self, id: BlobId) -> Result<Box<dyn BlobFile>> {
+        let data: Data = Arc::new(Mutex::new(Vec::new()));
+        lock(&self.s.tmp).insert(id, Arc::clone(&data));
+        Ok(Box::new(MemFile {
+            id,
+            data,
+            s: Arc::clone(&self.s),
+            writable: true,
+        }))
+    }
+    fn commit(&self, id: BlobId) -> Result<()> {
+        let d = lock(&self.s.tmp).remove(&id).ok_or(Error::NotFound)?;
+        lock(&self.s.committed).insert(id, d);
+        Ok(())
+    }
+    fn abort(&self, id: BlobId) -> Result<()> {
+        lock(&self.s.tmp).remove(&id);
+        Ok(())
+    }
+    fn delete(&self, id: BlobId) -> Result<()> {
+        if self
+            .s
+            .fail_deletes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(Error::Other("injected delete failure".into()));
+        }
+        lock(&self.s.committed).remove(&id);
+        Ok(())
+    }
+    fn exists(&self, id: BlobId) -> Result<bool> {
+        Ok(self.has(id))
+    }
+    fn space(&self) -> Result<Space> {
+        let used: u64 = lock(&self.s.committed)
+            .values()
+            .map(|d| lock(d).len() as u64)
+            .sum();
+        Ok(Space {
+            total: self.s.total,
+            free: self.s.total.saturating_sub(used),
+        })
+    }
+    fn list(&self) -> Result<Vec<BlobId>> {
+        Ok(lock(&self.s.committed).keys().copied().collect())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fake metadata store (blob part only)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct MetaInner {
+    blobs: HashMap<BlobId, BlobState>,
+    inodes: HashMap<Ino, (BlobId, Policy)>,
+    /// Paths of inodes, for `blob_paths`.
+    names: HashMap<Ino, PathBuf>,
+    /// Reservations; entries of deleted blobs are ignored.
+    reserved: HashMap<BlobId, u64>,
+}
+
+impl MetaInner {
+    fn recount(&mut self) {
+        for b in self.blobs.values_mut() {
+            b.refs = 0;
+            b.pinned_refs = 0;
+        }
+        for (id, pol) in self.inodes.values() {
+            if let Some(b) = self.blobs.get_mut(id) {
+                b.refs += 1;
+                if *pol == Policy::Pinned {
+                    b.pinned_refs += 1;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct FakeMeta {
+    s: Mutex<MetaInner>,
+    fail_replace: AtomicBool,
+    /// Called after a successful `replace_blob`, outside the fake's lock.
+    after_replace: Mutex<Option<Hook>>,
+    accesses: AtomicUsize,
+    /// Called around `update_layers`, outside the fake's lock. An error in
+    /// the `Before` phase fails the update without applying it.
+    on_update_layers: Mutex<Option<LayersHook>>,
+    /// `blob()` fails with `Error::Other` while set.
+    fail_blob: AtomicBool,
+    /// Runs once, inside the next `reservations()` after it read the list.
+    after_reservations: Mutex<Option<Hook>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Before,
+    After,
+}
+
+type LayersHook = Arc<dyn Fn(BlobId, LayerUpdate, Phase) -> Result<()> + Send + Sync>;
+
+type Hook = Box<dyn Fn() + Send + Sync>;
+
+fn t(secs: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(1_000_000 + secs)
+}
+
+impl FakeMeta {
+    fn add_blob(&self, id: BlobId, size: u64, in_l1: bool, in_l2: bool, dirty: bool, access: u64) {
+        let mut s = lock(&self.s);
+        s.blobs.insert(
+            id,
+            BlobState {
+                id,
+                size,
+                in_l1,
+                in_l2,
+                dirty,
+                refs: 0,
+                pinned_refs: 0,
+                last_access: t(access),
+                last_write: t(0),
+            },
+        );
+        s.recount();
+    }
+    fn add_inode(&self, ino: Ino, id: BlobId, policy: Policy) {
+        let mut s = lock(&self.s);
+        s.inodes.insert(ino, (id, policy));
+        s.recount();
+    }
+    /// Simulates the unlink of the last name: the inode and its blob go
+    /// away. Returns the orphan.
+    fn remove_inode(&self, ino: Ino) -> BlobId {
+        let mut s = lock(&self.s);
+        let (id, _) = s.inodes.remove(&ino).expect("inode");
+        s.blobs.remove(&id);
+        id
+    }
+    fn state(&self, id: BlobId) -> BlobState {
+        lock(&self.s).blobs[&id].clone()
+    }
+}
+
+fn unsupported<T>() -> Result<T> {
+    Err(Error::Unsupported)
+}
+
+impl MetaStore for FakeMeta {
+    fn lookup(&self, _: Ino, _: &OsStr) -> Result<Attr> {
+        unsupported()
+    }
+    fn getattr(&self, _: Ino) -> Result<Attr> {
+        unsupported()
+    }
+    fn setattr(&self, _: Ino, _: &SetAttr) -> Result<Attr> {
+        unsupported()
+    }
+    fn readdir(&self, _: Ino, _: u64) -> Result<Vec<DirEntry>> {
+        unsupported()
+    }
+    fn create(&self, _: Ino, _: &OsStr, _: &NewNode, _: Policy) -> Result<Attr> {
+        unsupported()
+    }
+    fn unlink(&self, _: Ino, _: &OsStr) -> Result<Released> {
+        unsupported()
+    }
+    fn rmdir(&self, _: Ino, _: &OsStr) -> Result<()> {
+        unsupported()
+    }
+    fn rename(&self, _: Ino, _: &OsStr, _: Ino, _: &OsStr) -> Result<Released> {
+        unsupported()
+    }
+    fn link(&self, _: Ino, _: Ino, _: &OsStr) -> Result<Attr> {
+        unsupported()
+    }
+    fn readlink(&self, _: Ino) -> Result<PathBuf> {
+        unsupported()
+    }
+    fn paths(&self, _: Ino) -> Result<Vec<PathBuf>> {
+        unsupported()
+    }
+    fn blob_paths(&self, id: BlobId) -> Result<Vec<PathBuf>> {
+        let s = lock(&self.s);
+        let mut inos: Vec<Ino> = s
+            .inodes
+            .iter()
+            .filter(|(_, (b, _))| *b == id)
+            .map(|(ino, _)| *ino)
+            .collect();
+        inos.sort_unstable();
+        Ok(inos
+            .iter()
+            .filter_map(|i| s.names.get(i).cloned())
+            .collect())
+    }
+    fn retag(&self, _: Ino, _: &dyn PolicyResolver) -> Result<()> {
+        unsupported()
+    }
+    fn blob_of(&self, ino: Ino) -> Result<BlobId> {
+        lock(&self.s)
+            .inodes
+            .get(&ino)
+            .map(|x| x.0)
+            .ok_or(Error::NotFound)
+    }
+    fn blob(&self, id: BlobId) -> Result<BlobState> {
+        if self.fail_blob.load(Ordering::SeqCst) {
+            return Err(Error::Other("injected blob failure".into()));
+        }
+        lock(&self.s).blobs.get(&id).cloned().ok_or(Error::NotFound)
+    }
+    fn share_blob(&self, src: Ino, dst: Ino) -> Result<Released> {
+        let mut s = lock(&self.s);
+        let id = s.inodes.get(&src).ok_or(Error::NotFound)?.0;
+        let e = s.inodes.get_mut(&dst).ok_or(Error::NotFound)?;
+        let old = e.0;
+        e.0 = id;
+        s.recount();
+        let mut r = Released::default();
+        if old != id && s.blobs.get(&old).is_some_and(|b| b.refs == 0) {
+            s.blobs.remove(&old);
+            r.orphaned.push(old);
+        }
+        Ok(r)
+    }
+    fn replace_blob(&self, ino: Ino, new: BlobId, size: u64) -> Result<Released> {
+        if self.fail_replace.load(Ordering::SeqCst) {
+            return Err(Error::Other("injected replace_blob failure".into()));
+        }
+        let mut s = lock(&self.s);
+        let now = SystemTime::now();
+        s.blobs.insert(
+            new,
+            BlobState {
+                id: new,
+                size,
+                in_l1: true,
+                in_l2: false,
+                dirty: true,
+                refs: 0,
+                pinned_refs: 0,
+                last_access: now,
+                last_write: now,
+            },
+        );
+        let e = s.inodes.get_mut(&ino).ok_or(Error::NotFound)?;
+        let old = e.0;
+        e.0 = new;
+        s.recount();
+        let mut r = Released::default();
+        if s.blobs.get(&old).is_some_and(|b| b.refs == 0) {
+            s.blobs.remove(&old);
+            r.orphaned.push(old);
+        }
+        drop(s);
+        if let Some(hook) = lock(&self.after_replace).as_ref() {
+            hook();
+        }
+        Ok(r)
+    }
+    fn update_layers(&self, id: BlobId, u: LayerUpdate) -> Result<()> {
+        let hook = lock(&self.on_update_layers).clone();
+        if let Some(h) = &hook {
+            h(id, u, Phase::Before)?;
+        }
+        {
+            let mut s = lock(&self.s);
+            let b = s.blobs.get_mut(&id).ok_or(Error::NotFound)?;
+            if let Some(v) = u.in_l1 {
+                b.in_l1 = v;
+            }
+            if let Some(v) = u.in_l2 {
+                b.in_l2 = v;
+            }
+            if let Some(v) = u.dirty {
+                b.dirty = v;
+            }
+        }
+        if let Some(h) = &hook {
+            h(id, u, Phase::After).ok();
+        }
+        Ok(())
+    }
+    fn record_write(&self, id: BlobId, size: u64, now: SystemTime) -> Result<()> {
+        let mut s = lock(&self.s);
+        let b = s.blobs.get_mut(&id).ok_or(Error::NotFound)?;
+        b.size = size;
+        b.dirty = true;
+        b.last_write = now;
+        Ok(())
+    }
+    fn record_access(&self, id: BlobId, now: SystemTime) -> Result<()> {
+        self.accesses.fetch_add(1, Ordering::SeqCst);
+        let mut s = lock(&self.s);
+        let b = s.blobs.get_mut(&id).ok_or(Error::NotFound)?;
+        b.last_access = now;
+        Ok(())
+    }
+    fn upload_candidates(&self, quiet_since: SystemTime, limit: usize) -> Result<Vec<BlobState>> {
+        let s = lock(&self.s);
+        let mut v: Vec<_> = s
+            .blobs
+            .values()
+            .filter(|b| b.refs > b.pinned_refs && b.dirty && b.in_l1 && b.last_write <= quiet_since)
+            .cloned()
+            .collect();
+        v.sort_by_key(|b| b.last_write);
+        v.truncate(limit);
+        Ok(v)
+    }
+    fn eviction_candidates(&self, limit: usize) -> Result<Vec<BlobState>> {
+        let s = lock(&self.s);
+        let mut v: Vec<_> = s
+            .blobs
+            .values()
+            .filter(|b| b.pinned_refs == 0 && b.in_l1 && b.in_l2 && !b.dirty)
+            .cloned()
+            .collect();
+        v.sort_by_key(|b| b.last_access);
+        v.truncate(limit);
+        Ok(v)
+    }
+    fn l1_bytes(&self) -> Result<u64> {
+        Ok(lock(&self.s)
+            .blobs
+            .values()
+            .filter(|b| b.in_l1)
+            .map(|b| b.size)
+            .sum())
+    }
+    fn set_reservation(&self, id: BlobId, bytes: u64) -> Result<()> {
+        let mut s = lock(&self.s);
+        if !s.blobs.contains_key(&id) {
+            return Err(Error::NotFound);
+        }
+        s.reserved.insert(id, bytes);
+        Ok(())
+    }
+    fn set_reservation_if(&self, id: BlobId, expected: u64, new: u64) -> Result<bool> {
+        let mut s = lock(&self.s);
+        if !s.blobs.contains_key(&id) {
+            return Ok(false);
+        }
+        let cur = s.reserved.get(&id).copied().unwrap_or(0);
+        if cur != expected {
+            return Ok(false);
+        }
+        s.reserved.insert(id, new);
+        Ok(true)
+    }
+    fn reservation(&self, id: BlobId) -> Result<u64> {
+        let s = lock(&self.s);
+        if !s.blobs.contains_key(&id) {
+            return Err(Error::NotFound);
+        }
+        Ok(s.reserved.get(&id).copied().unwrap_or(0))
+    }
+    fn reservations(&self) -> Result<Vec<(BlobId, u64)>> {
+        let mut v: Vec<_> = {
+            let s = lock(&self.s);
+            s.reserved
+                .iter()
+                .filter(|(id, n)| **n > 0 && s.blobs.contains_key(id))
+                .map(|(id, n)| (*id, *n))
+                .collect()
+        };
+        v.sort();
+        let hook = lock(&self.after_reservations).take();
+        if let Some(h) = hook {
+            h();
+        }
+        Ok(v)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+struct Env {
+    tier: Arc<Tier>,
+    meta: Arc<FakeMeta>,
+    l1: Arc<MemStore>,
+    l2: Arc<MemStore>,
+}
+
+fn cfg() -> TierConfig {
+    TierConfig {
+        min_free: 0,
+        target_free: 0,
+        upload_delay: Duration::ZERO,
+        upload_workers: 2,
+        fetch_workers: 2,
+        evict_interval: Duration::from_secs(3600),
+    }
+}
+
+fn env_with(cfg: TierConfig, with_l2: bool, l1_total: u64) -> Env {
+    let meta = Arc::new(FakeMeta::default());
+    let l1 = MemStore::new(l1_total);
+    let l2 = MemStore::new(1 << 40);
+    let l2_dyn: Option<Arc<dyn BlobStore>> = if with_l2 {
+        Some(l2.clone() as Arc<dyn BlobStore>)
+    } else {
+        None
+    };
+    let tier = Tier::new(
+        meta.clone() as Arc<dyn MetaStore>,
+        l1.clone() as Arc<dyn BlobStore>,
+        l2_dyn,
+        cfg,
+    );
+    Env { tier, meta, l1, l2 }
+}
+
+fn env() -> Env {
+    env_with(cfg(), true, 1 << 40)
+}
+
+fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !f() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn read_all(h: &Handle, len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    let n = h.read_at(&mut buf, 0).expect("read");
+    buf.truncate(n);
+    buf
+}
+
+const A: BlobId = BlobId(0xa);
+const B: BlobId = BlobId(0xb);
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn read_from_l1() {
+    let e = env();
+    e.l1.put(A, b"hello world");
+    e.meta.add_blob(A, 11, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Pinned);
+
+    let h = e.tier.open(A, false).expect("open");
+    let mut buf = [0u8; 5];
+    assert_eq!(h.read_at(&mut buf, 6).expect("read"), 5);
+    assert_eq!(&buf, b"world");
+
+    let h2 = e.tier.open_ino(2, false).expect("open_ino");
+    assert_eq!(read_all(&h2, 64), b"hello world");
+    assert_eq!(e.l2.reads(), 0);
+    assert!(
+        e.meta.state(A).last_access > t(0),
+        "record_access was called"
+    );
+}
+
+#[test]
+fn read_through_l2_then_background_promotion() {
+    let e = env();
+    let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    e.l2.put(A, &data);
+    e.meta.add_blob(A, data.len() as u64, false, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    e.tier.start().expect("start");
+
+    let h = e.tier.open_ino(2, false).expect("open");
+    let mut buf = vec![0u8; 100];
+    assert_eq!(h.read_at(&mut buf, 1000).expect("read"), 100);
+    assert_eq!(&buf[..], &data[1000..1100]);
+    assert!(e.l2.reads() >= 1);
+
+    wait_until("promotion to L1", || e.meta.state(A).in_l1);
+    assert_eq!(e.l1.get(A).as_deref(), Some(&data[..]));
+
+    // The handle switches to L1: further reads do not touch L2.
+    let l2_reads = e.l2.reads();
+    assert_eq!(h.read_at(&mut buf, 2_999_950).expect("read"), 50);
+    assert_eq!(&buf[..50], &data[2_999_950..]);
+    assert_eq!(e.l2.reads(), l2_reads);
+    e.tier.shutdown();
+}
+
+#[test]
+fn without_l2_missing_blob_is_not_found() {
+    let e = env_with(cfg(), false, 1 << 40);
+    e.meta.add_blob(A, 10, false, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    assert!(matches!(e.tier.open(A, false), Err(Error::NotFound)));
+    assert!(matches!(e.tier.open_ino(2, true), Err(Error::NotFound)));
+    assert!(matches!(e.tier.ensure_l1(A), Err(Error::NotFound)));
+    e.tier.start().expect("start");
+    assert!(lock(&e.tier.workers).is_empty());
+    // No upload and no eviction without L2.
+    assert_eq!(e.tier.upload_pass().expect("upload"), 0);
+    assert_eq!(e.tier.evict_pass().expect("evict"), 0);
+    // The failed opens left no registration behind.
+    assert!(lock(&e.tier.counts).open.is_empty());
+    assert!(lock(&e.tier.files).is_empty());
+    e.tier.shutdown();
+}
+
+#[test]
+fn write_to_evicted_blob_fetches_first() {
+    let e = env();
+    e.l2.put(A, b"0123456789");
+    e.meta.add_blob(A, 10, false, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+
+    let h = e.tier.open_ino(2, true).expect("open");
+    assert!(e.meta.state(A).in_l1, "open for write fetched the blob");
+    h.write_at(b"XY", 4).expect("write");
+    h.write_at(b"end", 10).expect("write past the end");
+    assert_eq!(read_all(&h, 64), b"0123XY6789end");
+    assert_eq!(e.l1.get(A).as_deref(), Some(&b"0123XY6789end"[..]));
+    assert_eq!(e.l2.get(A).as_deref(), Some(&b"0123456789"[..]));
+    let st = e.meta.state(A);
+    assert_eq!(st.size, 13);
+    assert!(st.dirty);
+
+    h.set_len(3).expect("truncate");
+    assert_eq!(e.meta.state(A).size, 3);
+    assert_eq!(read_all(&h, 64), b"012");
+}
+
+#[test]
+fn read_only_handle_refuses_writes() {
+    let e = env();
+    e.l1.put(A, b"abc");
+    e.meta.add_blob(A, 3, true, false, true, 0);
+    let h = e.tier.open(A, false).expect("open");
+    assert!(matches!(h.write_at(b"x", 0), Err(Error::Invalid(_))));
+    assert!(matches!(h.set_len(0), Err(Error::Invalid(_))));
+}
+
+#[test]
+fn new_empty_blob_is_created_in_l1() {
+    let e = env();
+    e.meta.add_blob(A, 0, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Pinned);
+    let h = e.tier.open_ino(2, true).expect("open");
+    h.write_at(b"new", 0).expect("write");
+    assert_eq!(e.l1.get(A).as_deref(), Some(&b"new"[..]));
+    assert_eq!(e.meta.state(A).size, 3);
+}
+
+#[test]
+fn copy_on_write_of_shared_blob() {
+    let e = env();
+    e.l1.put(A, b"shared data");
+    e.meta.add_blob(A, 11, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Pinned);
+    e.meta.add_inode(3, A, Policy::Tiered);
+
+    let w = e.tier.open_ino(2, true).expect("open");
+    let r = e
+        .tier
+        .open_ino(2, false)
+        .expect("open reader of the same inode");
+    // No copy on open.
+    assert_eq!(e.meta.blob_of(2).expect("blob_of"), A);
+    assert_eq!(e.l1.list().expect("list").len(), 1);
+
+    w.write_at(b"S", 0).expect("write");
+    let new = e.meta.blob_of(2).expect("blob_of");
+    assert_ne!(new, A);
+    assert_eq!(w.blob_id(), new);
+    assert_eq!(r.blob_id(), new, "handles of one inode share the new blob");
+    assert_eq!(e.l1.get(A).as_deref(), Some(&b"shared data"[..]));
+    assert_eq!(e.l1.get(new).as_deref(), Some(&b"Shared data"[..]));
+    assert_eq!(read_all(&r, 64), b"Shared data");
+    assert_eq!(e.meta.state(A).refs, 1);
+    assert_eq!(e.meta.state(new).size, 11);
+    // Open counts moved to the new blob.
+    assert_eq!(e.tier.open_count(A).handles, 0);
+    assert_eq!(e.tier.open_count(new).handles, 2);
+    assert_eq!(e.tier.open_count(new).writers, 1);
+
+    // The other inode is now the only user of A and writes in place.
+    let w3 = e.tier.open_ino(3, true).expect("open");
+    w3.write_at(b"!", 11).expect("write");
+    assert_eq!(e.meta.blob_of(3).expect("blob_of"), A);
+    assert_eq!(e.l1.get(A).as_deref(), Some(&b"shared data!"[..]));
+    assert_eq!(e.l1.get(new).as_deref(), Some(&b"Shared data"[..]));
+
+    drop((w, r, w3));
+    assert!(lock(&e.tier.counts).open.is_empty());
+    assert!(lock(&e.tier.files).is_empty());
+}
+
+#[test]
+fn shared_blob_through_blob_handle_is_unsupported() {
+    let e = env();
+    e.l1.put(A, b"x");
+    e.meta.add_blob(A, 1, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Pinned);
+    e.meta.add_inode(3, A, Policy::Pinned);
+    let h = e.tier.open(A, true).expect("open");
+    assert!(matches!(h.write_at(b"y", 0), Err(Error::Unsupported)));
+    assert_eq!(e.l1.get(A).as_deref(), Some(&b"x"[..]));
+}
+
+#[test]
+fn upload_skips_open_writers() {
+    let e = env();
+    e.l1.put(A, b"payload");
+    e.meta.add_blob(A, 7, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+
+    let w = e.tier.open_ino(2, true).expect("open");
+    assert_eq!(e.tier.upload_pass().expect("upload"), 0);
+    assert!(!e.l2.has(A));
+    assert!(e.meta.state(A).dirty);
+
+    drop(w);
+    assert_eq!(e.tier.upload_pass().expect("upload"), 1);
+    assert_eq!(e.l2.get(A).as_deref(), Some(&b"payload"[..]));
+    let st = e.meta.state(A);
+    assert!(st.in_l2 && !st.dirty && st.in_l1);
+    // Nothing left to upload.
+    assert_eq!(e.tier.upload_pass().expect("upload"), 0);
+}
+
+#[test]
+fn upload_skips_pinned_and_recent_blobs() {
+    let mut c = cfg();
+    c.upload_delay = Duration::from_secs(3600);
+    let e = env_with(c, true, 1 << 40);
+    e.l1.put(A, b"pinned");
+    e.meta.add_blob(A, 6, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Pinned);
+    e.l1.put(B, b"recent");
+    e.meta.add_blob(B, 6, true, false, true, 0);
+    e.meta.add_inode(3, B, Policy::Tiered);
+    e.meta
+        .record_write(B, 6, SystemTime::now())
+        .expect("record_write");
+    assert_eq!(e.tier.upload_pass().expect("upload"), 0);
+    assert!(!e.l2.has(A) && !e.l2.has(B));
+}
+
+#[test]
+fn upload_racing_a_write_stays_dirty() {
+    let e = env();
+    e.l1.put(A, b"version 1");
+    e.meta.add_blob(A, 9, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+
+    let (started, resume) = e.l1.arm_gate(A);
+    let tier = Arc::clone(&e.tier);
+    let uploader = std::thread::spawn(move || tier.upload_pass().expect("upload"));
+    started.recv().expect("upload started reading L1");
+
+    // A writer opens, writes and closes while the upload streams.
+    let w = e.tier.open_ino(2, true).expect("open");
+    w.write_at(b"2", 8).expect("write");
+    drop(w);
+    resume.send(()).expect("resume");
+
+    assert_eq!(uploader.join().expect("join"), 0);
+    let st = e.meta.state(A);
+    assert!(st.dirty, "the blob stays dirty");
+    assert!(!st.in_l2);
+
+    // The next round uploads the new content.
+    assert_eq!(e.tier.upload_pass().expect("upload"), 1);
+    assert_eq!(e.l2.get(A).as_deref(), Some(&b"version 2"[..]));
+    assert!(!e.meta.state(A).dirty);
+}
+
+/// L1 of 1000 bytes with one pinned blob (oldest) and five clean tiered
+/// blobs of 100 bytes each, accessed in order 1..=5.
+fn eviction_env(min_free: u64, target_free: u64) -> (Env, Vec<BlobId>) {
+    let mut c = cfg();
+    c.min_free = min_free;
+    c.target_free = target_free;
+    let e = env_with(c, true, 1000);
+    let pinned = BlobId(0x100);
+    e.l1.put(pinned, &[0u8; 100]);
+    e.meta.add_blob(pinned, 100, true, true, false, 0);
+    e.meta.add_inode(100, pinned, Policy::Pinned);
+    let mut ids = Vec::new();
+    for i in 1..=5u64 {
+        let id = BlobId(u128::from(i));
+        e.l1.put(id, &[i as u8; 100]);
+        e.l2.put(id, &[i as u8; 100]);
+        e.meta.add_blob(id, 100, true, true, false, i);
+        e.meta.add_inode(i + 1, id, Policy::Tiered);
+        ids.push(id);
+    }
+    (e, ids)
+}
+
+#[test]
+fn eviction_order_and_target() {
+    // Used 600 of 1000: free 400 < 600, evict until 700 is free.
+    let (e, ids) = eviction_env(600, 700);
+    assert_eq!(e.tier.evict_pass().expect("evict"), 3);
+    for (i, id) in ids.iter().enumerate() {
+        let evicted = i < 3;
+        assert_eq!(e.l1.has(*id), !evicted, "blob {i}");
+        assert_eq!(e.meta.state(*id).in_l1, !evicted, "blob {i}");
+        assert!(e.l2.has(*id));
+    }
+    assert!(e.l1.has(BlobId(0x100)), "pinned blob stays");
+    assert_eq!(e.l1.space().expect("space").free, 700);
+    // Enough free space now: nothing more to do.
+    assert_eq!(e.tier.evict_pass().expect("evict"), 0);
+}
+
+#[test]
+fn eviction_not_needed_above_min_free() {
+    let (e, ids) = eviction_env(400, 900);
+    assert_eq!(e.tier.evict_pass().expect("evict"), 0);
+    assert!(ids.iter().all(|id| e.l1.has(*id)));
+}
+
+#[test]
+fn eviction_skips_open_blobs() {
+    let (e, ids) = eviction_env(600, 700);
+    let h = e.tier.open(ids[0], false).expect("open");
+    assert_eq!(e.tier.evict_pass().expect("evict"), 3);
+    assert!(e.l1.has(ids[0]), "open blob stays");
+    assert!(!e.l1.has(ids[1]) && !e.l1.has(ids[2]) && !e.l1.has(ids[3]));
+    assert!(e.l1.has(ids[4]));
+    // The open handle still reads from L1.
+    assert_eq!(read_all(&h, 200), vec![1u8; 100]);
+}
+
+#[test]
+fn evicted_blob_reads_from_l2() {
+    let (e, ids) = eviction_env(600, 700);
+    e.tier.evict_pass().expect("evict");
+    let h = e.tier.open(ids[0], false).expect("open");
+    assert_eq!(read_all(&h, 200), vec![1u8; 100]);
+    assert!(e.l2.reads() >= 1);
+}
+
+#[test]
+fn delete_waits_for_open_handles() {
+    let e = env();
+    e.l1.put(A, b"bye");
+    e.l2.put(A, b"bye");
+    e.meta.add_blob(A, 3, true, true, false, 0);
+    let h = e.tier.open(A, false).expect("open");
+    e.tier.delete_blobs(&[A]);
+    assert!(e.l1.has(A));
+    assert_eq!(read_all(&h, 8), b"bye");
+    drop(h);
+    assert!(!e.l1.has(A) && !e.l2.has(A));
+
+    e.l1.put(B, b"now");
+    e.tier.delete_blobs(&[B]);
+    assert!(!e.l1.has(B));
+}
+
+#[test]
+fn workers_upload_in_background() {
+    let e = env();
+    e.l1.put(A, b"background");
+    e.meta.add_blob(A, 10, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    e.tier.start().expect("start");
+    assert!(matches!(e.tier.start(), Err(Error::Invalid(_))));
+    wait_until("upload", || !e.meta.state(A).dirty);
+    assert_eq!(e.l2.get(A).as_deref(), Some(&b"background"[..]));
+    e.tier.shutdown();
+}
+
+#[test]
+fn shutdown_joins_threads() {
+    let mut c = cfg();
+    c.upload_delay = Duration::from_secs(3600);
+    c.evict_interval = Duration::from_secs(3600);
+    let e = env_with(c, true, 1 << 40);
+    e.tier.start().expect("start");
+    assert_eq!(lock(&e.tier.workers).len(), 2 + 2 + 1);
+    // Each worker holds a reference to the engine.
+    assert_eq!(Arc::strong_count(&e.tier), 1 + 5);
+
+    let t0 = Instant::now();
+    e.tier.shutdown();
+    assert!(t0.elapsed() < Duration::from_secs(2), "shutdown is prompt");
+    assert!(lock(&e.tier.workers).is_empty());
+    assert_eq!(Arc::strong_count(&e.tier), 1, "all workers exited");
+
+    // Stopped workers do not upload anymore.
+    e.l1.put(A, b"late");
+    e.meta.add_blob(A, 4, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(e.meta.state(A).dirty);
+
+    // The engine can be started again.
+    e.tier.start().expect("restart");
+    e.tier.shutdown();
+}
+
+/// 64 MiB blob: with a 30 ms delay per 1 MiB read, a full copy takes about
+/// two seconds, a cancelled one about one chunk.
+const BIG: usize = 64 << 20;
+
+#[test]
+fn delete_cancels_upload_promptly() {
+    let e = env();
+    e.l1.put(A, &vec![1u8; BIG]);
+    e.meta.add_blob(A, BIG as u64, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    *lock(&e.l1.s.read_delay) = Duration::from_millis(30);
+
+    let (started, resume) = e.l1.arm_gate(A);
+    let tier = Arc::clone(&e.tier);
+    let uploader = std::thread::spawn(move || tier.upload_pass().expect("upload"));
+    started.recv().expect("upload started");
+
+    let orphan = e.meta.remove_inode(2);
+    let tier = Arc::clone(&e.tier);
+    let deleter = std::thread::spawn(move || tier.delete_blobs(&[orphan]));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !deleter.is_finished(),
+        "delete waits for the upload to give up"
+    );
+
+    let t0 = Instant::now();
+    resume.send(()).expect("resume");
+    deleter.join().expect("join");
+    assert!(
+        t0.elapsed() < Duration::from_millis(1000),
+        "delete returned after {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(uploader.join().expect("join"), 0);
+    assert!(!e.l1.has(A));
+    assert!(!e.l2.has(A), "no L2 leak");
+    assert!(lock(&e.l2.s.tmp).is_empty(), "L2 temp blob aborted");
+}
+
+#[test]
+fn upload_drops_copy_of_vanished_blob() {
+    let e = env();
+    e.l1.put(A, b"doomed");
+    e.meta.add_blob(A, 6, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+
+    let (started, resume) = e.l1.arm_gate(A);
+    let tier = Arc::clone(&e.tier);
+    let uploader = std::thread::spawn(move || tier.upload_pass().expect("upload"));
+    started.recv().expect("upload started");
+    // The metadata forgets the blob, but nobody calls delete_blobs.
+    e.meta.remove_inode(2);
+    resume.send(()).expect("resume");
+    assert_eq!(uploader.join().expect("join"), 0);
+    assert!(!e.l2.has(A), "the upload removed its own copy");
+}
+
+#[test]
+fn delete_cancels_fetch_promptly() {
+    let e = env();
+    e.l2.put(A, &vec![2u8; BIG]);
+    e.meta.add_blob(A, BIG as u64, false, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    *lock(&e.l2.s.read_delay) = Duration::from_millis(30);
+
+    let (started, resume) = e.l2.arm_gate(A);
+    let tier = Arc::clone(&e.tier);
+    let fetcher = std::thread::spawn(move || tier.ensure_l1(A));
+    started.recv().expect("fetch started");
+
+    let orphan = e.meta.remove_inode(2);
+    let tier = Arc::clone(&e.tier);
+    let deleter = std::thread::spawn(move || tier.delete_blobs(&[orphan]));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !deleter.is_finished(),
+        "delete waits for the fetch to give up"
+    );
+
+    let t0 = Instant::now();
+    resume.send(()).expect("resume");
+    let fetched = fetcher.join().expect("join");
+    assert!(matches!(fetched, Err(Error::NotFound)), "{fetched:?}");
+    deleter.join().expect("join");
+    assert!(
+        t0.elapsed() < Duration::from_millis(1000),
+        "fetch and delete returned after {:?}",
+        t0.elapsed()
+    );
+    assert!(!e.l1.has(A), "no L1 leak");
+    assert!(lock(&e.l1.s.tmp).is_empty(), "L1 temp blob aborted");
+    assert!(!e.l2.has(A));
+}
+
+#[test]
+fn reused_state_after_eviction_reopens_the_blob() {
+    let mut c = cfg();
+    c.min_free = 1000;
+    c.target_free = 1000;
+    let e = env_with(c, true, 1000);
+    e.l1.put(A, b"cached");
+    e.l2.put(A, b"cached");
+    e.meta.add_blob(A, 6, true, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+
+    // A writer that never writes leaves the blob clean, so it can be
+    // evicted, but its state holds a writable L1 file.
+    let h1 = e.tier.open_ino(2, true).expect("open");
+    assert_eq!(read_all(&h1, 16), b"cached");
+    // Run the first half of h1's release, as Drop does, and stop in the
+    // window before the per-inode state leaves the map.
+    assert!(h1.release_state().is_none());
+    assert_eq!(e.tier.evict_pass().expect("evict"), 1);
+    assert!(!e.l1.has(A));
+
+    let w = e.tier.open_ino(2, true).expect("open");
+    assert!(Arc::ptr_eq(&w.state, &h1.state), "the state is reused");
+    w.write_at(b"C", 0).expect("write");
+    assert_eq!(
+        e.l1.get(A).as_deref(),
+        Some(&b"Cached"[..]),
+        "write is not lost"
+    );
+    assert!(e.meta.state(A).in_l1 && e.meta.state(A).dirty);
+
+    // Second half of h1's release.
+    e.tier.release_file(2);
+    std::mem::forget(h1);
+    drop(w);
+    assert!(lock(&e.tier.files).is_empty());
+    assert!(lock(&e.tier.counts).open.is_empty());
+}
+
+#[test]
+fn copy_on_write_failure_cleans_up() {
+    let e = env();
+    e.l1.put(A, b"shared");
+    e.meta.add_blob(A, 6, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    e.meta.add_inode(3, A, Policy::Tiered);
+
+    let w = e.tier.open_ino(2, true).expect("open");
+    e.meta.fail_replace.store(true, Ordering::SeqCst);
+    assert!(w.write_at(b"S", 0).is_err());
+    assert_eq!(e.l1.list().expect("list"), vec![A], "the copy was deleted");
+    assert_eq!(e.l1.get(A).as_deref(), Some(&b"shared"[..]));
+    assert_eq!(e.meta.blob_of(2).expect("blob_of"), A);
+    assert_eq!(w.blob_id(), A);
+    assert_eq!(e.tier.open_count(A).writers, 1);
+
+    e.meta.fail_replace.store(false, Ordering::SeqCst);
+    w.write_at(b"S", 0).expect("write");
+    let new = e.meta.blob_of(2).expect("blob_of");
+    assert_ne!(new, A);
+    assert_eq!(e.l1.get(new).as_deref(), Some(&b"Shared"[..]));
+    assert_eq!(e.l1.get(A).as_deref(), Some(&b"shared"[..]));
+}
+
+#[test]
+fn refresh_ino_after_share_blob_with_open_writer() {
+    let e = env();
+    e.l1.put(A, b"aaaa");
+    e.meta.add_blob(A, 4, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    e.l1.put(B, b"bbbb");
+    e.meta.add_blob(B, 4, true, false, true, 0);
+    e.meta.add_inode(3, B, Policy::Tiered);
+
+    let w = e.tier.open_ino(2, true).expect("open");
+    let r = e.tier.open_ino(2, false).expect("open");
+    w.write_at(b"A", 0).expect("write");
+
+    // cp of inode 3 over inode 2, as the FUSE layer does it.
+    let released = e.meta.share_blob(3, 2).expect("share_blob");
+    assert_eq!(released.orphaned, vec![A]);
+    e.tier.delete_blobs(&released.orphaned);
+    assert!(e.l1.has(A), "still open, delete deferred");
+
+    e.tier.refresh_ino(2).expect("refresh");
+    assert!(!e.l1.has(A), "deferred delete ran once no handle used it");
+    assert_eq!(w.blob_id(), B);
+    assert_eq!(r.blob_id(), B);
+    assert_eq!(e.tier.open_count(A).handles, 0);
+    assert_eq!(e.tier.open_count(B).handles, 2);
+    assert_eq!(e.tier.open_count(B).writers, 1);
+    assert_eq!(read_all(&r, 16), b"bbbb");
+
+    // B is shared by inodes 2 and 3 now: the writer copies on write.
+    w.write_at(b"X", 0).expect("write");
+    let c = e.meta.blob_of(2).expect("blob_of");
+    assert_ne!(c, B);
+    assert_eq!(e.l1.get(B).as_deref(), Some(&b"bbbb"[..]));
+    assert_eq!(e.l1.get(c).as_deref(), Some(&b"Xbbb"[..]));
+    assert_eq!(read_all(&r, 16), b"Xbbb");
+
+    // Without open handles refresh_ino is a no-op.
+    e.tier.refresh_ino(3).expect("refresh");
+}
+
+#[test]
+fn upload_with_writer_opened_during_upload_stays_dirty() {
+    let e = env();
+    e.l1.put(A, b"data");
+    e.meta.add_blob(A, 4, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+
+    let (started, resume) = e.l1.arm_gate(A);
+    let tier = Arc::clone(&e.tier);
+    let uploader = std::thread::spawn(move || tier.upload_pass().expect("upload"));
+    started.recv().expect("upload started");
+    let w = e.tier.open_ino(2, true).expect("open");
+    resume.send(()).expect("resume");
+    assert_eq!(uploader.join().expect("join"), 0);
+    let st = e.meta.state(A);
+    assert!(st.dirty && !st.in_l2);
+
+    drop(w);
+    assert_eq!(e.tier.upload_pass().expect("upload"), 1);
+}
+
+#[test]
+fn blob_is_marked_dirty_before_data_reaches_l1() {
+    let e = env();
+    e.l1.put(A, b"clean");
+    e.l2.put(A, b"clean");
+    e.meta.add_blob(A, 5, true, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+
+    let seen_clean = Arc::new(AtomicBool::new(false));
+    {
+        let meta = Arc::clone(&e.meta);
+        let seen = Arc::clone(&seen_clean);
+        *lock(&e.l1.s.on_write) = Some(Box::new(move |id| {
+            if !meta.state(id).dirty {
+                seen.store(true, Ordering::SeqCst);
+            }
+        }));
+    }
+    for _ in 0..2 {
+        let w = e.tier.open_ino(2, true).expect("open");
+        w.write_at(b"C", 0).expect("write");
+        w.write_at(b"!", 5).expect("write");
+        drop(w);
+        // An upload in between cleans the blob again.
+        e.meta
+            .update_layers(
+                A,
+                LayerUpdate {
+                    dirty: Some(false),
+                    ..Default::default()
+                },
+            )
+            .expect("update");
+    }
+    assert!(!seen_clean.load(Ordering::SeqCst), "L1 changed while clean");
+}
+
+#[test]
+fn size_follows_file_length_across_states() {
+    let e = env();
+    e.l1.put(A, b"");
+    e.meta.add_blob(A, 0, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Pinned);
+    let by_ino = e.tier.open_ino(2, true).expect("open");
+    let by_id = e.tier.open(A, true).expect("open");
+    by_id.write_at(b"0123456789", 0).expect("write");
+    by_ino.write_at(b"x", 0).expect("write");
+    assert_eq!(e.meta.state(A).size, 10);
+}
+
+#[test]
+fn copy_gives_up_on_shutdown() {
+    let src = MemStore::new(1 << 40);
+    src.put(A, &vec![7u8; 3 << 20]);
+    let dst = MemStore::new(1 << 40);
+    let f = src.open(A, false).expect("open");
+    let stop = AtomicBool::new(true);
+    let check = || -> Result<()> {
+        if stop.load(Ordering::SeqCst) {
+            Err(Error::Other("stop".into()))
+        } else {
+            Ok(())
+        }
+    };
+    assert!(copy_into(&*f, &*dst, A, &check).is_err());
+    assert!(!dst.has(A));
+    assert!(lock(&dst.s.tmp).is_empty(), "temp blob aborted");
+    stop.store(false, Ordering::SeqCst);
+    assert_eq!(copy_into(&*f, &*dst, A, &check).expect("copy"), 3 << 20);
+    assert!(dst.has(A));
+}
+
+#[test]
+fn foreground_fetch_observes_shutdown() {
+    let e = env();
+    e.l2.put(A, b"remote");
+    e.meta.add_blob(A, 6, false, true, false, 0);
+    e.tier.shutdown();
+    assert!(e.tier.ensure_l1(A).is_err());
+    assert!(!e.l1.has(A));
+    assert!(lock(&e.l1.s.tmp).is_empty());
+}
+
+#[test]
+fn copy_on_write_copies_without_the_state_lock_and_only_once() {
+    let e = env();
+    e.l1.put(A, b"abcd");
+    e.meta.add_blob(A, 4, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    e.meta.add_inode(3, A, Policy::Tiered);
+
+    let w1 = Arc::new(e.tier.open_ino(2, true).expect("open"));
+    let w2 = Arc::new(e.tier.open_ino(2, true).expect("open"));
+    let r = e.tier.open_ino(2, false).expect("open");
+
+    // w1's copy on write blocks while reading A.
+    let (started, resume) = e.l1.arm_gate(A);
+    let w1c = Arc::clone(&w1);
+    let first = std::thread::spawn(move || w1c.write_at(b"X", 0));
+    started.recv().expect("copy started");
+
+    // The state lock is free: a read goes through.
+    assert_eq!(read_all(&r, 16), b"abcd");
+    // A second writer waits for the running copy instead of copying again.
+    let w2c = Arc::clone(&w2);
+    let second = std::thread::spawn(move || w2c.write_at(b"Y", 1));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!second.is_finished(), "second writer waits for the copy");
+    assert_eq!(e.meta.blob_of(2).expect("blob_of"), A);
+
+    resume.send(()).expect("resume");
+    first.join().expect("join").expect("write");
+    second.join().expect("join").expect("write");
+    let c1 = e.meta.blob_of(2).expect("blob_of");
+    assert_ne!(c1, A);
+    assert_eq!(e.l1.get(c1).as_deref(), Some(&b"XYcd"[..]));
+    assert_eq!(e.l1.get(A).as_deref(), Some(&b"abcd"[..]));
+    let mut ids = e.l1.list().expect("list");
+    ids.sort();
+    let mut want = vec![A, c1];
+    want.sort();
+    assert_eq!(ids, want, "exactly one copy was made");
+}
+
+#[test]
+fn upload_and_eviction_racing_copy_on_write_leave_new_blob_alone() {
+    let mut c = cfg();
+    c.min_free = u64::MAX;
+    c.target_free = u64::MAX;
+    let e = env_with(c, true, 1 << 40);
+    e.l1.put(A, b"shared");
+    e.l2.put(A, b"shared");
+    e.meta.add_blob(A, 6, true, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    e.meta.add_inode(3, A, Policy::Tiered);
+
+    let results = Arc::new(Mutex::new(Vec::new()));
+    {
+        let tier = Arc::downgrade(&e.tier);
+        let results = Arc::clone(&results);
+        *lock(&e.meta.after_replace) = Some(Box::new(move || {
+            let tier = tier.upgrade().expect("tier");
+            let up = tier.upload_pass().expect("upload");
+            let ev = tier.evict_pass().expect("evict");
+            lock(&results).push((up, ev));
+        }));
+    }
+    let w = e.tier.open_ino(2, true).expect("open");
+    w.write_at(b"S", 0).expect("write");
+    let new = e.meta.blob_of(2).expect("blob_of");
+    assert_ne!(new, A);
+    // Right after replace_blob: the new blob is a dirty tiered candidate,
+    // but it is registered as open for writing; A is still open too.
+    assert_eq!(*lock(&results), vec![(0, 0)]);
+    assert!(!e.l2.has(new));
+    assert!(e.l1.has(new) && e.l1.has(A));
+    assert_eq!(e.l1.get(new).as_deref(), Some(&b"Shared"[..]));
+}
+
+#[test]
+fn share_repoints_dst_and_src_writer_copies_on_write() {
+    let e = env();
+    e.l1.put(A, b"aaaa");
+    e.meta.add_blob(A, 4, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    e.l1.put(B, b"bbbb");
+    e.meta.add_blob(B, 4, true, false, true, 0);
+    e.meta.add_inode(3, B, Policy::Tiered);
+
+    let ws = e.tier.open_ino(2, true).expect("open");
+    let wd = e.tier.open_ino(3, true).expect("open");
+    let released = e.tier.share(2, 3).expect("share");
+    assert_eq!(released.orphaned, vec![B]);
+    assert_eq!(wd.blob_id(), A);
+    assert_eq!(e.tier.open_count(A).handles, 2);
+    assert_eq!(e.tier.open_count(B).handles, 0);
+    e.tier.delete_blobs(&released.orphaned);
+    assert!(!e.l1.has(B), "dst's old blob is deleted at once");
+    assert_eq!(read_all(&wd, 16), b"aaaa");
+
+    // The src writer sees refs = 2 and copies on write.
+    ws.write_at(b"X", 0).expect("write");
+    let c = e.meta.blob_of(2).expect("blob_of");
+    assert_ne!(c, A);
+    assert_eq!(e.l1.get(c).as_deref(), Some(&b"Xaaa"[..]));
+    assert_eq!(read_all(&wd, 16), b"aaaa");
+    // Now dst is the only user of A and writes in place.
+    wd.write_at(b"Z", 0).expect("write");
+    assert_eq!(e.meta.blob_of(3).expect("blob_of"), A);
+    assert_eq!(e.l1.get(A).as_deref(), Some(&b"Zaaa"[..]));
+    assert_eq!(e.l1.get(c).as_deref(), Some(&b"Xaaa"[..]));
+}
+
+#[test]
+fn share_waits_for_a_src_write_in_progress() {
+    let e = env();
+    e.l1.put(A, b"aaaa");
+    e.meta.add_blob(A, 4, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    e.l1.put(B, b"bbbb");
+    e.meta.add_blob(B, 4, true, false, true, 0);
+    e.meta.add_inode(3, B, Policy::Tiered);
+
+    let ws = Arc::new(e.tier.open_ino(2, true).expect("open"));
+    let (started_tx, started_rx) = mpsc::channel::<()>();
+    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    let gate = Mutex::new(Some((started_tx, resume_rx)));
+    *lock(&e.l1.s.on_write) = Some(Box::new(move |id| {
+        if id == A {
+            if let Some((s, r)) = lock(&gate).take() {
+                s.send(()).ok();
+                r.recv().ok();
+            }
+        }
+    }));
+
+    // The src write passed its refs check and is inside the data write.
+    let wsc = Arc::clone(&ws);
+    let writer = std::thread::spawn(move || wsc.write_at(b"1", 0));
+    started_rx.recv().expect("write started");
+    let tier = Arc::clone(&e.tier);
+    let sharer = std::thread::spawn(move || tier.share(2, 3));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!sharer.is_finished(), "share waits for the src write");
+    resume_tx.send(()).expect("resume");
+    writer.join().expect("join").expect("write");
+    let released = sharer.join().expect("join").expect("share");
+    e.tier.delete_blobs(&released.orphaned);
+
+    // The write landed before the share: both files see it.
+    assert_eq!(e.l1.get(A).as_deref(), Some(&b"1aaa"[..]));
+    // The next src write copies on write and leaves dst alone.
+    ws.write_at(b"2", 0).expect("write");
+    assert_eq!(e.l1.get(A).as_deref(), Some(&b"1aaa"[..]));
+    let c = e.meta.blob_of(2).expect("blob_of");
+    assert_eq!(e.l1.get(c).as_deref(), Some(&b"2aaa"[..]));
+}
+
+#[test]
+fn concurrent_shares_do_not_deadlock() {
+    let e = env();
+    e.l1.put(A, b"aaaa");
+    e.meta.add_blob(A, 4, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    e.l1.put(B, b"bbbb");
+    e.meta.add_blob(B, 4, true, false, true, 0);
+    e.meta.add_inode(3, B, Policy::Tiered);
+    let _h2 = e.tier.open_ino(2, false).expect("open");
+    let _h3 = e.tier.open_ino(3, false).expect("open");
+    let threads: Vec<_> = [(2, 3), (3, 2)]
+        .into_iter()
+        .map(|(s, d)| {
+            let tier = Arc::clone(&e.tier);
+            std::thread::spawn(move || {
+                for _ in 0..200 {
+                    let r = tier.share(s, d).expect("share");
+                    tier.delete_blobs(&r.orphaned);
+                }
+            })
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for t in threads {
+        while !t.is_finished() {
+            assert!(Instant::now() < deadline, "shares deadlocked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        t.join().expect("join");
+    }
+}
+
+#[test]
+fn failed_evict_delete_is_retried() {
+    let (e, ids) = eviction_env(600, 700);
+    e.l1.s.fail_deletes.store(1, Ordering::SeqCst);
+    e.tier.evict_pass().expect("evict");
+    assert!(e.l1.has(ids[0]), "the first delete failed");
+    assert!(!e.meta.state(ids[0]).in_l1);
+    assert!(lock(&e.tier.evict_retry).contains(&ids[0]));
+    e.tier.evict_pass().expect("evict");
+    assert!(!e.l1.has(ids[0]), "retried");
+    assert!(lock(&e.tier.evict_retry).is_empty());
+}
+
+#[test]
+fn failed_write_fixes_up_size() {
+    let e = env();
+    e.l1.put(A, b"12345");
+    e.meta.add_blob(A, 5, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    let w = e.tier.open_ino(2, true).expect("open");
+    // Metadata believes something else; the failing write corrects it.
+    e.meta.record_write(A, 99, t(1)).expect("record_write");
+    e.l1.s.fail_writes.store(true, Ordering::SeqCst);
+    assert!(w.write_at(b"x", 100).is_err());
+    assert_eq!(e.meta.state(A).size, 5);
+    assert!(e.meta.state(A).dirty);
+}
+
+#[test]
+fn record_access_is_throttled_per_handle() {
+    let e = env();
+    e.l1.put(A, b"data");
+    e.meta.add_blob(A, 4, true, false, true, 0);
+    let h = e.tier.open(A, false).expect("open");
+    let mut buf = [0u8; 4];
+    for _ in 0..50 {
+        h.read_at(&mut buf, 0).expect("read");
+    }
+    assert_eq!(e.meta.accesses.load(Ordering::SeqCst), 1, "only the open");
+    *lock(&h.last_access) -= Duration::from_secs(2);
+    h.read_at(&mut buf, 0).expect("read");
+    assert_eq!(e.meta.accesses.load(Ordering::SeqCst), 2);
+}
+
+fn set_layers_hook(
+    e: &Env,
+    f: impl Fn(&Arc<Tier>, BlobId, LayerUpdate, Phase) -> Result<()> + Send + Sync + 'static,
+) {
+    let tier = Arc::downgrade(&e.tier);
+    *lock(&e.meta.on_update_layers) = Some(Arc::new(move |id, u, phase| {
+        let tier = tier.upgrade().expect("tier");
+        f(&tier, id, u, phase)
+    }));
+}
+
+const CLEAN: LayerUpdate = LayerUpdate {
+    in_l1: None,
+    in_l2: Some(true),
+    dirty: Some(false),
+};
+const DIRTY_AGAIN: LayerUpdate = LayerUpdate {
+    in_l1: None,
+    in_l2: None,
+    dirty: Some(true),
+};
+const L1_OFF: LayerUpdate = LayerUpdate {
+    in_l1: Some(false),
+    in_l2: None,
+    dirty: None,
+};
+const L1_BACK: LayerUpdate = LayerUpdate {
+    in_l1: Some(true),
+    in_l2: None,
+    dirty: None,
+};
+
+fn upload_env() -> Env {
+    let e = env();
+    e.l1.put(A, b"v1");
+    e.meta.add_blob(A, 2, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    e
+}
+
+#[test]
+fn upload_undo_when_writer_runs_inside_the_window() {
+    let e = upload_env();
+    let fired = AtomicBool::new(false);
+    set_layers_hook(&e, move |tier, _, u, phase| {
+        if phase == Phase::After && u == CLEAN && !fired.swap(true, Ordering::SeqCst) {
+            // Right after the flip to clean: open, write, close.
+            let w = tier.open_ino(2, true).expect("open");
+            w.write_at(b"2", 1).expect("write");
+        }
+        Ok(())
+    });
+    assert_eq!(e.tier.upload_pass().expect("upload"), 0);
+    assert!(e.meta.state(A).dirty, "re-marked dirty");
+    assert_eq!(e.l1.get(A).as_deref(), Some(&b"v2"[..]));
+    assert_eq!(e.tier.upload_pass().expect("upload"), 1);
+    assert_eq!(e.l2.get(A).as_deref(), Some(&b"v2"[..]));
+}
+
+#[test]
+fn upload_undo_when_the_check_fails() {
+    let e = upload_env();
+    let meta = Arc::clone(&e.meta);
+    set_layers_hook(&e, move |_, _, u, phase| {
+        if phase == Phase::After && u == CLEAN {
+            meta.fail_blob.store(true, Ordering::SeqCst);
+        }
+        if phase == Phase::Before && u == DIRTY_AGAIN {
+            meta.fail_blob.store(false, Ordering::SeqCst);
+        }
+        Ok(())
+    });
+    assert_eq!(e.tier.upload_pass().expect("upload"), 0);
+    assert!(e.meta.state(A).dirty, "doubt counts as a change");
+}
+
+#[test]
+fn upload_undo_failure_is_retried() {
+    let e = upload_env();
+    let failures = AtomicUsize::new(3);
+    set_layers_hook(&e, move |tier, _, u, phase| {
+        if phase == Phase::After && u == CLEAN {
+            let w = tier.open_ino(2, true).expect("open");
+            w.write_at(b"2", 1).expect("write");
+        }
+        if phase == Phase::Before
+            && u == DIRTY_AGAIN
+            && failures
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            return Err(Error::Other("injected undo failure".into()));
+        }
+        Ok(())
+    });
+    assert_eq!(e.tier.upload_pass().expect("upload"), 0);
+    assert!(e.meta.state(A).dirty, "undo succeeded after retries");
+    assert!(lock(&e.tier.repair).is_empty());
+}
+
+#[test]
+fn upload_undo_failing_until_shutdown_is_repaired() {
+    let e = upload_env();
+    let broken = Arc::new(AtomicBool::new(true));
+    let b = Arc::clone(&broken);
+    let meta = Arc::clone(&e.meta);
+    set_layers_hook(&e, move |tier, _, u, phase| {
+        if phase == Phase::After && u == CLEAN {
+            // The check after the flip fails: doubt counts as a change.
+            meta.fail_blob.store(true, Ordering::SeqCst);
+        }
+        if phase == Phase::Before && u == DIRTY_AGAIN {
+            meta.fail_blob.store(false, Ordering::SeqCst);
+            if b.load(Ordering::SeqCst) {
+                tier.stop.store(true, Ordering::SeqCst);
+                return Err(Error::Other("injected undo failure".into()));
+            }
+        }
+        Ok(())
+    });
+    assert_eq!(e.tier.upload_pass().expect("upload"), 0);
+    assert!(!e.meta.state(A).dirty, "metadata is wrong for now");
+    assert_eq!(lock(&e.tier.repair).get(&A), Some(&DIRTY_AGAIN));
+    e.tier.stop.store(false, Ordering::SeqCst);
+
+    // While the repair keeps failing, eviction leaves the blob alone.
+    {
+        let claim = e.tier.try_claim(A).expect("claim");
+        assert!(!e.tier.evict_one(&claim).expect("evict"));
+    }
+    assert!(e.l1.has(A) && e.meta.state(A).in_l1);
+
+    // Once metadata works again, the next pass repairs first. (The failing
+    // hook above stopped the engine again.)
+    e.tier.stop.store(false, Ordering::SeqCst);
+    broken.store(false, Ordering::SeqCst);
+    *lock(&e.meta.on_update_layers) = None;
+    e.tier.upload_pass().expect("upload");
+    assert!(lock(&e.tier.repair).is_empty());
+    assert!(!e.meta.state(A).dirty, "uploaded again after the repair");
+    assert_eq!(e.l2.get(A).as_deref(), Some(&b"v1"[..]));
+}
+
+fn evict_env() -> Env {
+    let mut c = cfg();
+    c.min_free = u64::MAX;
+    c.target_free = u64::MAX;
+    let e = env_with(c, true, 1 << 40);
+    e.l1.put(A, b"cached");
+    e.l2.put(A, b"cached");
+    e.meta.add_blob(A, 6, true, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    e
+}
+
+#[test]
+fn evict_undo_with_reader_inside_the_window() {
+    let e = evict_env();
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let h = Arc::clone(&held);
+    set_layers_hook(&e, move |tier, _, u, phase| {
+        if phase == Phase::After && u == L1_OFF {
+            let r = tier.open_ino(2, false).expect("open");
+            assert_eq!(read_all(&r, 16), b"cached");
+            lock(&h).push(r);
+        }
+        Ok(())
+    });
+    assert_eq!(e.tier.evict_pass().expect("evict"), 0);
+    assert!(e.meta.state(A).in_l1, "flip undone");
+    assert!(e.l1.has(A), "L1 copy kept");
+    let r = lock(&held).pop().expect("reader");
+    assert_eq!(read_all(&r, 16), b"cached");
+}
+
+#[test]
+fn evict_undo_with_writer_inside_the_window() {
+    let e = evict_env();
+    let writer = Arc::new(Mutex::new(None));
+    let wslot = Arc::clone(&writer);
+    set_layers_hook(&e, move |tier, _, u, phase| {
+        if phase == Phase::After && u == L1_OFF {
+            // The writer runs on its own thread: its fetch waits for the
+            // eviction's claim. Return once it has registered.
+            let t = Arc::clone(tier);
+            let j = std::thread::spawn(move || {
+                let w = t.open_ino(2, true)?;
+                w.write_at(b"C", 0)
+            });
+            wait_until("writer registered", || tier.open_count(A).writers > 0);
+            *lock(&wslot) = Some(j);
+        }
+        Ok(())
+    });
+    assert_eq!(e.tier.evict_pass().expect("evict"), 0);
+    let j = lock(&writer).take().expect("writer thread");
+    j.join().expect("join").expect("write");
+    assert!(e.meta.state(A).in_l1);
+    assert_eq!(
+        e.l1.get(A).as_deref(),
+        Some(&b"Cached"[..]),
+        "write survives"
+    );
+    assert!(e.meta.state(A).dirty);
+    *lock(&e.meta.on_update_layers) = None;
+    assert_eq!(e.tier.upload_pass().expect("upload"), 1);
+    assert_eq!(e.l2.get(A).as_deref(), Some(&b"Cached"[..]));
+}
+
+#[test]
+fn evict_undo_failure_is_retried_and_l1_kept() {
+    let e = evict_env();
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let h = Arc::clone(&held);
+    let failures = AtomicUsize::new(3);
+    set_layers_hook(&e, move |tier, _, u, phase| {
+        if phase == Phase::After && u == L1_OFF {
+            lock(&h).push(tier.open(A, false).expect("open"));
+        }
+        if phase == Phase::Before
+            && u == L1_BACK
+            && failures
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            return Err(Error::Other("injected undo failure".into()));
+        }
+        Ok(())
+    });
+    assert_eq!(e.tier.evict_pass().expect("evict"), 0);
+    assert!(e.meta.state(A).in_l1);
+    assert!(e.l1.has(A));
+    assert!(lock(&e.tier.repair).is_empty());
+}
+
+#[test]
+fn evict_undo_failing_until_shutdown_is_repaired() {
+    let e = evict_env();
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let h = Arc::clone(&held);
+    let broken = Arc::new(AtomicBool::new(true));
+    let b = Arc::clone(&broken);
+    set_layers_hook(&e, move |tier, _, u, phase| {
+        if phase == Phase::After && u == L1_OFF {
+            lock(&h).push(tier.open(A, false).expect("open"));
+        }
+        if phase == Phase::Before && u == L1_BACK && b.load(Ordering::SeqCst) {
+            tier.stop.store(true, Ordering::SeqCst);
+            return Err(Error::Other("injected undo failure".into()));
+        }
+        Ok(())
+    });
+    assert_eq!(e.tier.evict_pass().expect("evict"), 0);
+    assert!(e.l1.has(A), "L1 copy kept");
+    assert!(!e.meta.state(A).in_l1, "metadata is wrong for now");
+    assert_eq!(lock(&e.tier.repair).get(&A), Some(&L1_BACK));
+
+    // Opening the blob repairs first and then reads from L1.
+    e.tier.stop.store(false, Ordering::SeqCst);
+    broken.store(false, Ordering::SeqCst);
+    let r = e.tier.open_ino(2, false).expect("open");
+    assert!(e.meta.state(A).in_l1);
+    assert!(lock(&e.tier.repair).is_empty());
+    let l2_reads = e.l2.reads();
+    assert_eq!(read_all(&r, 16), b"cached");
+    assert_eq!(e.l2.reads(), l2_reads, "served from L1");
+}
+
+#[test]
+fn share_during_copy_on_write_discards_the_stale_copy() {
+    let e = env();
+    e.l1.put(A, b"aaaa");
+    e.meta.add_blob(A, 4, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    e.meta.add_inode(3, A, Policy::Tiered);
+    e.l1.put(B, b"bbbb");
+    e.meta.add_blob(B, 4, true, false, true, 0);
+    e.meta.add_inode(4, B, Policy::Tiered);
+
+    let w = Arc::new(e.tier.open_ino(2, true).expect("open"));
+    let (started, resume) = e.l1.arm_gate(A);
+    let wc = Arc::clone(&w);
+    let writer = std::thread::spawn(move || wc.write_at(b"X", 0));
+    started.recv().expect("copy started");
+    let released = e.tier.share(4, 2).expect("share");
+    assert!(released.orphaned.is_empty());
+    resume.send(()).expect("resume");
+    writer.join().expect("join").expect("write");
+
+    let c = e.meta.blob_of(2).expect("blob_of");
+    assert!(c != A && c != B);
+    assert_eq!(e.l1.get(c).as_deref(), Some(&b"Xbbb"[..]));
+    assert_eq!(e.l1.get(A).as_deref(), Some(&b"aaaa"[..]));
+    assert_eq!(e.l1.get(B).as_deref(), Some(&b"bbbb"[..]));
+    let mut ids = e.l1.list().expect("list");
+    ids.sort();
+    let mut want = vec![A, B, c];
+    want.sort();
+    assert_eq!(ids, want, "the stale copy of A is gone");
+}
+
+#[test]
+fn ready_retries_after_repoint_when_fetch_fails() {
+    let e = env();
+    // Inode 2 starts on A, which only L2 has; L2 then loses it.
+    e.meta.add_blob(A, 4, false, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    e.l1.put(B, b"bbbb");
+    e.meta.add_blob(B, 4, true, false, true, 0);
+    e.meta.add_inode(3, B, Policy::Tiered);
+    let r = e.tier.open_ino(2, false);
+    assert!(r.is_err(), "A is missing in L2");
+    // A reader keeps the state open; share repoints it before the writer's
+    // fetch of A fails.
+    e.l2.put(A, b"aaaa");
+    let r = e.tier.open_ino(2, false).expect("open");
+    let (started, resume) = e.l2.arm_gate(A);
+    let tier = Arc::clone(&e.tier);
+    let opener = std::thread::spawn(move || {
+        let w = tier.open_ino(2, true)?;
+        w.write_at(b"W", 0)?;
+        Ok::<BlobId, Error>(w.blob_id())
+    });
+    started.recv().expect("fetch started");
+    let released = e.tier.share(3, 2).expect("share");
+    resume.send(()).expect("resume");
+    let id = opener
+        .join()
+        .expect("join")
+        .expect("writer follows the repoint");
+    e.tier.delete_blobs(&released.orphaned);
+    assert!(!e.l1.has(A), "the fetched copy of the orphan is gone");
+    assert!(id != A && id != B, "wrote into a copy of B");
+    assert_eq!(e.l1.get(id).as_deref(), Some(&b"Wbbb"[..]));
+    drop(r);
+}
+
+#[test]
+fn upload_creates_missing_empty_blob_quietly() {
+    let e = env();
+    e.meta.add_blob(A, 0, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    assert_eq!(e.tier.upload_pass().expect("upload"), 1);
+    assert_eq!(e.l1.get(A).as_deref(), Some(&b""[..]));
+    assert_eq!(e.l2.get(A).as_deref(), Some(&b""[..]));
+}
+
+#[test]
+fn l2_reads_check_metadata_only_after_a_fetch() {
+    let e = env();
+    e.l2.put(A, b"remote");
+    e.meta.add_blob(A, 6, false, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    let r = e.tier.open_ino(2, false).expect("open");
+    let gen = e.tier.fetch_gen.load(Ordering::SeqCst);
+    for _ in 0..10 {
+        assert_eq!(read_all(&r, 16), b"remote");
+    }
+    assert_eq!(lock(&r.state.st).l2_seen_gen, gen, "no metadata check");
+    e.tier.ensure_l1(A).expect("fetch");
+    let l2_reads = e.l2.reads();
+    assert_eq!(read_all(&r, 16), b"remote");
+    assert_eq!(e.l2.reads(), l2_reads, "switched to L1 after the fetch");
+}
+
+#[test]
+fn ensure_l1_refuses_while_a_repair_is_pending() {
+    let e = env();
+    e.l1.put(A, b"newer");
+    e.l2.put(A, b"older");
+    e.meta.add_blob(A, 5, false, true, false, 0);
+    lock(&e.tier.repair).insert(A, L1_BACK);
+    let broken = Arc::new(AtomicBool::new(true));
+    let b = Arc::clone(&broken);
+    set_layers_hook(&e, move |_, _, _, phase| {
+        if phase == Phase::Before && b.load(Ordering::SeqCst) {
+            return Err(Error::Other("injected failure".into()));
+        }
+        Ok(())
+    });
+    assert!(e.tier.ensure_l1(A).is_err());
+    assert_eq!(
+        e.l1.get(A).as_deref(),
+        Some(&b"newer"[..]),
+        "L1 not overwritten"
+    );
+
+    broken.store(false, Ordering::SeqCst);
+    let gen = e.tier.fetch_gen.load(Ordering::SeqCst);
+    e.tier.ensure_l1(A).expect("repaired");
+    assert!(e.meta.state(A).in_l1);
+    assert_eq!(
+        e.l1.get(A).as_deref(),
+        Some(&b"newer"[..]),
+        "no fetch needed"
+    );
+    assert!(
+        e.tier.fetch_gen.load(Ordering::SeqCst) > gen,
+        "repair bumps fetch_gen"
+    );
+}
+
+#[test]
+fn evict_delete_retry_waits_for_a_pending_repair() {
+    let (e, ids) = eviction_env(600, 700);
+    let id = ids[0];
+    // An eviction whose L1 delete failed, then a repair that says L1 is
+    // valid after all.
+    e.meta.update_layers(id, L1_OFF).expect("update");
+    lock(&e.tier.evict_retry).insert(id);
+    lock(&e.tier.repair).insert(id, L1_BACK);
+    let broken = Arc::new(AtomicBool::new(true));
+    let b = Arc::clone(&broken);
+    set_layers_hook(&e, move |_, _, _, phase| {
+        if phase == Phase::Before && b.load(Ordering::SeqCst) {
+            return Err(Error::Other("injected failure".into()));
+        }
+        Ok(())
+    });
+    e.tier.retry_evict_deletes();
+    assert!(e.l1.has(id), "kept while the repair fails");
+    assert!(lock(&e.tier.evict_retry).contains(&id));
+
+    broken.store(false, Ordering::SeqCst);
+    e.tier.retry_evict_deletes();
+    assert!(e.l1.has(id), "the repair made the L1 copy valid again");
+    assert!(e.meta.state(id).in_l1);
+    assert!(lock(&e.tier.evict_retry).is_empty());
+}
+
+#[test]
+fn panic_in_copy_on_write_does_not_hang_other_writers() {
+    let e = env();
+    e.l1.put(A, b"abcd");
+    e.meta.add_blob(A, 4, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    e.meta.add_inode(3, A, Policy::Tiered);
+    let armed = Arc::new(AtomicBool::new(true));
+    let a = Arc::clone(&armed);
+    *lock(&e.l1.s.on_write) = Some(Box::new(move |id| {
+        if id != A && a.swap(false, Ordering::SeqCst) {
+            panic!("injected panic in the copy");
+        }
+    }));
+    let w1 = Arc::new(e.tier.open_ino(2, true).expect("open"));
+    let w1c = Arc::clone(&w1);
+    let r = std::thread::spawn(move || w1c.write_at(b"X", 0)).join();
+    assert!(r.is_err(), "the first copy panicked");
+    assert!(!lock(&w1.state.st).cow_running);
+
+    let w2 = Arc::new(e.tier.open_ino(2, true).expect("open"));
+    let w2c = Arc::clone(&w2);
+    let t = std::thread::spawn(move || w2c.write_at(b"Y", 0));
+    wait_until("second write", || t.is_finished());
+    t.join().expect("join").expect("write");
+    let c = e.meta.blob_of(2).expect("blob_of");
+    assert_ne!(c, A);
+    assert_eq!(e.l1.get(c).as_deref(), Some(&b"Ybcd"[..]));
+}
+
+#[test]
+fn shutdown_finishes_pending_repairs() {
+    let e = env();
+    e.l1.put(A, b"x");
+    e.meta.add_blob(A, 1, true, true, false, 0);
+    lock(&e.tier.repair).insert(A, DIRTY_AGAIN);
+    e.tier.shutdown();
+    assert!(lock(&e.tier.repair).is_empty());
+    assert!(e.meta.state(A).dirty);
+}
+
+#[test]
+fn finish_repairs_gives_up_after_the_grace_time() {
+    let e = env();
+    e.meta.add_blob(A, 1, true, true, false, 0);
+    lock(&e.tier.repair).insert(A, DIRTY_AGAIN);
+    set_layers_hook(&e, |_, _, _, phase| {
+        if phase == Phase::Before {
+            return Err(Error::Other("injected failure".into()));
+        }
+        Ok(())
+    });
+    let t0 = Instant::now();
+    e.tier.finish_repairs(Duration::from_millis(100));
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    assert!(lock(&e.tier.repair).contains_key(&A), "abandoned, logged");
+}
+
+// ---------------------------------------------------------------------------
+// Reservations
+// ---------------------------------------------------------------------------
+
+#[test]
+fn evictor_counts_outstanding_reservations_as_used() {
+    // Raw free 400 >= min_free 300: no eviction without reservations.
+    let (e, ids) = eviction_env(300, 400);
+    assert_eq!(e.tier.evict_pass().expect("evict"), 0);
+    // The pinned blob (100 bytes allocated) reserves 400: 300 outstanding,
+    // so the effective free space is 100.
+    e.meta.set_reservation(BlobId(0x100), 400).unwrap();
+    e.tier.invalidate_outstanding();
+    assert_eq!(e.tier.outstanding_reservations(), 300);
+    // Evicts until free - 300 >= 400, i.e. raw free 700: three blobs.
+    assert_eq!(e.tier.evict_pass().expect("evict"), 3);
+    assert!(!e.l1.has(ids[2]) && e.l1.has(ids[3]));
+    assert_eq!(e.l1.space().unwrap().free, 700);
+}
+
+#[test]
+fn reserve_evicts_to_make_room_and_fails_when_it_cannot() {
+    let (e, ids) = eviction_env(100, 200);
+    let x = BlobId(0x200);
+    e.l1.put(x, b"");
+    e.meta.add_blob(x, 0, true, false, true, 10);
+    e.meta.add_inode(200, x, Policy::Pinned);
+    // Even with all five tiered blobs evicted, free is at most 900.
+    assert!(matches!(e.tier.reserve(x, 2000), Err(Error::NoSpace)));
+    assert!(e.meta.reservations().unwrap().is_empty());
+    // 600 fits after evicting until free - 600 >= 200: four blobs.
+    e.tier.reserve(x, 600).expect("reserve");
+    assert_eq!(e.meta.reservations().unwrap(), vec![(x, 600)]);
+    assert!(ids[..4].iter().all(|id| !e.l1.has(*id)));
+    assert!(e.l1.has(ids[4]));
+    assert_eq!(e.tier.outstanding_reservations(), 600);
+    // A smaller reservation is a no-op.
+    e.tier.reserve(x, 10).expect("reserve");
+    assert_eq!(e.meta.reservations().unwrap(), vec![(x, 600)]);
+}
+
+#[test]
+fn reserve_without_l2_only_checks_space() {
+    let mut c = cfg();
+    c.min_free = 100;
+    c.target_free = 100;
+    let e = env_with(c, false, 1000);
+    e.l1.put(A, b"");
+    e.meta.add_blob(A, 0, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Pinned);
+    e.tier.reserve(A, 900).expect("fits exactly");
+    assert!(matches!(e.tier.reserve(A, 901), Err(Error::NoSpace)));
+    assert_eq!(e.tier.outstanding_reservations(), 900);
+}
+
+#[test]
+fn allocated_reservations_are_dropped() {
+    let e = env();
+    e.l1.put(A, &[1u8; 100]);
+    e.meta.add_blob(A, 100, true, false, true, 0);
+    // Already allocated: nothing is stored.
+    e.tier.reserve(A, 100).expect("reserve");
+    assert!(e.meta.reservations().unwrap().is_empty());
+    // A reservation below the allocation is dropped on the next recompute.
+    e.meta.set_reservation(A, 50).unwrap();
+    e.tier.invalidate_outstanding();
+    assert_eq!(e.tier.outstanding_reservations(), 0);
+    assert!(e.meta.reservations().unwrap().is_empty());
+}
+
+#[test]
+fn writer_release_refreshes_outstanding_reservations() {
+    let e = env();
+    e.meta.add_blob(A, 0, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Pinned);
+    let h = e.tier.open_ino(2, true).expect("open");
+    e.tier.reserve(A, 1000).expect("reserve");
+    assert_eq!(e.tier.outstanding_reservations(), 1000);
+    h.write_at(&[7u8; 400], 0).expect("write");
+    drop(h);
+    assert_eq!(e.tier.outstanding_reservations(), 600);
+}
+
+// ---------------------------------------------------------------------------
+// Metrics
+// ---------------------------------------------------------------------------
+
+fn metrics_env() -> (Env, Arc<Metrics>) {
+    let m = Arc::new(Metrics::new());
+    let meta = Arc::new(FakeMeta::default());
+    let l1 = MemStore::new(1 << 40);
+    let l2 = MemStore::new(1 << 40);
+    let tier = Tier::with_metrics(
+        meta.clone() as Arc<dyn MetaStore>,
+        l1.clone() as Arc<dyn BlobStore>,
+        Some(l2.clone() as Arc<dyn BlobStore>),
+        cfg(),
+        Some(m.clone()),
+    );
+    (Env { tier, meta, l1, l2 }, m)
+}
+
+fn has_line(m: &Metrics, line: &str) -> bool {
+    m.encode().expect("encode").lines().any(|l| l == line)
+}
+
+#[test]
+fn metrics_for_reads_fetch_upload_and_evict() {
+    let (e, m) = metrics_env();
+    // A blob in L2 only: the read is served from L2 and fetched.
+    e.l2.put(A, &[5u8; 1000]);
+    e.meta.add_blob(A, 1000, false, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    let h = e.tier.open_ino(2, false).expect("open");
+    assert_eq!(read_all(&h, 100).len(), 100);
+    assert!(has_line(
+        &m,
+        "tierfs_read_bytes_total{source=\"l2\",rule=\"default\"} 100"
+    ));
+    e.tier.ensure_l1(A).expect("fetch");
+    assert!(has_line(&m, "tierfs_fetch_blobs_total{rule=\"default\"} 1"));
+    assert!(has_line(
+        &m,
+        "tierfs_fetch_bytes_total{rule=\"default\"} 1000"
+    ));
+    // Already in L1: no second fetch is counted.
+    e.tier.ensure_l1(A).expect("fetch");
+    assert!(has_line(&m, "tierfs_fetch_blobs_total{rule=\"default\"} 1"));
+    drop(h);
+
+    // A dirty tiered blob is uploaded.
+    e.l1.put(B, b"0123456789");
+    e.meta.add_blob(B, 10, true, false, true, 0);
+    e.meta.add_inode(3, B, Policy::Tiered);
+    assert_eq!(e.tier.upload_pass().expect("upload"), 1);
+    assert!(has_line(
+        &m,
+        "tierfs_upload_blobs_total{rule=\"untracked\"} 1"
+    ));
+    assert!(has_line(
+        &m,
+        "tierfs_upload_bytes_total{rule=\"untracked\"} 10"
+    ));
+
+    // Evict both under pressure (min_free above the total).
+    let tier2 = Tier::with_metrics(
+        e.meta.clone() as Arc<dyn MetaStore>,
+        e.l1.clone() as Arc<dyn BlobStore>,
+        Some(e.l2.clone() as Arc<dyn BlobStore>),
+        TierConfig {
+            min_free: u64::MAX,
+            target_free: u64::MAX,
+            ..cfg()
+        },
+        Some(m.clone()),
+    );
+    assert_eq!(tier2.evict_pass().expect("evict"), 2);
+    // A was fetched (tracked as "default"), B was put into L1 behind the
+    // engine's back (untracked).
+    assert!(has_line(&m, "tierfs_evict_blobs_total{rule=\"default\"} 1"));
+    assert!(has_line(
+        &m,
+        "tierfs_evict_bytes_total{rule=\"default\"} 1000"
+    ));
+    assert!(has_line(
+        &m,
+        "tierfs_evict_bytes_total{rule=\"untracked\"} 10"
+    ));
+
+    // Deleting a blob forgets its coverage entry.
+    e.tier.delete_blobs(&[A]);
+    assert!(m.coverage().is_empty() || m.coverage().len() <= 1);
+}
+
+#[test]
+fn metrics_gauges() {
+    let (e, m) = metrics_env();
+    e.l1.put(A, &[1u8; 30]);
+    e.meta.add_blob(A, 30, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    let _h = e.tier.open_ino(2, false).expect("open");
+    e.tier.update_gauges();
+    assert!(has_line(&m, "tierfs_l1_used_bytes 30"));
+    assert!(has_line(&m, "tierfs_l1_blobs 1"));
+    assert!(has_line(&m, "tierfs_dirty_blobs 1"));
+    assert!(has_line(&m, "tierfs_dirty_bytes 30"));
+    assert!(has_line(&m, "tierfs_open_handles 1"));
+}
+
+#[test]
+fn truncate_cuts_the_reservation() {
+    let e = env();
+    e.meta.add_blob(A, 0, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Pinned);
+    let h = e.tier.open_ino(2, true).expect("open");
+    assert_eq!(e.tier.reserve(A, 1000).expect("reserve"), 0);
+    h.set_len(1000).expect("grow");
+    h.set_len(300).expect("shrink");
+    assert_eq!(e.meta.reservations().unwrap(), vec![(A, 300)]);
+    h.set_len(0).expect("truncate");
+    assert!(e.meta.reservations().unwrap().is_empty());
+    assert_eq!(e.tier.outstanding_reservations(), 0);
+}
+
+#[test]
+fn eviction_drops_the_reservation() {
+    let (e, ids) = eviction_env(600, 700);
+    e.meta.set_reservation(ids[0], 500).unwrap();
+    e.tier.invalidate_outstanding();
+    assert_eq!(e.tier.outstanding_reservations(), 400);
+    // Effective free 0: evicts the oldest blobs, the reserved one first.
+    assert!(e.tier.evict_pass().expect("evict") >= 1);
+    assert!(!e.l1.has(ids[0]));
+    assert!(e.meta.reservations().unwrap().is_empty());
+    assert_eq!(e.tier.outstanding_reservations(), 0);
+}
+
+#[test]
+fn oversized_reservation_fails_with_min_free_zero() {
+    // min_free = 0, no L2: free is 1000 bytes.
+    let e = env_with(cfg(), false, 1000);
+    e.l1.put(A, b"");
+    e.meta.add_blob(A, 0, true, false, true, 0);
+    assert!(matches!(e.tier.reserve(A, 1001), Err(Error::NoSpace)));
+    assert!(e.meta.reservations().unwrap().is_empty());
+    // With L2 and nothing evictable it fails the same way.
+    let e = env_with(cfg(), true, 1000);
+    e.l1.put(A, b"");
+    e.meta.add_blob(A, 0, true, false, true, 0);
+    assert!(matches!(e.tier.reserve(A, 5000), Err(Error::NoSpace)));
+    assert!(e.meta.reservations().unwrap().is_empty());
+    e.tier.reserve(A, 1000).expect("exactly fits");
+}
+
+#[test]
+fn reservation_of_a_blob_not_in_l1_is_dropped() {
+    let e = env();
+    e.l2.put(A, &[1u8; 100]);
+    e.meta.add_blob(A, 100, false, true, false, 0);
+    e.meta.set_reservation(A, 1000).unwrap();
+    assert_eq!(e.tier.outstanding_reservations(), 0);
+    assert!(e.meta.reservations().unwrap().is_empty());
+}
+
+#[test]
+fn dropping_a_fulfilled_reservation_keeps_a_concurrent_enlargement() {
+    let e = env();
+    e.l1.put(A, &[1u8; 100]);
+    e.meta.add_blob(A, 100, true, false, true, 0);
+    // Fully allocated, so the recompute wants to drop it...
+    e.meta.set_reservation(A, 50).unwrap();
+    // ...but a reserve enlarges it right after the list was read.
+    let meta = Arc::clone(&e.meta);
+    *lock(&e.meta.after_reservations) = Some(Box::new(move || {
+        meta.set_reservation(A, 5000).unwrap();
+    }));
+    e.tier.invalidate_outstanding();
+    e.tier.outstanding_reservations();
+    assert_eq!(e.meta.reservations().unwrap(), vec![(A, 5000)]);
+    e.tier.invalidate_outstanding();
+    assert_eq!(e.tier.outstanding_reservations(), 4900);
+}
+
+#[test]
+fn copy_on_write_moves_the_reservation() {
+    let e = env();
+    e.l1.put(A, b"shared");
+    e.meta.add_blob(A, 6, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Pinned);
+    e.meta.add_inode(3, A, Policy::Pinned);
+    e.meta.set_reservation(A, 1000).unwrap();
+    let h = e.tier.open_ino(3, true).expect("open");
+    h.write_at(b"X", 0).expect("write");
+    let new = h.blob_id();
+    assert_ne!(new, A);
+    // Copied: inode 2 still uses A, which keeps its reservation.
+    assert_eq!(e.meta.reservation(new).unwrap(), 1000);
+    assert_eq!(e.meta.reservation(A).unwrap(), 1000);
+}
+
+#[test]
+fn make_private_copies_a_shared_blob_without_writing() {
+    let e = env();
+    e.l1.put(A, b"shared");
+    e.meta.add_blob(A, 6, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Pinned);
+    e.meta.add_inode(3, A, Policy::Pinned);
+    let h = e.tier.open_ino(3, true).expect("open");
+    let new = h.make_private().expect("private");
+    assert_ne!(new, A);
+    assert_eq!(e.meta.blob_of(3).unwrap(), new);
+    assert_eq!(e.l1.get(new).as_deref(), Some(&b"shared"[..]));
+    // Already private: no second copy.
+    assert_eq!(h.make_private().expect("private"), new);
+    let ro = e.tier.open_ino(2, false).expect("open");
+    assert!(ro.make_private().is_err());
+}
+
+#[test]
+fn restore_reservation_rolls_back_only_an_unchanged_reservation() {
+    let e = env();
+    e.meta.add_blob(A, 0, true, false, true, 0);
+    let prev = e.tier.reserve(A, 1000).expect("reserve");
+    e.tier.restore_reservation(A, 1000, prev);
+    assert!(e.meta.reservations().unwrap().is_empty());
+    e.tier.reserve(A, 1000).expect("reserve");
+    e.meta.set_reservation(A, 2000).unwrap();
+    e.tier.restore_reservation(A, 1000, 0);
+    assert_eq!(e.meta.reservations().unwrap(), vec![(A, 2000)]);
+}
+
+// ---------------------------------------------------------------------------
+// Shared temp blob of read-through fetches
+// ---------------------------------------------------------------------------
+
+const CHUNK: usize = FETCH_CHUNK as usize;
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len as u32).map(|i| (i % 251) as u8).collect()
+}
+
+/// An evicted tiered blob A of inode 2 with `data`.
+fn evicted(e: &Env, data: &[u8]) {
+    e.l2.put(A, data);
+    e.meta.add_blob(A, data.len() as u64, false, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+}
+
+fn read_range(h: &Handle, off: usize, len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    let n = h.read_at(&mut buf, off as u64).expect("read");
+    buf.truncate(n);
+    buf
+}
+
+#[test]
+fn read_during_fetch_is_served_from_l2_once_then_from_l1() {
+    let e = env();
+    let data = pattern(3_000_000);
+    evicted(&e, &data);
+    let h = e.tier.open_ino(2, false).expect("open");
+
+    assert_eq!(read_range(&h, 1000, 100), &data[1000..1100]);
+    assert_eq!(e.l2.read_bytes(), CHUNK as u64, "one whole chunk from L2");
+    assert!(lock(&e.l1.s.tmp).contains_key(&A), "the temp blob exists");
+    assert!(!e.l1.has(A) && !e.meta.state(A).in_l1, "not committed yet");
+
+    // Same chunk again: from the temp blob in L1.
+    assert_eq!(read_range(&h, 2000, 100), &data[2000..2100]);
+    assert_eq!(e.l2.read_bytes(), CHUNK as u64);
+    // Across a chunk boundary: only the second chunk is new.
+    assert_eq!(
+        read_range(&h, CHUNK - 50, 100),
+        &data[CHUNK - 50..CHUNK + 50]
+    );
+    assert_eq!(e.l2.read_bytes(), 2 * CHUNK as u64);
+    // The last, partial chunk.
+    let end = data.len();
+    assert_eq!(read_range(&h, end - 10, 100), &data[end - 10..]);
+
+    // The fetch skips the chunks the reads filled: every byte crossed L2
+    // once.
+    e.tier.ensure_l1(A).expect("fetch");
+    assert_eq!(e.l2.read_bytes(), data.len() as u64);
+    assert_eq!(e.l1.get(A).as_deref(), Some(&data[..]));
+    assert!(e.meta.state(A).in_l1);
+    assert!(lock(&e.l1.s.tmp).is_empty());
+    assert!(lock(&e.tier.busy).is_empty(), "claim released");
+
+    let before = e.l2.reads();
+    assert_eq!(read_range(&h, 5000, 10), &data[5000..5010]);
+    assert_eq!(e.l2.reads(), before, "switched to L1");
+}
+
+#[test]
+fn commit_waits_for_a_chunk_a_reader_is_copying() {
+    let e = env();
+    let data = pattern(40 * CHUNK + 123);
+    evicted(&e, &data);
+    let (started, resume) = e.l2.arm_gate(A);
+    let tier = Arc::clone(&e.tier);
+    let reader = std::thread::spawn(move || {
+        let h = tier.open_ino(2, false).expect("open");
+        read_range(&h, 7 * CHUNK + 5, 10)
+    });
+    started.recv().expect("reader copies chunk 7");
+
+    let tier = Arc::clone(&e.tier);
+    let fetcher = std::thread::spawn(move || tier.ensure_l1(A));
+    wait_until("the fetch copied everything else", || {
+        e.l2.read_bytes() >= (data.len() - CHUNK) as u64
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!fetcher.is_finished(), "the fetch waits for chunk 7");
+    assert!(
+        !e.l1.has(A) && !e.meta.state(A).in_l1,
+        "no commit while incomplete"
+    );
+
+    resume.send(()).expect("resume");
+    assert_eq!(
+        reader.join().expect("join"),
+        &data[7 * CHUNK + 5..7 * CHUNK + 15]
+    );
+    fetcher.join().expect("join").expect("fetch");
+    assert_eq!(e.l1.get(A).as_deref(), Some(&data[..]));
+    assert_eq!(e.l2.read_bytes(), data.len() as u64, "chunk 7 copied once");
+}
+
+#[test]
+fn concurrent_readers_share_one_fetch() {
+    let e = env();
+    let data = Arc::new(pattern(4 << 20));
+    evicted(&e, &data);
+    *lock(&e.l2.s.read_delay) = Duration::from_millis(1);
+    e.tier.start().expect("start");
+    let mut threads = Vec::new();
+    for t in 0..8usize {
+        let tier = Arc::clone(&e.tier);
+        let data = Arc::clone(&data);
+        threads.push(std::thread::spawn(move || {
+            // Half share the inode state, half open by blob id.
+            let h = if t % 2 == 0 {
+                tier.open_ino(2, false)
+            } else {
+                tier.open(A, false)
+            }
+            .expect("open");
+            let mut x = (t as u64 + 1) * 7919;
+            for _ in 0..50 {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let off = (x >> 16) as usize % data.len();
+                let len = 1 + (x >> 40) as usize % (200 << 10);
+                let end = (off + len).min(data.len());
+                assert_eq!(read_range(&h, off, len), &data[off..end]);
+            }
+        }));
+    }
+    for t in threads {
+        t.join().expect("reader");
+    }
+    wait_until("the fetch committed", || e.meta.state(A).in_l1);
+    assert_eq!(e.l1.get(A).as_deref(), Some(&data[..]));
+    assert_eq!(
+        e.l2.read_bytes(),
+        data.len() as u64,
+        "every byte crossed L2 once"
+    );
+    e.tier.shutdown();
+}
+
+#[test]
+fn delete_discards_a_fetch_nobody_runs() {
+    let e = env();
+    let data = pattern(10 * CHUNK);
+    evicted(&e, &data);
+    let h = e.tier.open_ino(2, false).expect("open");
+    assert_eq!(read_range(&h, 0, 10), &data[..10]);
+    assert!(lock(&e.l1.s.tmp).contains_key(&A));
+    drop(h);
+    // No worker runs: the delete itself must discard the fetch.
+    let orphan = e.meta.remove_inode(2);
+    let tier = Arc::clone(&e.tier);
+    let deleter = std::thread::spawn(move || tier.delete_blobs(&[orphan]));
+    wait_until("the delete returns", || deleter.is_finished());
+    deleter.join().expect("join");
+    assert!(lock(&e.l1.s.tmp).is_empty(), "temp blob aborted");
+    assert!(!e.l1.has(A) && !e.l2.has(A));
+    assert!(lock(&e.tier.busy).is_empty());
+}
+
+#[test]
+fn failed_fetch_discards_the_temp_blob_and_readers_fall_back() {
+    let e = env();
+    let data = pattern(10 * CHUNK);
+    evicted(&e, &data);
+    let h = e.tier.open_ino(2, false).expect("open");
+    assert_eq!(read_range(&h, 0, 10), &data[..10]);
+
+    e.l1.s.fail_writes.store(true, Ordering::SeqCst);
+    // The chunk cannot land in L1: the read is served from L2 directly.
+    assert_eq!(
+        read_range(&h, 5 * CHUNK, 10),
+        &data[5 * CHUNK..5 * CHUNK + 10]
+    );
+    assert!(e.tier.ensure_l1(A).is_err());
+    assert!(lock(&e.l1.s.tmp).is_empty(), "temp blob aborted");
+    assert!(!e.l1.has(A) && !e.meta.state(A).in_l1);
+    assert!(lock(&e.tier.busy).is_empty());
+    // The reader falls back to L2 once the fetch is gone.
+    assert_eq!(
+        read_range(&h, 9 * CHUNK, 10),
+        &data[9 * CHUNK..9 * CHUNK + 10]
+    );
+
+    // A new fetch starts from scratch with a fresh range record.
+    e.l1.s.fail_writes.store(false, Ordering::SeqCst);
+    e.tier.ensure_l1(A).expect("fetch");
+    assert_eq!(e.l1.get(A).as_deref(), Some(&data[..]));
+}
+
+#[test]
+fn shutdown_discards_an_idle_fetch() {
+    let e = env();
+    let data = pattern(3 * CHUNK);
+    evicted(&e, &data);
+    let h = e.tier.open_ino(2, false).expect("open");
+    assert_eq!(read_range(&h, CHUNK, 10), &data[CHUNK..CHUNK + 10]);
+    e.tier.shutdown();
+    assert!(lock(&e.l1.s.tmp).is_empty(), "temp blob aborted");
+    assert!(lock(&e.tier.busy).is_empty());
+    // Reads still work, straight from L2.
+    assert_eq!(
+        read_range(&h, 2 * CHUNK, 10),
+        &data[2 * CHUNK..2 * CHUNK + 10]
+    );
+    assert!(lock(&e.l1.s.tmp).is_empty(), "no fetch after shutdown");
+}
+
+#[test]
+fn eviction_skips_a_blob_with_a_fetch_in_progress() {
+    let e = env();
+    let data = pattern(3 * CHUNK);
+    evicted(&e, &data);
+    let h = e.tier.open_ino(2, false).expect("open");
+    assert_eq!(read_range(&h, 0, 10), &data[..10]);
+    // Even with metadata claiming the blob is evictable, the fetch's claim
+    // keeps the evictor away.
+    e.meta
+        .update_layers(
+            A,
+            LayerUpdate {
+                in_l1: Some(true),
+                ..Default::default()
+            },
+        )
+        .expect("flags");
+    drop(h);
+    assert!(e.tier.try_claim(A).is_none(), "the fetch holds the claim");
+    assert_eq!(e.tier.evict_to(u64::MAX, u64::MAX, 0).expect("evict"), 0);
+    assert!(lock(&e.l1.s.tmp).contains_key(&A), "temp blob untouched");
+}
+
+struct PrefixRules(Vec<&'static str>);
+
+impl tierfs_metrics::RuleMatcher for PrefixRules {
+    fn rule_index(&self, path: &std::path::Path) -> Option<usize> {
+        self.0.iter().position(|p| path.starts_with(p))
+    }
+}
+
+#[test]
+fn metrics_carry_the_rule_of_the_blob() {
+    let m = Arc::new(Metrics::with_rules(
+        tierfs_metrics::MetricsConfig::default(),
+        vec!["bulk".into()],
+        Arc::new(PrefixRules(vec!["/bulk"])),
+    ));
+    let meta = Arc::new(FakeMeta::default());
+    let l1 = MemStore::new(1 << 40);
+    let l2 = MemStore::new(1 << 40);
+    let mk = |c: TierConfig| {
+        Tier::with_metrics(
+            meta.clone() as Arc<dyn MetaStore>,
+            l1.clone() as Arc<dyn BlobStore>,
+            Some(l2.clone() as Arc<dyn BlobStore>),
+            c,
+            Some(m.clone()),
+        )
+    };
+    let tier = mk(cfg());
+    let e = Env {
+        tier: Arc::clone(&tier),
+        meta: meta.clone(),
+        l1: l1.clone(),
+        l2: l2.clone(),
+    };
+    let data = pattern(2 * CHUNK);
+    evicted(&e, &data);
+    lock(&meta.s).names.insert(2, PathBuf::from("/bulk/a"));
+    let h = tier.open_ino(2, false).expect("open");
+    assert_eq!(read_range(&h, 0, 100), &data[..100]);
+    assert_eq!(read_range(&h, 10, 100), &data[10..110]);
+    tier.ensure_l1(A).expect("fetch");
+    drop(h);
+    assert!(has_line(
+        &m,
+        "tierfs_read_bytes_total{source=\"l2\",rule=\"bulk\"} 100"
+    ));
+    assert!(has_line(
+        &m,
+        "tierfs_read_bytes_total{source=\"l1\",rule=\"bulk\"} 100"
+    ));
+    assert!(has_line(&m, "tierfs_fetch_blobs_total{rule=\"bulk\"} 1"));
+
+    let evictor = mk(TierConfig {
+        min_free: u64::MAX,
+        target_free: u64::MAX,
+        ..cfg()
+    });
+    assert_eq!(evictor.evict_pass().expect("evict"), 1);
+    assert!(has_line(&m, "tierfs_evict_blobs_total{rule=\"bulk\"} 1"));
+    assert!(has_line(
+        &m,
+        "tierfs_evict_idle_seconds_count{rule=\"bulk\"} 1"
+    ));
+    assert!(has_line(
+        &m,
+        "tierfs_evict_residency_seconds_count{rule=\"bulk\"} 1"
+    ));
+}
+
+#[test]
+fn upload_and_eviction_count_under_the_current_rule() {
+    let m = Arc::new(Metrics::with_rules(
+        tierfs_metrics::MetricsConfig::default(),
+        vec!["scratch".into(), "bulk".into()],
+        Arc::new(PrefixRules(vec!["/scratch", "/bulk"])),
+    ));
+    let meta = Arc::new(FakeMeta::default());
+    let l1 = MemStore::new(1 << 40);
+    let l2 = MemStore::new(1 << 40);
+    let mk = |c: TierConfig| {
+        Tier::with_metrics(
+            meta.clone() as Arc<dyn MetaStore>,
+            l1.clone() as Arc<dyn BlobStore>,
+            Some(l2.clone() as Arc<dyn BlobStore>),
+            c,
+            Some(m.clone()),
+        )
+    };
+    let tier = mk(cfg());
+    // A new file written under /scratch.
+    meta.add_blob(A, 0, true, false, true, 0);
+    meta.add_inode(2, A, Policy::Tiered);
+    lock(&meta.s).names.insert(2, PathBuf::from("/scratch/f"));
+    let w = tier.open_ino(2, true).expect("open");
+    w.write_at(b"hello", 0).expect("write");
+    drop(w);
+    m.update_resident_gauges();
+    assert!(has_line(&m, "tierfs_l1_resident_blobs{rule=\"scratch\"} 1"));
+
+    // Moved under /bulk before the upload.
+    lock(&meta.s).names.insert(2, PathBuf::from("/bulk/f"));
+    assert_eq!(tier.upload_pass().expect("upload"), 1);
+    assert!(has_line(&m, "tierfs_upload_blobs_total{rule=\"bulk\"} 1"));
+    assert!(has_line(
+        &m,
+        "tierfs_upload_blobs_total{rule=\"scratch\"} 0"
+    ));
+
+    let evictor = mk(TierConfig {
+        min_free: u64::MAX,
+        target_free: u64::MAX,
+        ..cfg()
+    });
+    assert_eq!(evictor.evict_pass().expect("evict"), 1);
+    assert!(has_line(&m, "tierfs_evict_blobs_total{rule=\"bulk\"} 1"));
+    assert!(has_line(
+        &m,
+        "tierfs_evict_coverage_ratio_count{origin=\"written\",size=\"le4m\",rule=\"bulk\"} 1"
+    ));
+}
+
+#[test]
+fn reader_write_failure_fails_the_fetch_and_ensure_l1_fetches_again() {
+    let e = env();
+    let data = pattern(40 * CHUNK + 123);
+    evicted(&e, &data);
+    *lock(&e.l1.s.fail_write_at) = Some(7 * CHUNK as u64);
+    let (started, resume) = e.l2.arm_gate(A);
+    let tier = Arc::clone(&e.tier);
+    let reader = std::thread::spawn(move || {
+        let h = tier.open_ino(2, false).expect("open");
+        read_range(&h, 7 * CHUNK + 5, 10)
+    });
+    started.recv().expect("reader copies chunk 7");
+    // The sequential pass skips chunk 7 as in flight and copies the rest.
+    let tier = Arc::clone(&e.tier);
+    let fetcher = std::thread::spawn(move || tier.ensure_l1(A));
+    wait_until("the fetch copied everything else", || {
+        e.l2.read_bytes() >= (data.len() - CHUNK) as u64
+    });
+    // The reader's L1 write of chunk 7 fails: it is served from L2 and the
+    // fetch is discarded, then ensure_l1 fetches again from scratch.
+    resume.send(()).expect("resume");
+    assert_eq!(
+        reader.join().expect("join"),
+        &data[7 * CHUNK + 5..7 * CHUNK + 15]
+    );
+    fetcher.join().expect("join").expect("ensure_l1 retried");
+    assert_eq!(e.l1.get(A).as_deref(), Some(&data[..]));
+    assert!(e.meta.state(A).in_l1);
+    assert!(lock(&e.l1.s.tmp).is_empty());
+    assert!(lock(&e.tier.busy).is_empty());
+}
+
+#[test]
+fn reader_l2_failure_inside_the_pass_is_copied_again() {
+    let e = env();
+    let data = pattern(40 * CHUNK + 123);
+    evicted(&e, &data);
+    let (started, resume) = e.l2.arm_gate(A);
+    let tier = Arc::clone(&e.tier);
+    let reader = std::thread::spawn(move || {
+        let h = tier.open_ino(2, false).expect("open");
+        read_range(&h, 7 * CHUNK + 5, 10)
+    });
+    started.recv().expect("reader copies chunk 7");
+    let tier = Arc::clone(&e.tier);
+    let fetcher = std::thread::spawn(move || tier.ensure_l1(A));
+    wait_until("the fetch copied everything else", || {
+        e.l2.read_bytes() >= (data.len() - CHUNK) as u64
+    });
+    // The reader's L2 read of chunk 7 fails: it gives the chunk back (and
+    // reads L2 directly), and the fetch itself must copy it before the
+    // commit.
+    *lock(&e.l2.s.fail_read_at) = Some(7 * CHUNK as u64);
+    resume.send(()).expect("resume");
+    assert_eq!(
+        reader.join().expect("join"),
+        &data[7 * CHUNK + 5..7 * CHUNK + 15]
+    );
+    fetcher.join().expect("join").expect("fetch");
+    assert_eq!(e.l1.get(A).as_deref(), Some(&data[..]));
+    assert!(e.meta.state(A).in_l1);
+}
+
+#[test]
+fn panic_in_a_readers_copy_releases_its_chunks() {
+    let e = env();
+    let data = pattern(10 * CHUNK);
+    evicted(&e, &data);
+    let armed = Arc::new(AtomicBool::new(true));
+    let a = Arc::clone(&armed);
+    *lock(&e.l1.s.on_write) = Some(Box::new(move |id| {
+        if id == A && a.swap(false, Ordering::SeqCst) {
+            panic!("injected panic in a reader's copy");
+        }
+    }));
+    let tier = Arc::clone(&e.tier);
+    let reader = std::thread::spawn(move || {
+        let h = tier.open_ino(2, false).expect("open");
+        read_range(&h, 3 * CHUNK, 10)
+    });
+    assert!(reader.join().is_err(), "the reader panicked");
+    assert!(!armed.load(Ordering::SeqCst));
+    let tier = Arc::clone(&e.tier);
+    let fetcher = std::thread::spawn(move || tier.ensure_l1(A));
+    wait_until("the fetch completes", || fetcher.is_finished());
+    fetcher.join().expect("join").expect("fetch");
+    assert_eq!(e.l1.get(A).as_deref(), Some(&data[..]));
+}

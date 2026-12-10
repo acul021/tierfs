@@ -1,0 +1,56 @@
+# systemd unit for tierfs. Adjust the paths to your config: the mountpoint
+# in ExecStartPre/ExecStartPost and the layer paths in RequiresMountsFor.
+#
+# Containers that use the mount: start the container runtime (or the
+# containers) after this unit, and bind a parent directory of the
+# mountpoint into the container with rslave propagation, so that a
+# remount after a restart of tierfs shows up in running containers.
+
+[Unit]
+Description=tierfs tiered FUSE filesystem
+After=network-online.target remote-fs.target local-fs.target
+Wants=network-online.target
+# The L1 directory and the L2 network mount must be there first.
+RequiresMountsFor=/srv/tierfs/l1 /mnt/remote/tierfs /var/lib/tierfs
+# A config error must not restart the service forever.
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+Environment=RUST_LOG=info
+# A crashed daemon leaves a dead mount ("Transport endpoint is not
+# connected") that blocks the next mount. umount (util-linux) is always
+# there; "-" ignores the error when nothing is mounted.
+ExecStartPre=-/bin/umount -l /mnt/tierfs
+ExecStart=/usr/local/bin/tierfs --config /etc/tierfs/config.toml
+# Units ordered after this one start only once the mount is there. Waits as
+# long as tierfs runs (startup retags the whole tree, which can take a
+# while on a large filesystem); TimeoutStartSec bounds the wait.
+ExecStartPost=/bin/sh -c 'while kill -0 $MAINPID 2>/dev/null; do mountpoint -q /mnt/tierfs && exit 0; sleep 0.2; done; exit 1'
+TimeoutStartSec=15min
+# SIGTERM unmounts. With files still open the mount is detached lazily and
+# tierfs exits once they are closed, so stop the applications first.
+KillSignal=SIGTERM
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+# Hardening that keeps the host mount namespace. Options that give the
+# service its own mount namespace (PrivateMounts, PrivateTmp, ProtectSystem,
+# ProtectHome, ReadOnlyPaths, ProtectKernelTunables and similar) are left
+# out on purpose: the FUSE mount would then be invisible outside the
+# service. The unit runs tierfs as root, which mounts directly. Running it
+# as another user needs the setuid fusermount3, which NoNewPrivileges blocks.
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+# AF_NETLINK is used by the mount code, AF_INET/AF_INET6 by the metrics
+# server, AF_UNIX by logging and fusermount3.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

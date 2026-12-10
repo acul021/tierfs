@@ -1,0 +1,663 @@
+//! The `tierfs` binary.
+//!
+//! ```text
+//! tierfs [--config PATH]        mount and serve until SIGINT or SIGTERM
+//! tierfs fsck [--config PATH]   compare the blob stores with the metadata
+//! ```
+//!
+//! The default config path is `/etc/tierfs/config.toml`. Log output goes to
+//! stderr; `RUST_LOG` sets the level (default `info`).
+//!
+//! Mount sequence: load the config, open both stores (wrapped in
+//! `EncryptedStore` where `encrypt = true`) and remove their leftover
+//! temporary blobs, open the metadata and retag the whole tree with the
+//! current rules (on a fresh filesystem, give the root directory to the
+//! user running tierfs), start the metrics server if `metrics_listen` is set,
+//! start the tier engine, build the filesystem, mount, and hand the
+//! session's notifier to the filesystem (it invalidates the kernel page
+//! cache after a shared copy; see `keep_cache` in the config).
+//!
+//! The daemon holds an exclusive `flock` on `<db>.lock` for its lifetime
+//! and refuses to start if another process holds it: one instance per
+//! database, L1 and L2. `fsck` only reads and does not take the lock.
+//!
+//! SIGINT, SIGTERM and SIGHUP unmount through fuser, which always detaches
+//! lazily (`umount2(MNT_DETACH)` as root, `fusermount3 -u -z` otherwise):
+//! the mountpoint disappears at once, open files keep working, and the
+//! session ends when the last one is closed. If that unmount fails, and on
+//! every further signal, tierfs calls the lazy unmount itself. The shutdown
+//! then follows the order documented on `tierfs_fuse::TierFs`: the session
+//! drops the filesystem, the engine stops, and the pin thread gets a
+//! bounded wait.
+
+mod fsck;
+
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use log::{error, info, warn};
+use tierfs_config::Config;
+use tierfs_core::{BlobStore, Error, MetaStore, PolicyResolver, Result, ROOT_INO};
+use tierfs_crypt::{load_key, EncryptedStore};
+use tierfs_fuse::{mount_config, TierFs};
+use tierfs_meta::SqliteMeta;
+use tierfs_metrics::{Metrics, MetricsConfig, RuleMatcher};
+use tierfs_store::LocalDirStore;
+use tierfs_tier::{Tier, TierConfig};
+
+const DEFAULT_CONFIG: &str = "/etc/tierfs/config.toml";
+/// FUSE worker threads. Several, so that a read waiting on L2 does not
+/// stall every other request.
+const FUSE_THREADS: usize = 16;
+/// How long to wait for the pin thread after the engine stopped.
+const PIN_WAIT: Duration = Duration::from_secs(10);
+/// How often the metrics gauges are updated.
+const GAUGE_INTERVAL: Duration = Duration::from_secs(15);
+
+const USAGE: &str = "\
+usage: tierfs [--config PATH]        mount and serve until SIGINT or SIGTERM
+       tierfs fsck [--config PATH]   compare the blob stores with the metadata
+
+The default config path is /etc/tierfs/config.toml.";
+
+enum Command {
+    Mount(PathBuf),
+    Fsck(PathBuf),
+    Help,
+    Version,
+}
+
+fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
+    let mut fsck = false;
+    let mut config = PathBuf::from(DEFAULT_CONFIG);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "fsck" if !fsck => fsck = true,
+            "-c" | "--config" => {
+                config = it.next().ok_or_else(|| format!("{a} needs a path"))?.into();
+            }
+            "-h" | "--help" => return Ok(Command::Help),
+            "-V" | "--version" => return Ok(Command::Version),
+            other => match other.strip_prefix("--config=") {
+                Some(p) => config = p.into(),
+                None => return Err(format!("unexpected argument {other:?}")),
+            },
+        }
+    }
+    Ok(if fsck {
+        Command::Fsck(config)
+    } else {
+        Command::Mount(config)
+    })
+}
+
+fn main() -> ExitCode {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = match parse_args(&args) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("tierfs: {e}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match cmd {
+        Command::Help => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Command::Version => {
+            println!("tierfs {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Command::Mount(path) => match run_mount(&path) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                error!("{e}");
+                ExitCode::from(2)
+            }
+        },
+        Command::Fsck(path) => match run_fsck(&path) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::from(1),
+            Err(e) => {
+                error!("{e}");
+                ExitCode::from(2)
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// fsck
+// ---------------------------------------------------------------------------
+
+/// Returns true if the stores and the metadata agree. Lists the stores
+/// without decrypting anything, so no key is needed.
+fn run_fsck(config: &Path) -> Result<bool> {
+    let cfg = Config::load(config)?;
+    let l1 = LocalDirStore::new(&cfg.l1.path).map_err(|e| fsck::open_hint("l1.path", e))?;
+    let l2 = match &cfg.l2 {
+        Some(c) => Some(LocalDirStore::new(&c.path).map_err(|e| fsck::open_hint("l2.path", e))?),
+        None => None,
+    };
+    // Read-only: fsck never changes the database, also while it is mounted.
+    let meta = SqliteMeta::open_read_only(&cfg.db)?;
+    let report = fsck::fsck(&meta, &l1, l2.as_ref().map(|s| s as &dyn BlobStore))?;
+    report.print(&mut std::io::stdout().lock())?;
+    Ok(report.is_clean())
+}
+
+// ---------------------------------------------------------------------------
+// mount
+// ---------------------------------------------------------------------------
+
+/// Opens the store of one layer, removes its leftover temporary blobs, and
+/// wraps it in `EncryptedStore` if configured.
+fn layer_store(
+    name: &str,
+    path: &Path,
+    encrypt: bool,
+    key_file: Option<&Path>,
+) -> Result<Arc<dyn BlobStore>> {
+    let raw = LocalDirStore::new(path).map_err(|e| fsck::open_hint(&format!("{name}.path"), e))?;
+    let removed = raw.clean_tmp()?;
+    if removed > 0 {
+        info!("{name}: removed {removed} leftover temporary blobs");
+    }
+    if !encrypt {
+        return Ok(Arc::new(raw));
+    }
+    let key_file =
+        key_file.ok_or_else(|| Error::Invalid(format!("{name}: encrypt without key_file")))?;
+    // Borrowed from the zeroizing buffer, so no copy of the key is left.
+    let key = load_key(key_file)?;
+    Ok(Arc::new(EncryptedStore::with_key(raw, &key)))
+}
+
+/// The config rules as the metrics see them: the `rule` label of a path.
+struct ConfigRules(Arc<Config>);
+
+impl RuleMatcher for ConfigRules {
+    fn rule_index(&self, path: &Path) -> Option<usize> {
+        self.0.rules.rule_index(path)
+    }
+}
+
+/// Metrics labelled by the rules of `cfg`.
+fn new_metrics(cfg: &Arc<Config>) -> Metrics {
+    Metrics::with_rules(
+        MetricsConfig::default(),
+        cfg.rules.labels(),
+        Arc::new(ConfigRules(cfg.clone())),
+    )
+}
+
+/// Starts coverage tracking for every blob already in L1, labelled with the
+/// rule of its first path.
+fn restore_l1_metrics(meta: &dyn MetaStore, l1: &dyn BlobStore, m: &Metrics) {
+    let ids = match l1.list() {
+        Ok(ids) => ids,
+        Err(e) => {
+            warn!("listing L1 for the metrics failed: {e}");
+            return;
+        }
+    };
+    let mut n = 0usize;
+    for id in ids {
+        if let Ok(st) = meta.blob(id) {
+            if st.in_l1 {
+                let paths = meta.blob_paths(id).unwrap_or_default();
+                m.l1_restored(id, st.size, m.rule_for_paths(&paths));
+                n += 1;
+            }
+        }
+    }
+    info!("metrics: tracking {n} blobs already in L1");
+}
+
+/// On a fresh filesystem (an empty root still owned by root), gives the
+/// root directory to the user and group that run tierfs, so a non-root
+/// daemon can use its own mount. Later ownership changes are kept.
+fn own_fresh_root(meta: &dyn MetaStore) -> Result<()> {
+    // SAFETY: geteuid and getegid have no preconditions.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let root = meta.getattr(ROOT_INO)?;
+    if uid == 0 || root.uid != 0 || root.gid != 0 || !meta.readdir(ROOT_INO, 0)?.is_empty() {
+        return Ok(());
+    }
+    let set = tierfs_core::SetAttr {
+        uid: Some(uid),
+        gid: Some(gid),
+        ..Default::default()
+    };
+    meta.setattr(ROOT_INO, &set)?;
+    info!("fresh filesystem: root directory owned by {uid}:{gid}");
+    Ok(())
+}
+
+/// Blocks SIGINT, SIGTERM and SIGHUP in this thread. Threads spawned
+/// afterwards inherit the mask, so only `sigwait` sees these signals.
+fn block_signals() -> Result<libc::sigset_t> {
+    // SAFETY: sigset_t is plain data; sigemptyset initializes it before use.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            libc::sigaddset(&mut set, sig);
+        }
+        let r = libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        if r != 0 {
+            return Err(Error::Io(std::io::Error::from_raw_os_error(r)));
+        }
+        Ok(set)
+    }
+}
+
+fn wait_signal(set: &libc::sigset_t) -> i32 {
+    loop {
+        let mut sig = 0;
+        // SAFETY: `set` is an initialized signal set and `sig` a valid out
+        // pointer.
+        if unsafe { libc::sigwait(set, &mut sig) } == 0 {
+            return sig;
+        }
+    }
+}
+
+/// Detaches the mount even if it is busy, like fuser's own unmount. The
+/// FUSE session keeps serving the open files and ends when the last one is
+/// closed. Used when fuser's unmount failed and on repeated signals.
+fn lazy_unmount(path: &Path) -> std::io::Result<()> {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        let c = CString::new(path.as_os_str().as_bytes())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        // SAFETY: `c` is a valid NUL-terminated path.
+        if unsafe { libc::umount2(c.as_ptr(), libc::MNT_DETACH) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        return Ok(());
+    }
+    let status = std::process::Command::new("fusermount3")
+        .arg("-u")
+        .arg("-z")
+        .arg(path)
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "fusermount3 -u -z failed: {status}"
+        )))
+    }
+}
+
+/// Waits for signals. The first one unmounts through fuser (a lazy
+/// detach); if that fails, and on every further signal, it detaches with
+/// `lazy_unmount` directly. After a successful detach the session may still
+/// serve open files until they are closed.
+fn signal_loop(set: libc::sigset_t, mut unmounter: fuser::SessionUnmounter, mountpoint: PathBuf) {
+    let mut first = true;
+    loop {
+        let sig = wait_signal(&set);
+        let fallback = if first {
+            first = false;
+            info!("signal {sig}: unmounting {}", mountpoint.display());
+            match unmounter.unmount() {
+                Ok(()) => {
+                    info!("unmounted; tierfs exits when the last open file is closed");
+                    false
+                }
+                Err(e) => {
+                    warn!("unmount failed ({e}), detaching directly");
+                    true
+                }
+            }
+        } else {
+            info!("signal {sig}: detaching {} again", mountpoint.display());
+            true
+        };
+        if fallback {
+            match lazy_unmount(&mountpoint) {
+                Ok(()) => info!("detached {}", mountpoint.display()),
+                // EINVAL or a fusermount3 error: usually not mounted anymore.
+                Err(e) => warn!("lazy unmount of {}: {e}", mountpoint.display()),
+            }
+        }
+    }
+}
+
+/// Path of the lock file of the database `db`: `<db>.lock`.
+fn lock_path(db: &Path) -> PathBuf {
+    let mut name = db.as_os_str().to_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// Takes an exclusive `flock` on `<db>.lock`, so only one tierfs instance
+/// serves a database (and its L1 and L2). The lock lasts as long as the
+/// returned file is open. Fails if another process holds it.
+fn lock_instance(db: &Path) -> Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let path = lock_path(db);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| Error::Other(format!("opening lock file {}: {e}", path.display())))?;
+    // SAFETY: flock on a file descriptor we own.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Err(Error::Other(format!(
+                "another tierfs instance holds {}; only one may serve a database",
+                path.display()
+            )));
+        }
+        return Err(Error::Other(format!("locking {}: {e}", path.display())));
+    }
+    Ok(file)
+}
+
+fn run_mount(config: &Path) -> Result<()> {
+    let cfg = Arc::new(Config::load(config)?);
+    // Held until this function returns, after the unmount and shutdown.
+    let _instance = lock_instance(&cfg.db)?;
+
+    let l1 = layer_store(
+        "l1",
+        &cfg.l1.path,
+        cfg.l1.encrypt,
+        cfg.l1.key_file.as_deref(),
+    )?;
+    let l2 = match &cfg.l2 {
+        Some(c) => Some(layer_store(
+            "l2",
+            &c.path,
+            c.encrypt,
+            c.key_file.as_deref(),
+        )?),
+        None => None,
+    };
+
+    let meta = Arc::new(SqliteMeta::open(&cfg.db, cfg.policy_for(Path::new("/")))?);
+    // The rules may have changed since the last run.
+    meta.retag(ROOT_INO, &*cfg)?;
+    own_fresh_root(&*meta)?;
+    let meta_dyn: Arc<dyn MetaStore> = meta.clone();
+
+    // Right before the first thread is spawned (the metrics server), so
+    // that every thread inherits the mask.
+    let signals = block_signals()?;
+
+    let metrics = match cfg.metrics_listen {
+        Some(addr) => {
+            let m = Arc::new(new_metrics(&cfg));
+            tierfs_metrics::serve(addr, m.clone())?;
+            info!("metrics on http://{addr}/metrics");
+            restore_l1_metrics(&*meta_dyn, &*l1, &m);
+            Some(m)
+        }
+        None => None,
+    };
+
+    let tier_cfg = TierConfig {
+        min_free: cfg.l1.min_free,
+        target_free: cfg.l1.target_free,
+        upload_delay: cfg.tiering.upload_delay,
+        upload_workers: cfg.tiering.upload_workers,
+        fetch_workers: cfg.tiering.fetch_workers,
+        evict_interval: cfg.tiering.evict_interval,
+    };
+    let tier = Tier::with_metrics(
+        meta_dyn.clone(),
+        l1.clone(),
+        l2.clone(),
+        tier_cfg,
+        metrics.clone(),
+    );
+    tier.start()?;
+
+    let resolver: Arc<dyn PolicyResolver> = cfg.clone();
+    let mut fs = TierFs::new(meta_dyn.clone(), tier.clone(), resolver, l1.clone())
+        .with_keep_cache(cfg.keep_cache);
+    if let Some(m) = &metrics {
+        fs = fs.with_metrics(m.clone());
+    }
+    let pin_done = fs.pin_thread_done();
+    // The mount consumes `fs`; the notifier exists only after it.
+    let notifier_slot = fs.notifier_slot();
+
+    let fuse_cfg = mount_config(cfg.allow_other, FUSE_THREADS);
+    let mut session = match fuser::Session::new(fs, &cfg.mountpoint, &fuse_cfg) {
+        Ok(s) => s,
+        Err(e) => {
+            tier.shutdown();
+            return Err(Error::Other(format!(
+                "mounting {}: {e}",
+                cfg.mountpoint.display()
+            )));
+        }
+    };
+    notifier_slot.set(session.notifier());
+    info!("mounted {}", cfg.mountpoint.display());
+
+    let unmounter = session.unmount_callable();
+    let mountpoint = cfg.mountpoint.clone();
+    let spawned = std::thread::Builder::new()
+        .name("tierfs-signal".into())
+        .spawn(move || signal_loop(signals, unmounter, mountpoint));
+    if let Err(e) = spawned {
+        // Dropping the session unmounts and drops the filesystem.
+        drop(session);
+        tier.shutdown();
+        return Err(Error::Other(format!("starting the signal thread: {e}")));
+    }
+
+    // Gauges, while mounted. Dropping `stats_stop` ends the thread.
+    let (stats_stop, stats_rx) = mpsc::channel::<()>();
+    let stats = if metrics.is_some() {
+        let tier = tier.clone();
+        let spawned = std::thread::Builder::new()
+            .name("tierfs-stats".into())
+            .spawn(move || loop {
+                tier.update_gauges();
+                match stats_rx.recv_timeout(GAUGE_INTERVAL) {
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    _ => return,
+                }
+            });
+        match spawned {
+            Ok(t) => Some(t),
+            Err(e) => {
+                warn!("cannot start the gauge thread, gauges stay at 0: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Returns after the unmount, once the kernel connection is gone. The
+    // session drops the TierFs before it returns.
+    let served = session.run();
+    info!("unmounted, shutting down");
+
+    drop(stats_stop);
+    if let Some(t) = stats {
+        let _ = t.join();
+    }
+    tier.shutdown();
+    if !pin_done.wait(PIN_WAIT) {
+        warn!("pin thread still busy after {PIN_WAIT:?}, exiting anyway");
+    }
+    if let Err(e) = meta.flush() {
+        warn!("flushing access times failed: {e}");
+    }
+    info!("shutdown complete");
+    served.map_err(|e| Error::Other(format!("FUSE session: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Writes a config with stores in `dir` and returns its path.
+    fn fsck_config(dir: &Path) -> PathBuf {
+        for d in ["l1", "l2"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let cfg = dir.join("config.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "mountpoint = \"{d}/mnt\"\ndb = \"{d}/meta.sqlite\"\n\
+                 [l1]\npath = \"{d}/l1\"\nmin_free = 0\ntarget_free = 0\n\
+                 [l2]\npath = \"{d}/l2\"\n",
+                d = dir.display()
+            ),
+        )
+        .unwrap();
+        cfg
+    }
+
+    #[test]
+    fn fsck_does_not_change_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = fsck_config(dir.path());
+        let db = dir.path().join("meta.sqlite");
+        drop(SqliteMeta::open(&db, tierfs_core::Policy::Tiered).unwrap());
+        let bytes = std::fs::read(&db).unwrap();
+        let mtime = std::fs::metadata(&db).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(run_fsck(&cfg).unwrap(), "fresh store is clean");
+        assert_eq!(std::fs::read(&db).unwrap(), bytes);
+        assert_eq!(std::fs::metadata(&db).unwrap().modified().unwrap(), mtime);
+    }
+
+    #[test]
+    fn fsck_fails_on_a_missing_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = fsck_config(dir.path());
+        assert!(run_fsck(&cfg).is_err());
+        assert!(!dir.path().join("meta.sqlite").exists());
+    }
+
+    #[test]
+    fn second_instance_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.sqlite");
+        let first = lock_instance(&db).unwrap();
+        assert!(dir.path().join("meta.sqlite.lock").exists());
+        match lock_instance(&db) {
+            Err(Error::Other(m)) => assert!(m.contains("another tierfs instance"), "{m}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        // The mount refuses before it touches the stores or the database.
+        let cfg = fsck_config(dir.path());
+        match run_mount(&cfg) {
+            Err(Error::Other(m)) => assert!(m.contains("another tierfs instance"), "{m}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(!db.exists());
+        // fsck does not take the lock.
+        drop(SqliteMeta::open(&db, tierfs_core::Policy::Tiered).unwrap());
+        assert!(run_fsck(&cfg).unwrap());
+        drop(first);
+        drop(lock_instance(&db).unwrap());
+    }
+
+    #[test]
+    fn example_config_parses() {
+        let text = include_str!("../../../examples/tierfs.toml");
+        let cfg: Config = text.parse().expect("examples/tierfs.toml");
+        assert!(cfg.l2.is_some());
+        assert!(cfg.metrics_listen.is_some());
+    }
+
+    #[test]
+    fn restored_blobs_get_the_rule_of_their_path() {
+        use tierfs_core::{FileKind, LayerUpdate, NewNode, Policy};
+        let dir = tempfile::tempdir().unwrap();
+        let mut text = std::fs::read_to_string(fsck_config(dir.path())).unwrap();
+        text.push_str("[[rule]]\npath = \"/bulk\"\npolicy = \"tiered\"\nname = \"bulk\"\n");
+        let cfg: Arc<Config> = Arc::new(text.parse().unwrap());
+        let m = new_metrics(&cfg);
+        let meta = SqliteMeta::open_in_memory(Policy::Tiered).unwrap();
+        let node = |kind| NewNode {
+            kind,
+            perm: 0o644,
+            uid: 0,
+            gid: 0,
+            symlink_target: None,
+        };
+        let d = meta
+            .create(
+                ROOT_INO,
+                "bulk".as_ref(),
+                &node(FileKind::Dir),
+                Policy::Tiered,
+            )
+            .unwrap();
+        let f = meta
+            .create(d.ino, "a".as_ref(), &node(FileKind::File), Policy::Tiered)
+            .unwrap();
+        let id = meta.blob_of(f.ino).unwrap();
+        meta.record_write(id, 5, std::time::SystemTime::now())
+            .unwrap();
+        meta.update_layers(
+            id,
+            LayerUpdate {
+                in_l1: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let l1 = LocalDirStore::new(dir.path().join("l1")).unwrap();
+        let file = l1.create(id).unwrap();
+        file.write_at(b"hello", 0).unwrap();
+        file.sync().unwrap();
+        drop(file);
+        l1.commit(id).unwrap();
+        restore_l1_metrics(&meta, &l1, &m);
+        m.update_resident_gauges();
+        let text = m.encode().unwrap();
+        assert!(
+            text.lines()
+                .any(|l| l == "tierfs_l1_resident_bytes{rule=\"bulk\"} 5"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn parses_commands() {
+        assert!(
+            matches!(parse_args(&args(&[])), Ok(Command::Mount(p)) if p == Path::new(DEFAULT_CONFIG))
+        );
+        assert!(
+            matches!(parse_args(&args(&["--config", "/x"])), Ok(Command::Mount(p)) if p == Path::new("/x"))
+        );
+        assert!(
+            matches!(parse_args(&args(&["fsck", "--config=/y"])), Ok(Command::Fsck(p)) if p == Path::new("/y"))
+        );
+        assert!(
+            matches!(parse_args(&args(&["-c", "/z", "fsck"])), Ok(Command::Fsck(p)) if p == Path::new("/z"))
+        );
+        assert!(matches!(parse_args(&args(&["--help"])), Ok(Command::Help)));
+        assert!(parse_args(&args(&["--config"])).is_err());
+        assert!(parse_args(&args(&["fsck", "fsck"])).is_err());
+        assert!(parse_args(&args(&["bogus"])).is_err());
+    }
+}

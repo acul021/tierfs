@@ -1,0 +1,12 @@
+[package]
+name = "tierfs-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tierfs-core.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,23 @@
+[package]
+name = "tierfs-fuse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Implements the Engine trait for tierfs_tier::Tier.
+real-tier = ["dep:tierfs-tier"]
+
+[dependencies]
+tierfs-core.workspace = true
+tierfs-metrics.workspace = true
+tierfs-tier = { workspace = true, optional = true }
+fuser = { version = "0.19", default-features = false }
+libc.workspace = true
+log = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
+# For the tests against the real engine (src/real_tests.rs, real-tier only).
+tierfs-meta.workspace = true
+tierfs-store.workspace = true

@@ -1,0 +1,26 @@
+[package]
+name = "tierfs-bin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tierfs"
+path = "src/main.rs"
+
+[dependencies]
+tierfs-core.workspace = true
+tierfs-crypt.workspace = true
+tierfs-store.workspace = true
+tierfs-meta.workspace = true
+tierfs-config.workspace = true
+tierfs-tier.workspace = true
+tierfs-fuse = { workspace = true, features = ["real-tier"] }
+tierfs-metrics.workspace = true
+fuser = { version = "0.19", default-features = false }
+libc.workspace = true
+log = "0.4"
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+
+[dev-dependencies]
+tempfile = "3"

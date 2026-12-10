@@ -1,0 +1,2800 @@
+//! The tier engine between the FUSE layer and the blob stores.
+//!
+//! [`Tier`] decides which layer serves a read, keeps writes in L1, uploads
+//! quiet dirty blobs from L1 to L2, fetches evicted blobs back into L1, and
+//! evicts clean L1 copies when the L1 filesystem runs low on space. It only
+//! talks to the traits of `tierfs-core`.
+//!
+//! Threads: `start` spawns `upload_workers` upload threads, `fetch_workers`
+//! fetch threads and one eviction thread (none of them without L2). The
+//! worker threads hold an `Arc<Tier>`, so call `shutdown` before dropping the
+//! engine. After `shutdown`, fetches (also foreground ones) fail, so unmount
+//! first.
+//!
+//! Claims: a fetch, an upload, an eviction, the creation of an empty L1 blob
+//! and a delete of the same blob never run at the same time (the `busy` map).
+//! A delete cancels the claim holder first: a copy checks its cancel flag
+//! (and the shutdown flag) before every 1 MiB chunk and then gives up with
+//! `NotFound` and aborts its temporary blob.
+//!
+//! # Fetches and the shared temporary blob
+//!
+//! A fetch of a blob from L2 into L1 is an object of its own (`Fetch`) that
+//! owns the blob's claim from its start to its end, not a thread. It holds
+//! the L1 temporary blob and a fetched-ranges record with one bit per 64 KiB
+//! chunk (`FETCH_CHUNK`, the chunk size of the encrypted store). A read of a
+//! handle whose blob is not in L1 starts the fetch if there is none (it
+//! claims the blob and creates the temporary blob) and reads through it: it
+//! copies the chunks of its range that are missing from L2 into the
+//! temporary blob, waits for chunks another thread is copying, and serves
+//! the range from the temporary blob. A fetch worker (or `ensure_l1`, which
+//! joins a fetch in progress) runs the sequential pass, which skips present
+//! chunks and waits for in-flight ones at the end. A chunk is copied by one
+//! thread only, so every byte crosses L2 once, and concurrent readers share
+//! one temporary blob and one fetch.
+//!
+//! - Commit: only when every chunk is present and no reader is inside the
+//!   fetch. Then `in_l1 = true`, `fetch_gen` is bumped, and L2 handles
+//!   switch to L1. A reader that meets a fetch in its commit waits for it.
+//! - Cancel and failure: a delete cancels the claim like any other; a fetch
+//!   that no thread runs yet is discarded by the deleting thread itself,
+//!   and one that a thread runs stops at its next window. Shutdown discards
+//!   the idle fetches after joining the workers. A failing copy (L2 read or
+//!   L1 write) ends the fetch, also when a reader's L1 write fails: then
+//!   every later read would pay L2 twice (once for the chunk, once for the
+//!   direct read). In every case the temporary blob is aborted together
+//!   with its range record, once no reader is inside. A reader whose own
+//!   copy fails reads L2 directly instead. A reader's failed L2 read (or a
+//!   panic during its copy) only releases its chunks, and the sequential
+//!   pass copies them again. The
+//!   commit refuses a fetch with a missing chunk. `ensure_l1` that joined a
+//!   fetch which failed for another reason than a delete tries once more
+//!   with a fetch of its own.
+//! - Eviction never meets a fetch: the blob is not in L1 and the fetch holds
+//!   the claim.
+//! - Repair: a fetch does not start while a repair of the blob is pending.
+//! - Writes still call `ensure_l1` first, which waits for (or runs) the
+//!   fetch, so nothing writes into a temporary blob.
+//!
+//! Lock order for fetches: `busy` may be followed only by a fetch's `st`
+//! (`take_run` in `claim_cancel`); it is dropped before a fetch is
+//! discarded. A fetch's own `st` and `temp` mutexes are leaves. No state
+//! lock is held while reading through a fetch.
+//!
+//! Open handles are counted per blob id. Eviction skips blobs with any open
+//! handle and upload skips blobs with an open write handle. Both work
+//! optimistically: they change the layer flags, then check the counts again
+//! and undo the change if a handle registered in between (upload also undoes
+//! on any doubt, such as a failing check). An undo is retried with backoff
+//! until it succeeds; if shutdown comes first, it goes to the in-memory
+//! `repair` map, which fetch, open, upload and eviction apply first (and
+//! eviction skips a blob whose repair still fails). The counts lock is never
+//! held across a metadata call.
+//!
+//! Per-inode state lock: held while a handle checks `refs` and writes (so
+//! `share` cannot slip between the check and the write), while it opens its
+//! blob file (an L1 open, an L2 open, or creating an empty L1 blob), and
+//! while copy on write swaps the blob in metadata. It is not held during a
+//! fetch into L1, during the copy-on-write data copy, during reads, or
+//! during store deletes. While one writer of a state runs copy on write,
+//! other writers of that state wait on its condvar and then check again, so
+//! the blob is copied once.
+//!
+//! Lock order: `reserving` first (held by `reserve` across its eviction
+//! pass, so it comes before everything that pass takes); then `files`
+//! before state locks; two state locks only in `share`, in inode order; a
+//! state lock may be followed by `counts` or `busy`. `outstanding` is a
+//! leaf: nothing else is locked while it is held.
+//!
+//! # Reservations and the evictor
+//!
+//! `fallocate` does not allocate on L1. It records a reservation per blob in
+//! the metadata ([`Tier::reserve`]). The outstanding part of a reservation is
+//! the reserved byte count minus what the L1 file has physically allocated
+//! (`BlobStore::allocated`), never below 0. A reservation that is fully
+//! allocated is dropped, and so is the reservation of a blob that leaves L1
+//! (eviction). A truncation cuts the reservation down to the new length.
+//! Copy on write copies the reservation to the private copy; the old blob
+//! keeps it until it is fully allocated or deleted. Every change
+//! other than a new reservation is a compare and set
+//! (`MetaStore::set_reservation_if`), so it never undoes a concurrent
+//! enlargement. The total is recomputed lazily: at most every
+//! `RESERVATION_TTL`, and after a reserve or the release of a writer.
+//!
+//! `reserve` checks the effective free space: it fails with ENOSPC when
+//! `free - outstanding - request` would drop below `min_free`, even if the
+//! disk physically has room (also without L2).
+//!
+//! The evictor counts outstanding reservations as used space: it evicts
+//! while `free - outstanding < min_free`, until `free - outstanding >=
+//! target_free`. `statfs` in the FUSE layer reports free space minus
+//! [`Tier::outstanding_reservations`] too.
+//!
+//! This assumes that tierfs is the only allocator on the L1 filesystem. If
+//! other processes (the OS, containers, logs) write to it, they can take space
+//! that a reservation promised. A write into a reserved range can then fail
+//! with ENOSPC although `fallocate` succeeded, and eviction reacts late,
+//! because space taken by others only shows up in the next `space()` check.
+//! Put L1 on a dedicated filesystem; if that is not possible, set a large
+//! `min_free` and monitor `tierfs_l1_free_bytes`.
+//!
+//! # Metrics
+//!
+//! With [`Tier::with_metrics`], the engine reports reads (by layer, with
+//! coverage), fetches, uploads, evictions (with the idle time from the
+//! blob's `last_access`), L1 residency and deletions to a
+//! `tierfs_metrics::Metrics`. A read served from the temporary blob of a
+//! fetch counts as an L1 read. The `rule` label of a blob is resolved from
+//! `MetaStore::blob_paths` when its tracking entry starts (creation, fetch)
+//! and again before an upload or eviction is reported, so those count under
+//! the file's current location. It is never resolved per read. An eviction is reported once `in_l1 = false`
+//! sticks, even if the L1 delete fails and is retried later: from then on
+//! reads go to L2 and the coverage of the L1 copy is final. Only the space
+//! comes back late.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use log::{debug, error, info, warn};
+use tierfs_core::{
+    BlobFile, BlobId, BlobStore, Error, Ino, Layer, LayerUpdate, MetaStore, Released, Result,
+};
+use tierfs_metrics::{Metrics, RuleLabel};
+
+/// Buffer size for whole-blob copies (upload, fetch, copy on write).
+const COPY_BUF: usize = 1 << 20;
+/// How many upload candidates one upload pass asks for.
+const UPLOAD_BATCH: usize = 64;
+/// How many eviction candidates one eviction round asks for.
+const EVICT_BATCH: usize = 1024;
+/// A handle reports reads to `record_access` at most this often.
+const ACCESS_INTERVAL: Duration = Duration::from_secs(1);
+/// How long `shutdown` keeps retrying pending layer-flag repairs.
+const REPAIR_GRACE: Duration = Duration::from_secs(10);
+/// How often a write retries copy on write when the blob keeps changing.
+const COW_ATTEMPTS: usize = 8;
+/// How long a computed total of outstanding reservations is reused.
+const RESERVATION_TTL: Duration = Duration::from_secs(2);
+/// How many blobs `update_gauges` and the evictable-bytes check of
+/// `reserve` look at most.
+const GAUGE_DIRTY_LIMIT: usize = 100_000;
+
+/// Tuning of the tier engine. Sizes in bytes.
+#[derive(Clone, Debug)]
+pub struct TierConfig {
+    /// Evict when free space on the L1 filesystem drops below this.
+    pub min_free: u64,
+    /// Evict until this much is free.
+    pub target_free: u64,
+    /// A blob is uploaded once it was not written for this long.
+    pub upload_delay: Duration,
+    pub upload_workers: usize,
+    pub fetch_workers: usize,
+    pub evict_interval: Duration,
+}
+
+/// Number of open handles of one blob.
+#[derive(Default, Debug)]
+struct OpenCount {
+    handles: u32,
+    writers: u32,
+}
+
+#[derive(Default)]
+struct Counts {
+    open: HashMap<BlobId, OpenCount>,
+    /// Orphaned blobs that still had open handles when `delete_blobs` was
+    /// called. They are deleted when their last handle goes away.
+    pending_delete: HashSet<BlobId>,
+}
+
+/// Cached total of outstanding reservations.
+#[derive(Default)]
+struct Outstanding {
+    total: u64,
+    /// When `total` was computed. `None` forces a recompute.
+    at: Option<Instant>,
+    /// Bumped by every invalidation, so a recompute that overlapped one does
+    /// not store its stale result as fresh.
+    gen: u64,
+}
+
+#[derive(Default)]
+struct FetchQueue {
+    queue: VecDeque<BlobId>,
+    queued: HashSet<BlobId>,
+}
+
+/// State shared by all handles of one inode (or owned by a single handle
+/// opened by blob id). Guarded by its own mutex.
+struct FileState {
+    /// The blob currently backing the file. Changes on copy on write, on
+    /// `share` and on `refresh_ino`.
+    id: BlobId,
+    /// The open blob file. `None` until a handle needs it, and again after
+    /// the state was repointed to another blob.
+    file: Option<Arc<dyn BlobFile>>,
+    layer: Layer,
+    /// `file` is an L1 file opened for writing.
+    writable: bool,
+    /// Metadata already marks `id` dirty for the writers of this state, so a
+    /// data write may go to L1 without marking first. Reset when the last
+    /// writer leaves, because an upload may clean the blob after that.
+    dirty_marked: bool,
+    /// Bumped on every modification and blob change. Copy on write compares
+    /// it to detect writes that happened during its unlocked copy.
+    gen: u64,
+    /// A writer of this state runs copy on write; other writers wait on
+    /// `StateCell::cow_done` and then check again.
+    cow_running: bool,
+    /// `Tier::fetch_gen` when this state last checked whether its L2 blob
+    /// arrived in L1.
+    l2_seen_gen: u64,
+    /// Handles attached to this state, and how many of them write.
+    handles: u32,
+    writers: u32,
+}
+
+impl FileState {
+    fn new(id: BlobId) -> Self {
+        FileState {
+            id,
+            file: None,
+            layer: Layer::L1,
+            writable: false,
+            dirty_marked: false,
+            gen: 0,
+            cow_running: false,
+            l2_seen_gen: 0,
+            handles: 0,
+            writers: 0,
+        }
+    }
+
+    /// Forgets the open file, so the next handle access reopens it.
+    fn reset_file(&mut self) {
+        self.file = None;
+        self.layer = Layer::L1;
+        self.writable = false;
+        self.dirty_marked = false;
+        self.gen += 1;
+    }
+}
+
+/// A per-inode state with the condvar that writers wait on while another
+/// writer of the same state runs copy on write.
+struct StateCell {
+    st: Mutex<FileState>,
+    cow_done: Condvar,
+}
+
+impl StateCell {
+    fn new(id: BlobId) -> Arc<Self> {
+        Arc::new(StateCell {
+            st: Mutex::new(FileState::new(id)),
+            cow_done: Condvar::new(),
+        })
+    }
+}
+
+type SharedState = Arc<StateCell>;
+
+/// The tier engine. Create it with [`Tier::new`].
+pub struct Tier {
+    this: Weak<Tier>,
+    meta: Arc<dyn MetaStore>,
+    l1: Arc<dyn BlobStore>,
+    l2: Option<Arc<dyn BlobStore>>,
+    cfg: TierConfig,
+    counts: Mutex<Counts>,
+    /// Claimed blobs, each with a cancel flag for a delete to set, and the
+    /// fetch that owns the claim, if it is a fetch.
+    busy: Mutex<HashMap<BlobId, BusyEntry>>,
+    busy_cv: Condvar,
+    fetch: Mutex<FetchQueue>,
+    fetch_cv: Condvar,
+    /// Shared file states of inodes with open handles, with the number of
+    /// handles using each.
+    files: Mutex<HashMap<Ino, (SharedState, usize)>>,
+    /// Blobs whose L1 delete failed after eviction cleared `in_l1`. The next
+    /// eviction pass retries them.
+    evict_retry: Mutex<HashSet<BlobId>>,
+    /// Layer flag fixes that could not be written before shutdown (the undo
+    /// of an optimistic flip). Applied before the blob is used again.
+    repair: Mutex<HashMap<BlobId, LayerUpdate>>,
+    /// Bumped after every completed fetch into L1. Lets handles reading
+    /// from L2 skip the metadata check until something was fetched.
+    fetch_gen: AtomicU64,
+    metrics: Option<Arc<Metrics>>,
+    outstanding: Mutex<Outstanding>,
+    /// Serializes `reserve`, so two reservations cannot both pass the space
+    /// check with the same free bytes.
+    reserving: Mutex<()>,
+    stop: AtomicBool,
+    sleep: Mutex<()>,
+    sleep_cv: Condvar,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+}
+
+/// Locks a mutex and ignores poisoning: a panic in another thread does not
+/// make the protected data unusable for this engine.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Called before every chunk of a copy. An error stops the copy.
+type Check<'a> = &'a dyn Fn() -> Result<()>;
+
+fn no_check() -> Result<()> {
+    Ok(())
+}
+
+/// Copies the first `len` bytes of `src` to `dst`.
+fn copy_blob(src: &dyn BlobFile, dst: &dyn BlobFile, len: u64, check: Check) -> Result<()> {
+    let mut buf = vec![0u8; COPY_BUF];
+    let mut off = 0u64;
+    while off < len {
+        check()?;
+        let want = usize::try_from((len - off).min(COPY_BUF as u64)).unwrap_or(COPY_BUF);
+        let n = src.read_at(&mut buf[..want], off)?;
+        if n == 0 {
+            return Err(Error::Corrupt(format!(
+                "blob ended at {off}, expected {len} bytes"
+            )));
+        }
+        dst.write_at(&buf[..n], off)?;
+        off += n as u64;
+    }
+    Ok(())
+}
+
+/// Copies a whole blob into a new temporary blob of `store` and commits it.
+/// Aborts the temporary blob on any failure. Returns the length.
+fn copy_into(src: &dyn BlobFile, store: &dyn BlobStore, id: BlobId, check: Check) -> Result<u64> {
+    let r = (|| {
+        let len = src.len()?;
+        let dst = store.create(id)?;
+        copy_blob(src, &*dst, len, check)?;
+        check()?;
+        dst.set_len(len)?;
+        dst.sync()?;
+        drop(dst);
+        store.commit(id)?;
+        Ok(len)
+    })();
+    if r.is_err() {
+        if let Err(e) = store.abort(id) {
+            warn!("tier: abort of temp blob {id} failed: {e}");
+        }
+    }
+    r
+}
+
+/// A fresh random blob id from the kernel's random source.
+fn random_blob_id() -> Result<BlobId> {
+    let mut buf = [0u8; 16];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        // SAFETY: the pointer and length describe the unfilled tail of `buf`.
+        let r = unsafe {
+            libc::getrandom(
+                buf[filled..].as_mut_ptr().cast::<libc::c_void>(),
+                buf.len() - filled,
+                0,
+            )
+        };
+        if r < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(Error::Io(e));
+        }
+        filled += r as usize;
+    }
+    Ok(BlobId(u128::from_le_bytes(buf)))
+}
+
+/// Granularity of the fetched-ranges record of a fetch: 64 KiB, the chunk
+/// size of the encrypted store (`tierfs_crypt::CHUNK_SIZE`). A read through
+/// an encrypting L2 store decrypts whole chunks anyway, so the whole chunk
+/// lands in the temporary blob and the next read in it is served from L1.
+const FETCH_CHUNK: u64 = 64 << 10;
+/// Chunks the sequential pass of a fetch claims and copies at a time
+/// (`COPY_BUF` bytes).
+const FETCH_WINDOW: u64 = COPY_BUF as u64 / FETCH_CHUNK;
+/// How long the end of a fetch waits for readers' chunks before it checks
+/// for cancellation again.
+const FETCH_WAIT: Duration = Duration::from_millis(100);
+
+/// A bit per chunk.
+struct ChunkBits(Vec<u64>);
+
+impl ChunkBits {
+    fn new(chunks: u64) -> Self {
+        ChunkBits(vec![0; chunks.div_ceil(64) as usize])
+    }
+    fn get(&self, c: u64) -> bool {
+        self.0[(c / 64) as usize] & (1 << (c % 64)) != 0
+    }
+    fn set(&mut self, c: u64, v: bool) {
+        let w = &mut self.0[(c / 64) as usize];
+        if v {
+            *w |= 1 << (c % 64);
+        } else {
+            *w &= !(1 << (c % 64));
+        }
+    }
+}
+
+/// Why a fetch ended without a committed copy. Kept on the fetch so every
+/// waiter gets the same answer.
+#[derive(Clone, Debug)]
+enum FetchErr {
+    /// Cancelled by a delete, or the blob disappeared.
+    NotFound,
+    Other(String),
+}
+
+impl FetchErr {
+    fn from_error(e: &Error) -> Self {
+        match e {
+            Error::NotFound => FetchErr::NotFound,
+            e => FetchErr::Other(e.to_string()),
+        }
+    }
+    fn to_error(&self) -> Error {
+        match self {
+            FetchErr::NotFound => Error::NotFound,
+            FetchErr::Other(m) => Error::Other(m.clone()),
+        }
+    }
+}
+
+enum FetchPhase {
+    /// Created (temporary blob exists), no thread runs the sequential pass
+    /// yet. Readers fill chunks.
+    Idle,
+    /// A thread runs the sequential pass. Readers fill chunks.
+    Running,
+    /// Ending: no reader starts new work. The runner waits for the readers
+    /// to leave, then commits or discards the temporary blob.
+    Ending,
+    Done(std::result::Result<(), FetchErr>),
+}
+
+/// The fetched-ranges record of a fetch and its bookkeeping.
+struct FetchState {
+    /// Chunks whose bytes are in the temporary blob.
+    present: ChunkBits,
+    /// Chunks some thread is copying from L2 right now.
+    inflight: ChunkBits,
+    /// Chunks not present yet.
+    missing: u64,
+    /// Readers inside `Fetch::read`. The temporary blob is committed or
+    /// discarded only when there is none.
+    readers: u32,
+    phase: FetchPhase,
+    /// Set when a reader could not write to the temporary blob: the fetch
+    /// must end with this error.
+    failed: Option<FetchErr>,
+}
+
+impl FetchState {
+    /// Marks the chunks in `first..=last` that are neither present nor in
+    /// flight as in flight and returns them as runs `start..end`.
+    fn claim_missing(&mut self, first: u64, last: u64) -> Vec<(u64, u64)> {
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for c in first..=last {
+            if self.present.get(c) || self.inflight.get(c) {
+                continue;
+            }
+            self.inflight.set(c, true);
+            match runs.last_mut() {
+                Some((_, end)) if *end == c => *end = c + 1,
+                _ => runs.push((c, c + 1)),
+            }
+        }
+        runs
+    }
+
+    fn land(&mut self, runs: &[(u64, u64)], ok: bool) {
+        for &(a, b) in runs {
+            for c in a..b {
+                self.inflight.set(c, false);
+                if ok && !self.present.get(c) {
+                    self.present.set(c, true);
+                    self.missing -= 1;
+                }
+            }
+        }
+    }
+
+    fn all_present(&self, first: u64, last: u64) -> bool {
+        (first..=last).all(|c| self.present.get(c))
+    }
+
+    fn open(&self) -> bool {
+        self.failed.is_none() && matches!(self.phase, FetchPhase::Idle | FetchPhase::Running)
+    }
+}
+
+/// A fetch of one blob from L2 into an L1 temporary blob. It owns the blob's
+/// claim from its creation until it is committed or discarded.
+///
+/// Readers of the blob share it: a read copies the chunks it needs from L2
+/// into the temporary blob (unless they are present) and serves the range
+/// from there. The sequential pass skips present chunks, and nobody copies a
+/// chunk another thread is copying, so every byte crosses L2 once.
+struct Fetch {
+    id: BlobId,
+    size: u64,
+    chunks: u64,
+    src: Box<dyn BlobFile>,
+    /// The L1 temporary blob. Taken out to commit or discard it, once no
+    /// reader is left.
+    temp: Mutex<Option<Arc<dyn BlobFile>>>,
+    /// The cancel flag of the claim this fetch owns.
+    cancel: Arc<AtomicBool>,
+    st: Mutex<FetchState>,
+    cv: Condvar,
+}
+
+/// Counts a reader in `FetchState::readers` until dropped.
+struct FetchReader<'a>(&'a Fetch);
+
+impl Drop for FetchReader<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.st).readers -= 1;
+        self.0.cv.notify_all();
+    }
+}
+
+impl Fetch {
+    fn new(
+        id: BlobId,
+        src: Box<dyn BlobFile>,
+        size: u64,
+        temp: Box<dyn BlobFile>,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
+        let chunks = size.div_ceil(FETCH_CHUNK);
+        Fetch {
+            id,
+            size,
+            chunks,
+            src,
+            temp: Mutex::new(Some(Arc::from(temp))),
+            cancel,
+            st: Mutex::new(FetchState {
+                present: ChunkBits::new(chunks),
+                inflight: ChunkBits::new(chunks),
+                missing: chunks,
+                readers: 0,
+                phase: FetchPhase::Idle,
+                failed: None,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Fails with `NotFound` once a delete cancelled the claim, with
+    /// `Other` on shutdown (like `Claim::check`), and with the reader's
+    /// error once a reader failed to write to the temporary blob.
+    fn check(&self, tier: &Tier) -> Result<()> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(Error::NotFound);
+        }
+        if tier.stopping() {
+            return Err(Error::Other("interrupted by shutdown".into()));
+        }
+        if let Some(e) = &lock(&self.st).failed {
+            return Err(e.to_error());
+        }
+        Ok(())
+    }
+
+    /// The error a reader recorded, if any.
+    fn failed(&self) -> Option<FetchErr> {
+        lock(&self.st).failed.clone()
+    }
+
+    /// Takes the job of running this fetch (Idle to Running). False if
+    /// another thread has it or the fetch ended.
+    fn take_run(&self) -> bool {
+        let mut st = lock(&self.st);
+        if matches!(st.phase, FetchPhase::Idle) {
+            st.phase = FetchPhase::Running;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Waits until the fetch is done and returns its result.
+    fn wait_done(&self) -> Result<()> {
+        let mut st = lock(&self.st);
+        loop {
+            if let FetchPhase::Done(r) = &st.phase {
+                return r.clone().map_err(|e| e.to_error());
+            }
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn temp(&self) -> Option<Arc<dyn BlobFile>> {
+        lock(&self.temp).clone()
+    }
+
+    /// Byte range of the chunks `a..b`.
+    fn byte_range(&self, a: u64, b: u64) -> (u64, u64) {
+        (a * FETCH_CHUNK, (b * FETCH_CHUNK).min(self.size))
+    }
+
+    /// Copies the chunk runs (claimed in flight by the caller) from L2 into
+    /// the temporary blob, at most `COPY_BUF` bytes per read. Returns the
+    /// bytes copied. An error says whether the L1 side failed.
+    fn fill(&self, runs: &[(u64, u64)]) -> std::result::Result<u64, (Error, bool)> {
+        let temp = self
+            .temp()
+            .ok_or_else(|| (Error::Other("fetch already ended".into()), false))?;
+        let mut buf = Vec::new();
+        let mut copied = 0;
+        for &(a, b) in runs {
+            let (mut off, end) = self.byte_range(a, b);
+            while off < end {
+                let n = (end - off).min(COPY_BUF as u64) as usize;
+                buf.resize(n, 0);
+                read_full(&*self.src, &mut buf, off).map_err(|e| (e, false))?;
+                temp.write_at(&buf, off).map_err(|e| (e, true))?;
+                off += n as u64;
+                copied += n as u64;
+            }
+        }
+        Ok(copied)
+    }
+
+    /// Copies the claimed runs and records the outcome. The runs leave the
+    /// in-flight set in every case, also when the copy panics. A reader
+    /// (`reader = true`) whose L1 write fails marks the whole fetch failed.
+    fn fill_and_land(&self, runs: &[(u64, u64)], reader: bool) -> Result<u64> {
+        let mut landing = Landing {
+            fetch: self,
+            runs,
+            ok: false,
+        };
+        match self.fill(runs) {
+            Ok(n) => {
+                landing.ok = true;
+                drop(landing);
+                Ok(n)
+            }
+            Err((e, l1)) => {
+                drop(landing);
+                if reader && l1 {
+                    let mut st = lock(&self.st);
+                    if st.failed.is_none() {
+                        st.failed = Some(FetchErr::Other(format!(
+                            "write to the temporary blob failed: {e}"
+                        )));
+                    }
+                    drop(st);
+                    self.cv.notify_all();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Reads up to `buf.len()` bytes at `off` through the fetch: copies the
+    /// missing chunks of the range from L2 into the temporary blob (waiting
+    /// for chunks another thread is copying), then reads the range from the
+    /// temporary blob. Returns the byte count and whether this call read
+    /// from L2, or `None` if the fetch is ending or ended (the caller then
+    /// checks L1 again or reads L2 directly).
+    fn read(&self, buf: &mut [u8], off: u64) -> Result<Option<(usize, bool)>> {
+        if off >= self.size || buf.is_empty() {
+            return Ok(Some((0, false)));
+        }
+        let end = off.saturating_add(buf.len() as u64).min(self.size);
+        let (first, last) = (off / FETCH_CHUNK, (end - 1) / FETCH_CHUNK);
+        let mut st = lock(&self.st);
+        if !st.open() {
+            return Ok(None);
+        }
+        st.readers += 1;
+        drop(st);
+        let _reader = FetchReader(self);
+        let mut from_l2 = false;
+        loop {
+            let mut st = lock(&self.st);
+            if !st.open() {
+                return Ok(None);
+            }
+            let runs = st.claim_missing(first, last);
+            if runs.is_empty() {
+                if st.all_present(first, last) {
+                    break;
+                }
+                // Another thread copies the rest right now.
+                drop(self.cv.wait(st).unwrap_or_else(|e| e.into_inner()));
+                continue;
+            }
+            drop(st);
+            self.fill_and_land(&runs, true)?;
+            from_l2 = true;
+        }
+        let temp = self
+            .temp()
+            .ok_or_else(|| Error::Other("fetch already ended".into()))?;
+        let want = (end - off) as usize;
+        read_full(&*temp, &mut buf[..want], off)?;
+        Ok(Some((want, from_l2)))
+    }
+}
+
+/// Takes chunk runs out of the in-flight set when dropped, as present if
+/// `ok`, and wakes the waiters.
+struct Landing<'a> {
+    fetch: &'a Fetch,
+    runs: &'a [(u64, u64)],
+    ok: bool,
+}
+
+impl Drop for Landing<'_> {
+    fn drop(&mut self) {
+        lock(&self.fetch.st).land(self.runs, self.ok);
+        self.fetch.cv.notify_all();
+    }
+}
+
+/// Reads exactly `buf.len()` bytes at `off`.
+fn read_full(f: &dyn BlobFile, buf: &mut [u8], off: u64) -> Result<()> {
+    let mut done = 0;
+    while done < buf.len() {
+        let n = f.read_at(&mut buf[done..], off + done as u64)?;
+        if n == 0 {
+            return Err(Error::Corrupt(format!(
+                "blob ended at {}, expected {} more bytes",
+                off + done as u64,
+                buf.len() - done
+            )));
+        }
+        done += n;
+    }
+    Ok(())
+}
+
+/// An entry of the `busy` map.
+struct BusyEntry {
+    cancel: Arc<AtomicBool>,
+    /// Set while a fetch owns the claim (after its temporary blob exists).
+    fetch: Option<Arc<Fetch>>,
+    /// The claim holder is setting up a fetch: readers wait for it instead
+    /// of reading L2 directly.
+    starting: bool,
+}
+
+/// What `Tier::fetch_or_start` found.
+enum Started {
+    Fetch(Arc<Fetch>),
+    /// L1 has the blob.
+    InL1,
+    /// Another job (not a fetch) holds the claim.
+    Busy,
+}
+
+/// A claim on one blob in the `busy` map. Released when dropped.
+struct Claim<'a> {
+    tier: &'a Tier,
+    id: BlobId,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Claim<'_> {
+    /// Fails with `NotFound` once a delete cancelled this claim, and with
+    /// `Other` on shutdown.
+    fn check(&self) -> Result<()> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(Error::NotFound);
+        }
+        if self.tier.stopping() {
+            return Err(Error::Other("interrupted by shutdown".into()));
+        }
+        Ok(())
+    }
+}
+
+impl Claim<'_> {
+    /// Gives up ownership without releasing the claim: a fetch takes it
+    /// over and releases it in `Tier::end_fetch`.
+    fn detach(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.tier.release_claim(self.id, &self.cancel);
+    }
+}
+
+impl Tier {
+    pub fn new(
+        meta: Arc<dyn MetaStore>,
+        l1: Arc<dyn BlobStore>,
+        l2: Option<Arc<dyn BlobStore>>,
+        cfg: TierConfig,
+    ) -> Arc<Self> {
+        Self::with_metrics(meta, l1, l2, cfg, None)
+    }
+
+    /// Like [`Tier::new`], reporting to `metrics` if given.
+    pub fn with_metrics(
+        meta: Arc<dyn MetaStore>,
+        l1: Arc<dyn BlobStore>,
+        l2: Option<Arc<dyn BlobStore>>,
+        cfg: TierConfig,
+        metrics: Option<Arc<Metrics>>,
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|this| Tier {
+            this: this.clone(),
+            meta,
+            l1,
+            l2,
+            cfg,
+            counts: Mutex::new(Counts::default()),
+            busy: Mutex::new(HashMap::new()),
+            busy_cv: Condvar::new(),
+            fetch: Mutex::new(FetchQueue::default()),
+            fetch_cv: Condvar::new(),
+            files: Mutex::new(HashMap::new()),
+            evict_retry: Mutex::new(HashSet::new()),
+            repair: Mutex::new(HashMap::new()),
+            fetch_gen: AtomicU64::new(0),
+            metrics,
+            outstanding: Mutex::new(Outstanding::default()),
+            reserving: Mutex::new(()),
+            stop: AtomicBool::new(false),
+            sleep: Mutex::new(()),
+            sleep_cv: Condvar::new(),
+            workers: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Spawns the worker threads. Without L2 there is nothing to upload,
+    /// fetch or evict, so no thread is started.
+    pub fn start(self: &Arc<Self>) -> Result<()> {
+        let mut workers = lock(&self.workers);
+        if !workers.is_empty() {
+            return Err(Error::Invalid("tier engine already started".into()));
+        }
+        self.stop.store(false, Ordering::SeqCst);
+        if self.l2.is_none() {
+            info!("tier: no L2 configured, no worker threads");
+            return Ok(());
+        }
+        let mut spawn = |name: String, f: fn(&Tier)| -> Result<()> {
+            let tier = Arc::clone(self);
+            let h = std::thread::Builder::new()
+                .name(name)
+                .spawn(move || f(&tier))?;
+            workers.push(h);
+            Ok(())
+        };
+        for i in 0..self.cfg.upload_workers {
+            spawn(format!("tier-upload-{i}"), Tier::upload_loop)?;
+        }
+        for i in 0..self.cfg.fetch_workers {
+            spawn(format!("tier-fetch-{i}"), Tier::fetch_loop)?;
+        }
+        spawn("tier-evict".into(), Tier::evict_loop)?;
+        info!(
+            "tier: started {} upload, {} fetch and 1 eviction thread",
+            self.cfg.upload_workers, self.cfg.fetch_workers
+        );
+        Ok(())
+    }
+
+    /// Stops the worker threads and waits for them. A copy in progress gives
+    /// up at its next 1 MiB chunk and its temporary blob is aborted.
+    ///
+    /// Then it keeps retrying pending layer-flag repairs (see `repair`) for
+    /// up to 10 s. A repair still pending after that is lost with the
+    /// process: each one is logged at error level with a hint to run
+    /// `tierfs fsck`, which compares the stores with the metadata.
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        {
+            let _g = lock(&self.sleep);
+            self.sleep_cv.notify_all();
+        }
+        {
+            let _g = lock(&self.fetch);
+            self.fetch_cv.notify_all();
+        }
+        let handles: Vec<_> = lock(&self.workers).drain(..).collect();
+        for h in handles {
+            let name = h.thread().name().unwrap_or("?").to_string();
+            if h.join().is_err() {
+                error!("tier: worker {name} panicked");
+            }
+        }
+        info!("tier: workers stopped");
+        self.abandon_idle_fetches();
+        self.finish_repairs(REPAIR_GRACE);
+    }
+
+    /// Retries pending repairs until none is left or `grace` has passed, then
+    /// logs the abandoned ones.
+    fn finish_repairs(&self, grace: Duration) {
+        let deadline = Instant::now() + grace;
+        let mut delay = Duration::from_millis(10);
+        loop {
+            self.repair_all();
+            if lock(&self.repair).is_empty() {
+                return;
+            }
+            if Instant::now() + delay > deadline {
+                break;
+            }
+            std::thread::sleep(delay);
+            delay = (delay * 2).min(Duration::from_secs(1));
+        }
+        for (id, update) in lock(&self.repair).iter() {
+            error!(
+                "tier: abandoned layer flag repair of blob {id} ({update:?}): \
+                 metadata may be wrong, run tierfs fsck"
+            );
+        }
+    }
+
+    /// Opens a blob by id. Prefer [`Tier::open_ino`]: a handle opened by blob
+    /// id cannot do copy on write, so its write to a shared blob (refs > 1)
+    /// fails with `Error::Unsupported`.
+    pub fn open(&self, id: BlobId, write: bool) -> Result<Handle> {
+        let state = StateCell::new(id);
+        self.attach(state, None, write)
+    }
+
+    /// Opens the blob of inode `ino`. Handles of the same inode share one
+    /// state, so after a copy on write, `share` or `refresh_ino` all of them
+    /// follow the new blob.
+    pub fn open_ino(&self, ino: Ino, write: bool) -> Result<Handle> {
+        let state = {
+            let mut files = lock(&self.files);
+            match files.get_mut(&ino) {
+                Some((state, users)) => {
+                    *users += 1;
+                    Arc::clone(state)
+                }
+                None => {
+                    let id = self.meta.blob_of(ino)?;
+                    let state = StateCell::new(id);
+                    files.insert(ino, (Arc::clone(&state), 1));
+                    state
+                }
+            }
+        };
+        self.attach(state, Some(ino), write)
+    }
+
+    /// Whole-file copy: points `dst` at the blob of `src` with
+    /// `MetaStore::share_blob` and repoints the open handles of `dst`.
+    ///
+    /// Holds the per-inode state locks of `src` and `dst` (in inode order)
+    /// around the metadata change, so a write through `src` either completes
+    /// before the share or does its `refs` check after it and copies on
+    /// write. Open handles of `dst` move to the shared blob like in
+    /// `refresh_ino`. Returns the `Released` of `share_blob`: the caller
+    /// passes `orphaned` to `delete_blobs` (this method deletes nothing).
+    pub fn share(&self, src: Ino, dst: Ino) -> Result<Released> {
+        let delete = {
+            // Holding `files` keeps a concurrent `open_ino` from attaching
+            // with a blob id read before the change.
+            let files = lock(&self.files);
+            let mut inos = vec![src, dst];
+            inos.sort_unstable();
+            inos.dedup();
+            let states: Vec<(Ino, SharedState)> = inos
+                .iter()
+                .filter_map(|ino| files.get(ino).map(|(s, _)| (*ino, Arc::clone(s))))
+                .collect();
+            let mut guards: Vec<(Ino, MutexGuard<'_, FileState>)> =
+                states.iter().map(|(ino, s)| (*ino, lock(&s.st))).collect();
+            let dst_state = guards.iter_mut().find(|(ino, _)| *ino == dst);
+            // Read the shared blob first: once share_blob succeeded, nothing
+            // may fail, or the caller would never see `released` and the old
+            // blob of dst would leak. Under the src lock, src keeps its blob.
+            let new = match dst_state {
+                Some(_) => Some(self.meta.blob_of(src)?),
+                None => None,
+            };
+            let released = self.meta.share_blob(src, dst)?;
+            let mut delete = None;
+            if let (Some((_, st)), Some(new)) = (dst_state, new) {
+                delete = self.repoint(st, dst, new);
+            }
+            drop(guards);
+            drop(files);
+            (released, delete)
+        };
+        let (released, delete) = delete;
+        if let Some(old) = delete {
+            self.delete_now(old);
+        }
+        Ok(released)
+    }
+
+    /// Re-reads `blob_of(ino)` and repoints the open handles of `ino` to it.
+    /// For namespace changes that bypass [`Tier::share`]. No-op if `ino` has
+    /// no open handle or still has the same blob.
+    ///
+    /// The open-handle counts move from the old blob to the new one. If the
+    /// old blob was orphaned and handed to `delete_blobs` already, it is
+    /// deleted now that no handle uses it. The handles reopen the new blob on
+    /// their next access (a writer fetches it into L1 first). A write to the
+    /// new blob, if it is shared, does copy on write.
+    pub fn refresh_ino(&self, ino: Ino) -> Result<()> {
+        let state = match lock(&self.files).get(&ino) {
+            Some((s, _)) => Arc::clone(s),
+            None => return Ok(()),
+        };
+        let delete = {
+            let mut st = lock(&state.st);
+            // Read under the state lock, so a concurrent copy on write of
+            // this inode cannot be undone by a stale value.
+            let new = self.meta.blob_of(ino)?;
+            self.repoint(&mut st, ino, new)
+        };
+        if let Some(old) = delete {
+            self.delete_now(old);
+        }
+        Ok(())
+    }
+
+    /// Deletes orphaned blobs from L1 and L2. Best effort: errors are logged.
+    /// A blob with open handles is deleted when its last handle is dropped.
+    /// An upload or fetch of the blob in progress is cancelled first.
+    pub fn delete_blobs(&self, ids: &[BlobId]) {
+        for &id in ids {
+            {
+                let mut c = lock(&self.counts);
+                if c.open.contains_key(&id) {
+                    debug!("tier: blob {id} still open, deleting it on release");
+                    c.pending_delete.insert(id);
+                    continue;
+                }
+            }
+            self.delete_now(id);
+        }
+    }
+
+    /// Fetches the whole blob into L1 and blocks until it is there. Returns
+    /// at once if L1 has it. `Error::NotFound` without L2, or if the blob is
+    /// deleted meanwhile. Fails after `shutdown`.
+    ///
+    /// If readers started a fetch of the blob already, this joins it: it
+    /// runs the fetch's sequential pass if no thread does yet (skipping the
+    /// chunks the readers copied), or waits for it to end.
+    pub fn ensure_l1(&self, id: BlobId) -> Result<()> {
+        if !self.repair_one(id) {
+            // A pending in_l1 = true repair means L1 may hold newer data than
+            // L2: a fetch would overwrite it.
+            return Err(Error::Other(format!(
+                "layer flags of blob {id} need repair"
+            )));
+        }
+        if self.meta.blob(id)?.in_l1 {
+            return Ok(());
+        }
+        if self.l2.is_none() {
+            return Err(Error::NotFound);
+        }
+        let mut retried = false;
+        loop {
+            let (r, joined) = match self.fetch_or_start(id, true)? {
+                // Ours, but a reader's failure counts as someone else's.
+                Started::Fetch(f) if f.take_run() => {
+                    let r = self.run_fetch(&f);
+                    (r, f.failed().is_some())
+                }
+                Started::Fetch(f) => (f.wait_done(), true),
+                Started::InL1 => (Ok(()), false),
+                Started::Busy => (Err(Error::Other(format!("blob {id} stayed busy"))), false),
+            };
+            match r {
+                // A fetch another thread ran, or one a reader failed (an L1
+                // write error), failed for reasons not our own: try once
+                // more with a fresh fetch. A delete (NotFound) is final.
+                Err(e)
+                    if joined && !retried && !matches!(e, Error::NotFound) && !self.stopping() =>
+                {
+                    debug!("tier: fetch of {id} failed ({e}), trying once more");
+                    retried = true;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// The metrics this engine reports to, if any.
+    pub fn metrics(&self) -> Option<&Arc<Metrics>> {
+        self.metrics.as_ref()
+    }
+
+    /// Reserves `bytes` bytes of L1 space for blob `id` (a `fallocate` of
+    /// its first `bytes` bytes). Nothing is allocated on disk; see the crate
+    /// docs on reservations. A smaller reservation than the blob already has
+    /// is a no-op. Returns the reservation the blob had before, for
+    /// [`Tier::restore_reservation`].
+    ///
+    /// The check is against the effective free space, so this fails with
+    /// `Error::NoSpace` when `free - outstanding - request` would drop below
+    /// `min_free`, even if the disk physically has room (also without L2).
+    ///
+    /// If the effective free space after the reservation would drop below
+    /// `min_free`, it fails with `Error::NoSpace` at once when even evicting
+    /// every eviction candidate would not help. Otherwise it runs an
+    /// eviction pass (to `target_free`) and checks again, failing with
+    /// `Error::NoSpace` if it still does not fit (a candidate can turn
+    /// unevictable meanwhile, e.g. by being opened).
+    pub fn reserve(&self, id: BlobId, bytes: u64) -> Result<u64> {
+        let _serial = lock(&self.reserving);
+        let old = self.reservation_of(id)?;
+        if bytes <= old {
+            return Ok(old);
+        }
+        let alloc = self.allocated_l1(id);
+        let new_out = bytes.saturating_sub(alloc);
+        if new_out == 0 {
+            // Already allocated: nothing to promise.
+            return Ok(old);
+        }
+        let extra = new_out - old.saturating_sub(alloc);
+        self.invalidate_outstanding();
+        if !self.fits(extra)? {
+            // Do not evict for a reservation that cannot fit anyway.
+            let best = self
+                .effective_free(0)?
+                .saturating_add(self.evictable_bytes()?);
+            if !best
+                .checked_sub(extra)
+                .is_some_and(|f| f >= self.cfg.min_free)
+            {
+                info!("tier: reservation of {bytes} bytes for blob {id} exceeds L1");
+                return Err(Error::NoSpace);
+            }
+            self.evict_to(self.cfg.min_free, self.cfg.target_free, extra)?;
+            if !self.fits(extra)? {
+                info!("tier: reservation of {bytes} bytes for blob {id} does not fit in L1");
+                return Err(Error::NoSpace);
+            }
+        }
+        self.meta.set_reservation(id, bytes)?;
+        self.invalidate_outstanding();
+        debug!("tier: reserved {bytes} bytes for blob {id}");
+        Ok(old)
+    }
+
+    /// Undoes a `reserve(id, reserved)` that returned `previous`, unless the
+    /// reservation changed since. Best effort: errors are logged.
+    pub fn restore_reservation(&self, id: BlobId, reserved: u64, previous: u64) {
+        match self.meta.set_reservation_if(id, reserved, previous) {
+            Ok(_) => self.invalidate_outstanding(),
+            Err(e) => warn!("tier: rolling back the reservation of blob {id} failed: {e}"),
+        }
+    }
+
+    /// The reservation of blob `id` (0 if none).
+    fn reservation_of(&self, id: BlobId) -> Result<u64> {
+        match self.meta.reservation(id) {
+            Err(Error::NotFound) => Ok(0),
+            r => r,
+        }
+    }
+
+    /// Copies the reservation of `old` to `new` after copy on write. The
+    /// old blob keeps it too (another inode may still use it); that
+    /// overcount goes away once the old blob is fully allocated, when the
+    /// lazy recompute drops its reservation. Best effort: errors are logged.
+    fn copy_reservation(&self, old: BlobId, new: BlobId) {
+        let r = match self.reservation_of(old) {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("tier: reading the reservation of blob {old} failed: {e}");
+                return;
+            }
+        };
+        if r == 0 {
+            return;
+        }
+        match self.meta.set_reservation(new, r) {
+            Ok(()) => self.invalidate_outstanding(),
+            Err(e) => warn!("tier: copying the reservation to blob {new} failed: {e}"),
+        }
+    }
+
+    /// Cuts the reservation of `id` down to `max` bytes (0 drops it), with
+    /// compare and set so a concurrent `reserve` is never undone. Best
+    /// effort: errors are logged.
+    fn clamp_reservation(&self, id: BlobId, max: u64) {
+        for _ in 0..4 {
+            let cur = match self.reservation_of(id) {
+                Ok(n) => n,
+                Err(e) => {
+                    warn!("tier: reading the reservation of blob {id} failed: {e}");
+                    return;
+                }
+            };
+            if cur <= max {
+                return;
+            }
+            match self.meta.set_reservation_if(id, cur, max) {
+                Ok(true) => {
+                    self.invalidate_outstanding();
+                    debug!("tier: reservation of blob {id} cut from {cur} to {max} bytes");
+                    return;
+                }
+                Ok(false) => continue,
+                Err(e) => {
+                    warn!("tier: cutting the reservation of blob {id} failed: {e}");
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Sum over all reservations of the bytes not yet allocated in L1.
+    /// Cached for up to `RESERVATION_TTL`. Reservations that are fully
+    /// allocated, or whose blob is not in L1, are dropped from the metadata
+    /// on the way (compare and set, so a reservation enlarged meanwhile
+    /// stays). On a metadata error the last known total is returned.
+    pub fn outstanding_reservations(&self) -> u64 {
+        let gen = {
+            let o = lock(&self.outstanding);
+            if o.at.is_some_and(|t| t.elapsed() < RESERVATION_TTL) {
+                return o.total;
+            }
+            o.gen
+        };
+        let list = match self.meta.reservations() {
+            Ok(l) => l,
+            Err(e) => {
+                warn!("tier: reading reservations failed: {e}");
+                return lock(&self.outstanding).total;
+            }
+        };
+        let mut total = 0u64;
+        for (id, reserved) in list {
+            let out = match self.l1.allocated(id) {
+                Ok(alloc) => reserved.saturating_sub(alloc),
+                // Not in L1 (evicted): nothing there to promise space to.
+                Err(Error::NotFound) => 0,
+                Err(e) => {
+                    warn!("tier: allocation of L1 blob {id} unknown: {e}");
+                    reserved
+                }
+            };
+            if out == 0 {
+                match self.meta.set_reservation_if(id, reserved, 0) {
+                    Ok(true) => debug!("tier: reservation of blob {id} dropped"),
+                    Ok(false) => {}
+                    Err(e) => warn!("tier: dropping reservation of blob {id} failed: {e}"),
+                }
+                continue;
+            }
+            total = total.saturating_add(out);
+        }
+        let mut o = lock(&self.outstanding);
+        if o.gen == gen {
+            o.total = total;
+            o.at = Some(Instant::now());
+        }
+        total
+    }
+
+    /// Bytes eviction could free now: eviction candidates without open
+    /// handles (at most `GAUGE_DIRTY_LIMIT` candidates are looked at).
+    fn evictable_bytes(&self) -> Result<u64> {
+        if self.l2.is_none() {
+            return Ok(0);
+        }
+        Ok(self
+            .meta
+            .eviction_candidates(GAUGE_DIRTY_LIMIT)?
+            .iter()
+            .filter(|c| self.open_count(c.id).handles == 0)
+            .map(|c| c.size)
+            .sum())
+    }
+
+    /// Makes the next `outstanding_reservations` recompute.
+    fn invalidate_outstanding(&self) {
+        let mut o = lock(&self.outstanding);
+        o.at = None;
+        o.gen += 1;
+    }
+
+    /// Bytes of blob `id` allocated in L1; 0 if L1 does not have it.
+    fn allocated_l1(&self, id: BlobId) -> u64 {
+        match self.l1.allocated(id) {
+            Ok(n) => n,
+            Err(Error::NotFound) => 0,
+            Err(e) => {
+                warn!("tier: allocation of L1 blob {id} unknown: {e}");
+                0
+            }
+        }
+    }
+
+    /// Number of open handles over all blobs.
+    pub fn open_handles(&self) -> u64 {
+        lock(&self.counts)
+            .open
+            .values()
+            .map(|c| u64::from(c.handles))
+            .sum()
+    }
+
+    /// Sets the gauges of the metrics (if any): L1 used bytes (by
+    /// metadata), L1 free bytes (raw, without subtracting reservations), the
+    /// number of L1 blobs (lists the L1 store), dirty blobs and bytes waiting
+    /// for upload (at most `GAUGE_DIRTY_LIMIT` blobs counted), and open
+    /// handles. Call it periodically; it costs a directory walk of L1.
+    pub fn update_gauges(&self) {
+        let Some(m) = &self.metrics else {
+            return;
+        };
+        match self.meta.l1_bytes() {
+            Ok(v) => m.set_l1_used_bytes(v),
+            Err(e) => warn!("tier: gauge l1_used_bytes: {e}"),
+        }
+        match self.l1.space() {
+            Ok(s) => m.set_l1_free_bytes(s.free),
+            Err(e) => warn!("tier: gauge l1_free_bytes: {e}"),
+        }
+        match self.l1.list() {
+            Ok(v) => m.set_l1_blobs(v.len() as u64),
+            Err(e) => warn!("tier: gauge l1_blobs: {e}"),
+        }
+        // Every dirty blob that waits for upload, however recent.
+        let all = SystemTime::now() + Duration::from_secs(100 * 365 * 24 * 3600);
+        match self.meta.upload_candidates(all, GAUGE_DIRTY_LIMIT) {
+            Ok(v) => {
+                m.set_dirty_blobs(v.len() as u64);
+                m.set_dirty_bytes(v.iter().map(|b| b.size).sum());
+            }
+            Err(e) => warn!("tier: gauges dirty_*: {e}"),
+        }
+        m.set_open_handles(self.open_handles());
+        m.update_resident_gauges();
+    }
+
+    // -- internals: handles ------------------------------------------------
+
+    fn attach(&self, state: SharedState, ino: Option<Ino>, write: bool) -> Result<Handle> {
+        let Some(tier) = self.this.upgrade() else {
+            if let Some(ino) = ino {
+                self.release_file(ino);
+            }
+            return Err(Error::Other("tier engine dropped".into()));
+        };
+        let id = {
+            let mut st = lock(&state.st);
+            if st.handles == 0 {
+                // A fresh state, or one whose last handle is being dropped
+                // right now: its file may be stale (evicted, or the inode
+                // was repointed), so start over from metadata.
+                st.reset_file();
+                if let Some(ino) = ino {
+                    match self.meta.blob_of(ino) {
+                        Ok(id) => st.id = id,
+                        Err(e) => {
+                            drop(st);
+                            self.release_file(ino);
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+            st.handles += 1;
+            if write {
+                st.writers += 1;
+            }
+            self.register(st.id, 1, u32::from(write));
+            st.id
+        };
+        // From here on, dropping the handle undoes the registration. The
+        // registration comes before any layer check, so eviction cannot drop
+        // the L1 copy under this handle.
+        let handle = Handle {
+            tier,
+            state,
+            ino,
+            write,
+            last_access: Mutex::new(Instant::now()),
+        };
+        drop(handle.ready(write)?);
+        if let Err(e) = self.meta.record_access(id, SystemTime::now()) {
+            warn!("tier: record_access of {id} failed: {e}");
+        }
+        Ok(handle)
+    }
+
+    /// Points a state at blob `new`. Moves the open counts and returns the
+    /// old blob if it is waiting for deletion and has no handle left.
+    fn repoint(&self, st: &mut FileState, ino: Ino, new: BlobId) -> Option<BlobId> {
+        if st.id == new {
+            return None;
+        }
+        let old = st.id;
+        st.id = new;
+        st.reset_file();
+        if st.handles == 0 {
+            return None;
+        }
+        info!("tier: inode {ino} repointed from blob {old} to {new}");
+        self.register(new, st.handles, st.writers);
+        self.unregister(old, st.handles, st.writers).then_some(old)
+    }
+
+    /// Opens a blob in L1. A blob of size 0 that metadata places in L1 but L1
+    /// does not have yet (a file just made by `MetaStore::create`) is created
+    /// empty on the fly, under the blob's claim.
+    fn open_l1(&self, id: BlobId, writable: bool, meta_size: u64) -> Result<Arc<dyn BlobFile>> {
+        match self.l1.open(id, writable) {
+            Err(Error::NotFound) if meta_size == 0 => {
+                let _claim = self.claim_wait(id);
+                self.create_empty_l1(id)?;
+                Ok(Arc::from(self.l1.open(id, writable)?))
+            }
+            r => r.map(Arc::from),
+        }
+    }
+
+    /// Creates an empty committed L1 blob unless L1 has one. The caller holds
+    /// the blob's claim.
+    fn create_empty_l1(&self, id: BlobId) -> Result<()> {
+        if self.l1.exists(id)? {
+            return Ok(());
+        }
+        debug!("tier: creating empty L1 blob {id}");
+        let r = self.l1.create(id).and_then(|f| {
+            f.sync()?;
+            drop(f);
+            self.l1.commit(id)
+        });
+        if let Err(e) = r {
+            if let Err(e2) = self.l1.abort(id) {
+                warn!("tier: abort of L1 temp blob {id} failed: {e2}");
+            }
+            return Err(e);
+        }
+        if let Some(m) = &self.metrics {
+            m.l1_resident(id, 0, || self.rule_of(m, id));
+        }
+        Ok(())
+    }
+
+    /// If a state reading from L2 can now read from L1, switches it. Reads
+    /// metadata only after some fetch completed since the last check.
+    fn maybe_switch_to_l1(&self, st: &mut FileState) {
+        let gen = self.fetch_gen.load(Ordering::SeqCst);
+        if st.l2_seen_gen == gen {
+            return;
+        }
+        let bs = match self.meta.blob(st.id) {
+            Ok(bs) => bs,
+            Err(e) => {
+                warn!("tier: blob state of {}: {e}", st.id);
+                return;
+            }
+        };
+        st.l2_seen_gen = gen;
+        if bs.in_l1 {
+            match self.open_l1(st.id, false, bs.size) {
+                Ok(f) => {
+                    debug!("tier: handle of {} switched to L1", st.id);
+                    st.file = Some(f);
+                    st.layer = Layer::L1;
+                }
+                Err(e) => warn!("tier: cannot open L1 copy of {}: {e}", st.id),
+            }
+        }
+    }
+
+    /// Copy on write of the blob `old` of `ino`, seen by `handle` at
+    /// generation `gen` with metadata `last_write`. Copies without the state
+    /// lock, then relocks and swaps only if nothing changed meanwhile;
+    /// otherwise it discards the copy and the caller retries. Orphans are
+    /// added to `orphaned`.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_on_write(
+        &self,
+        handle: &Handle,
+        ino: Ino,
+        old: BlobId,
+        gen: u64,
+        last_write: SystemTime,
+        src: Arc<dyn BlobFile>,
+        orphaned: &mut Vec<BlobId>,
+    ) -> Result<()> {
+        let new = loop {
+            let id = random_blob_id()?;
+            if !self.l1.exists(id)? {
+                break id;
+            }
+        };
+        let len = copy_into(&*src, &*self.l1, new, &no_check)?;
+        let discard = |e: Option<Error>| {
+            if let Err(e2) = self.l1.delete(new) {
+                warn!("tier: cleanup of L1 blob {new} failed: {e2}");
+            }
+            e.map_or(Ok(()), Err)
+        };
+        let mut st = lock(&handle.state.st);
+        let unchanged = st.id == old
+            && st.gen == gen
+            && self
+                .meta
+                .blob(old)
+                .is_ok_and(|b| b.last_write == last_write);
+        if !unchanged {
+            drop(st);
+            debug!("tier: blob {old} changed during copy on write, retrying");
+            return discard(None);
+        }
+        let file: Arc<dyn BlobFile> = match self.l1.open(new, true) {
+            Ok(f) => Arc::from(f),
+            Err(e) => {
+                drop(st);
+                return discard(Some(e));
+            }
+        };
+        // Register `new` before metadata knows it, so an upload or eviction
+        // that sees it after `replace_blob` finds it open.
+        let (h, w) = (st.handles, st.writers);
+        self.register(new, h, w);
+        let released = match self.meta.replace_blob(ino, new, len) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = self.unregister(new, h, w);
+                drop(st);
+                drop(file);
+                return discard(Some(e));
+            }
+        };
+        if self.unregister(old, h, w) {
+            orphaned.push(old);
+        }
+        orphaned.extend(released.orphaned);
+        orphaned.sort_unstable();
+        orphaned.dedup();
+        st.id = new;
+        st.file = Some(file);
+        st.layer = Layer::L1;
+        st.writable = true;
+        // replace_blob records the new blob as dirty.
+        st.dirty_marked = true;
+        st.gen += 1;
+        if let Some(m) = &self.metrics {
+            m.l1_resident(new, len, || self.rule_of(m, new));
+        }
+        self.copy_reservation(old, new);
+        info!("tier: copy on write of inode {ino}: blob {old} -> {new}");
+        Ok(())
+    }
+
+    fn register(&self, id: BlobId, handles: u32, writers: u32) {
+        let mut c = lock(&self.counts);
+        let e = c.open.entry(id).or_default();
+        e.handles += handles;
+        e.writers += writers;
+    }
+
+    /// Drops open-handle counts of `id`. Returns true if the blob has no
+    /// handle left and is waiting for deletion: the caller then calls
+    /// `delete_now` without holding a state lock.
+    #[must_use]
+    fn unregister(&self, id: BlobId, handles: u32, writers: u32) -> bool {
+        let mut c = lock(&self.counts);
+        let gone = match c.open.get_mut(&id) {
+            Some(e) => {
+                e.handles = e.handles.saturating_sub(handles);
+                e.writers = e.writers.saturating_sub(writers);
+                e.handles == 0
+            }
+            None => false,
+        };
+        if gone {
+            c.open.remove(&id);
+        }
+        gone && c.pending_delete.remove(&id)
+    }
+
+    fn release_file(&self, ino: Ino) {
+        let mut files = lock(&self.files);
+        if let Some((_, users)) = files.get_mut(&ino) {
+            *users -= 1;
+            if *users == 0 {
+                files.remove(&ino);
+            }
+        }
+    }
+
+    fn open_count(&self, id: BlobId) -> OpenCount {
+        let c = lock(&self.counts);
+        c.open
+            .get(&id)
+            .map(|e| OpenCount {
+                handles: e.handles,
+                writers: e.writers,
+            })
+            .unwrap_or_default()
+    }
+
+    /// Deletes a blob from both layers. Cancels the claim holder (an upload
+    /// or fetch gives up at its next chunk) and takes the claim itself.
+    fn delete_now(&self, id: BlobId) {
+        let _claim = self.claim_cancel(id);
+        if let Err(e) = self.l1.delete(id) {
+            warn!("tier: delete of blob {id} from L1 failed: {e}");
+        }
+        if let Some(l2) = &self.l2 {
+            if let Err(e) = l2.delete(id) {
+                warn!("tier: delete of blob {id} from L2 failed: {e}");
+            }
+        }
+        lock(&self.evict_retry).remove(&id);
+        if let Some(m) = &self.metrics {
+            m.forget(id);
+        }
+        debug!("tier: deleted blob {id}");
+    }
+
+    // -- internals: claims ---------------------------------------------------
+
+    fn new_claim(&self, busy: &mut HashMap<BlobId, BusyEntry>, id: BlobId) -> Claim<'_> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        busy.insert(
+            id,
+            BusyEntry {
+                cancel: Arc::clone(&cancel),
+                fetch: None,
+                starting: false,
+            },
+        );
+        Claim {
+            tier: self,
+            id,
+            cancel,
+        }
+    }
+
+    /// Removes the claim of `id` if it is still the one with `cancel`.
+    fn release_claim(&self, id: BlobId, cancel: &Arc<AtomicBool>) {
+        let mut busy = lock(&self.busy);
+        if busy
+            .get(&id)
+            .is_some_and(|e| Arc::ptr_eq(&e.cancel, cancel))
+        {
+            busy.remove(&id);
+        }
+        drop(busy);
+        self.busy_cv.notify_all();
+    }
+
+    fn try_claim(&self, id: BlobId) -> Option<Claim<'_>> {
+        let mut busy = lock(&self.busy);
+        if busy.contains_key(&id) {
+            return None;
+        }
+        Some(self.new_claim(&mut busy, id))
+    }
+
+    fn claim_wait(&self, id: BlobId) -> Claim<'_> {
+        let mut busy = lock(&self.busy);
+        while busy.contains_key(&id) {
+            busy = self.busy_cv.wait(busy).unwrap_or_else(|e| e.into_inner());
+        }
+        self.new_claim(&mut busy, id)
+    }
+
+    /// Like `claim_wait`, but asks every holder met on the way to give up.
+    /// A fetch that no thread runs is discarded right here, since nobody
+    /// else would notice the cancel flag.
+    fn claim_cancel(&self, id: BlobId) -> Claim<'_> {
+        let mut busy = lock(&self.busy);
+        while let Some(holder) = busy.get(&id) {
+            holder.cancel.store(true, Ordering::SeqCst);
+            if let Some(f) = holder.fetch.clone() {
+                if f.take_run() {
+                    drop(busy);
+                    let _ = self.end_fetch(&f, Err(Error::NotFound), None);
+                    busy = lock(&self.busy);
+                    continue;
+                }
+            }
+            busy = self.busy_cv.wait(busy).unwrap_or_else(|e| e.into_inner());
+        }
+        self.new_claim(&mut busy, id)
+    }
+
+    // -- internals: fetches ----------------------------------------------------
+
+    /// The fetch of `id` in progress, or a new one (with the blob's claim
+    /// and its temporary blob in L1). Without `wait`, returns `Busy` if
+    /// another job holds the claim; with `wait`, waits for such a job to end
+    /// (or to turn out to be a fetch). Both wait for a fetch being set up.
+    fn fetch_or_start(&self, id: BlobId, wait: bool) -> Result<Started> {
+        let claim = {
+            let mut busy = lock(&self.busy);
+            loop {
+                match busy.get(&id) {
+                    Some(e) => match &e.fetch {
+                        Some(f) => return Ok(Started::Fetch(Arc::clone(f))),
+                        None if wait || e.starting => {
+                            busy = self.busy_cv.wait(busy).unwrap_or_else(|e| e.into_inner());
+                        }
+                        None => return Ok(Started::Busy),
+                    },
+                    None => {
+                        let claim = self.new_claim(&mut busy, id);
+                        if let Some(e) = busy.get_mut(&id) {
+                            e.starting = true;
+                        }
+                        break claim;
+                    }
+                }
+            }
+        };
+        self.start_fetch(claim)
+    }
+
+    /// Creates the fetch of the claimed blob: opens it in L2 and creates
+    /// the temporary blob in L1. The fetch takes over the claim. `InL1` if
+    /// L1 has the blob (the claim is released).
+    fn start_fetch(&self, claim: Claim<'_>) -> Result<Started> {
+        let id = claim.id;
+        let l2 = self.l2.as_ref().ok_or(Error::NotFound)?;
+        if !self.repair_one(id) {
+            // A pending in_l1 = true repair means L1 may hold newer data
+            // than L2: a fetch would overwrite it.
+            return Err(Error::Other(format!(
+                "layer flags of blob {id} need repair"
+            )));
+        }
+        if self.meta.blob(id)?.in_l1 {
+            return Ok(Started::InL1);
+        }
+        claim.check()?;
+        let src = l2.open(id, false)?;
+        let size = src.len()?;
+        let temp = match self.l1.create(id) {
+            Ok(t) => t,
+            Err(e) => {
+                if let Err(e2) = self.l1.abort(id) {
+                    warn!("tier: abort of L1 temp blob {id} failed: {e2}");
+                }
+                return Err(e);
+            }
+        };
+        let fetch = Arc::new(Fetch::new(id, src, size, temp, Arc::clone(&claim.cancel)));
+        {
+            let mut busy = lock(&self.busy);
+            if let Some(e) = busy.get_mut(&id) {
+                if Arc::ptr_eq(&e.cancel, &claim.cancel) {
+                    e.fetch = Some(Arc::clone(&fetch));
+                    e.starting = false;
+                }
+            }
+        }
+        self.busy_cv.notify_all();
+        // From here on the fetch owns the claim: `end_fetch` releases it.
+        claim.detach();
+        debug!("tier: fetch of blob {id} ({size} bytes) started");
+        // A delete or shutdown that came before the fetch was visible in
+        // the busy map cannot have discarded it: do it here.
+        if let Err(e) = fetch.check(self) {
+            if fetch.take_run() {
+                let _ = self.end_fetch(&fetch, Err(e), None);
+            }
+        }
+        Ok(Started::Fetch(fetch))
+    }
+
+    /// The sequential pass of a fetch the caller took with `take_run`,
+    /// then the commit. Skips the chunks readers filled, waits for chunks
+    /// they are copying, and copies again what a failed reader left.
+    fn run_fetch(&self, f: &Fetch) -> Result<()> {
+        let started = Instant::now();
+        let r = (|| {
+            let mut w = 0;
+            while w < f.chunks {
+                f.check(self)?;
+                let last = (w + FETCH_WINDOW).min(f.chunks) - 1;
+                let runs = lock(&f.st).claim_missing(w, last);
+                if !runs.is_empty() {
+                    f.fill_and_land(&runs, false)?;
+                }
+                w = last + 1;
+            }
+            loop {
+                f.check(self)?;
+                let mut st = lock(&f.st);
+                if st.missing == 0 {
+                    return Ok(());
+                }
+                let runs = st.claim_missing(0, f.chunks - 1);
+                if runs.is_empty() {
+                    // Readers copy the rest.
+                    drop(
+                        f.cv.wait_timeout(st, FETCH_WAIT)
+                            .unwrap_or_else(|e| e.into_inner()),
+                    );
+                    continue;
+                }
+                drop(st);
+                f.fill_and_land(&runs, false)?;
+            }
+        })();
+        self.end_fetch(f, r, Some(started))
+    }
+
+    /// Ends a fetch run by the caller: waits until no reader is inside,
+    /// commits the temporary blob if `r` is Ok (and marks the blob in L1),
+    /// discards it otherwise, records the result, and releases the claim.
+    fn end_fetch(&self, f: &Fetch, r: Result<()>, started: Option<Instant>) -> Result<()> {
+        let id = f.id;
+        let missing = {
+            let mut st = lock(&f.st);
+            st.phase = FetchPhase::Ending;
+            f.cv.notify_all();
+            while st.readers > 0 {
+                st = f.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            st.missing
+        };
+        let temp = lock(&f.temp).take();
+        let r = r.and_then(|()| {
+            if missing > 0 {
+                // Never commit an incomplete copy, whatever the caller saw.
+                error!("tier: fetch of {id} ended with {missing} chunks missing, discarding it");
+                return Err(Error::Other(format!("fetch of {id} incomplete")));
+            }
+            let temp = temp.ok_or_else(|| Error::Other("temp blob gone".into()))?;
+            temp.set_len(f.size)?;
+            temp.sync()?;
+            drop(temp);
+            self.l1.commit(id)
+        });
+        let r = match r {
+            Ok(()) => {
+                // The blob may have been deleted after the last check. Then
+                // drop the L1 copy so it never outlives the blob.
+                let marked = f
+                    .check(self)
+                    .and_then(|_| self.meta.blob(id))
+                    .and_then(|_| {
+                        self.meta.update_layers(
+                            id,
+                            LayerUpdate {
+                                in_l1: Some(true),
+                                ..Default::default()
+                            },
+                        )
+                    });
+                if let Err(e) = &marked {
+                    warn!("tier: fetch of {id} ended without a blob, dropping the L1 copy: {e}");
+                    if let Err(e2) = self.l1.delete(id) {
+                        warn!("tier: delete of L1 blob {id} failed: {e2}");
+                    }
+                }
+                marked
+            }
+            Err(e) => {
+                if let Err(e2) = self.l1.abort(id) {
+                    warn!("tier: abort of temp blob {id} failed: {e2}");
+                }
+                Err(e)
+            }
+        };
+        match &r {
+            Ok(()) => {
+                if let Some(m) = &self.metrics {
+                    let elapsed = started.map(|s| s.elapsed()).unwrap_or_default();
+                    m.fetch(id, f.size, elapsed, || self.rule_of(m, id));
+                }
+                self.fetch_gen.fetch_add(1, Ordering::SeqCst);
+                info!("tier: fetched blob {id} into L1 ({} bytes)", f.size);
+            }
+            Err(e) => {
+                debug!("tier: fetch of blob {id} ended without a copy: {e}");
+                if let Some(m) = &self.metrics {
+                    m.fetch_failed(id);
+                }
+            }
+        }
+        {
+            let mut st = lock(&f.st);
+            st.phase = FetchPhase::Done(r.as_ref().map(|_| ()).map_err(FetchErr::from_error));
+        }
+        f.cv.notify_all();
+        self.release_claim(id, &f.cancel);
+        r
+    }
+
+    /// Discards every fetch that no thread runs (shutdown).
+    fn abandon_idle_fetches(&self) {
+        let fetches: Vec<Arc<Fetch>> = lock(&self.busy)
+            .values()
+            .filter_map(|e| e.fetch.clone())
+            .collect();
+        for f in fetches {
+            if f.take_run() {
+                let stop = Error::Other("interrupted by shutdown".into());
+                let _ = self.end_fetch(&f, Err(stop), None);
+            }
+        }
+    }
+
+    /// A read of a handle on L2: through the shared fetch of the blob
+    /// (started here if needed), so the bytes land in L1 once. Returns the
+    /// byte count and the layer that served it, or `None` if the fetch
+    /// ended meanwhile (the caller checks L1 again). Without a usable fetch
+    /// it reads `l2_file` directly and queues a fetch.
+    fn read_through(
+        &self,
+        id: BlobId,
+        l2_file: &dyn BlobFile,
+        buf: &mut [u8],
+        off: u64,
+        direct: bool,
+    ) -> Result<Option<(usize, Layer)>> {
+        if !direct {
+            match self.fetch_or_start(id, false) {
+                Ok(Started::Fetch(f)) => {
+                    // Let a worker run the sequential pass.
+                    self.queue_fetch(id);
+                    match f.read(buf, off) {
+                        Ok(Some((n, from_l2))) => {
+                            let layer = if from_l2 { Layer::L2 } else { Layer::L1 };
+                            return Ok(Some((n, layer)));
+                        }
+                        Ok(None) => {
+                            // Ending: wait for the commit, so the caller
+                            // finds the blob in L1 instead of reading L2.
+                            let _ = f.wait_done();
+                            return Ok(None);
+                        }
+                        Err(e) => {
+                            debug!("tier: read of {id} through its fetch failed: {e}");
+                            if let Some(failed) = f.failed() {
+                                // L1 does not take the chunks: end the fetch
+                                // so later reads go to L2 once, not twice.
+                                if f.take_run() {
+                                    let _ = self.end_fetch(&f, Err(failed.to_error()), None);
+                                } else {
+                                    let _ = f.wait_done();
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(Started::InL1) => return Ok(None),
+                Ok(Started::Busy) => {}
+                Err(e) => debug!("tier: fetch of {id} not started: {e}"),
+            }
+        }
+        let n = l2_file.read_at(buf, off)?;
+        self.queue_fetch(id);
+        Ok(Some((n, Layer::L2)))
+    }
+
+    /// The rule label of blob `id`, from the paths that reference it.
+    fn rule_of(&self, m: &Metrics, id: BlobId) -> RuleLabel {
+        match self.meta.blob_paths(id) {
+            Ok(paths) => m.rule_for_paths(&paths),
+            Err(Error::Unsupported) => RuleLabel::DEFAULT,
+            Err(e) => {
+                debug!("tier: paths of blob {id} for the metrics: {e}");
+                RuleLabel::DEFAULT
+            }
+        }
+    }
+
+    // -- internals: background jobs ------------------------------------------
+
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    /// Sleeps for `d` or until `shutdown`.
+    fn sleep_for(&self, d: Duration) {
+        let g = lock(&self.sleep);
+        if self.stopping() {
+            return;
+        }
+        let _ = self.sleep_cv.wait_timeout(g, d);
+    }
+
+    fn queue_fetch(&self, id: BlobId) {
+        if self.l2.is_none() {
+            return;
+        }
+        let mut q = lock(&self.fetch);
+        if q.queued.insert(id) {
+            q.queue.push_back(id);
+            self.fetch_cv.notify_one();
+        }
+    }
+
+    fn fetch_loop(&self) {
+        loop {
+            let id = {
+                let mut q = lock(&self.fetch);
+                loop {
+                    if self.stopping() {
+                        return;
+                    }
+                    if let Some(id) = q.queue.pop_front() {
+                        q.queued.remove(&id);
+                        break id;
+                    }
+                    q = self.fetch_cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            if let Err(e) = self.background_fetch(id) {
+                warn!("tier: background fetch of {id} failed: {e}");
+            }
+        }
+    }
+
+    /// A queued fetch: runs the fetch of `id` (starting it if needed) unless
+    /// another thread runs it already or another job holds the claim. Never
+    /// waits for another thread's fetch, so a worker is not tied up by a
+    /// blob that is being fetched anyway (readers queue it on every read).
+    fn background_fetch(&self, id: BlobId) -> Result<()> {
+        match self.fetch_or_start(id, false)? {
+            Started::Fetch(f) if f.take_run() => {
+                // A fetch a reader started passed these checks then; check
+                // again, and discard the fetch (claim and temp blob) if
+                // they fail now instead of leaving it without a runner.
+                let pre = if self.repair_one(id) {
+                    self.meta.blob(id).map(|_| ())
+                } else {
+                    Err(Error::Other(format!(
+                        "layer flags of blob {id} need repair"
+                    )))
+                };
+                match pre {
+                    Ok(()) => self.run_fetch(&f),
+                    Err(e) => self.end_fetch(&f, Err(e), None),
+                }
+            }
+            Started::Fetch(_) | Started::InL1 => Ok(()),
+            Started::Busy => {
+                debug!("tier: background fetch of {id} skipped, blob busy");
+                Ok(())
+            }
+        }
+    }
+
+    fn upload_loop(&self) {
+        let poll =
+            (self.cfg.upload_delay / 4).clamp(Duration::from_millis(10), Duration::from_secs(5));
+        while !self.stopping() {
+            if let Err(e) = self.upload_pass() {
+                warn!("tier: upload pass failed: {e}");
+            }
+            self.sleep_for(poll);
+        }
+    }
+
+    fn evict_loop(&self) {
+        while !self.stopping() {
+            if let Err(e) = self.evict_pass() {
+                warn!("tier: eviction pass failed: {e}");
+            }
+            self.sleep_for(self.cfg.evict_interval);
+        }
+    }
+
+    /// Uploads the current upload candidates. Returns how many blobs became
+    /// clean.
+    fn upload_pass(&self) -> Result<usize> {
+        let Some(l2) = &self.l2 else {
+            return Ok(0);
+        };
+        self.repair_all();
+        let quiet = SystemTime::now()
+            .checked_sub(self.cfg.upload_delay)
+            .unwrap_or(UNIX_EPOCH);
+        let mut done = 0;
+        for c in self.meta.upload_candidates(quiet, UPLOAD_BATCH)? {
+            if self.stopping() {
+                break;
+            }
+            if self.open_count(c.id).writers > 0 {
+                debug!("tier: upload of {} skipped, open for writing", c.id);
+                continue;
+            }
+            let Some(claim) = self.try_claim(c.id) else {
+                continue;
+            };
+            match self.upload_one(&**l2, &claim) {
+                Ok(true) => done += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    warn!("tier: upload of {} failed: {e}", c.id);
+                    if let Some(m) = &self.metrics {
+                        m.relabel(c.id, || self.rule_of(m, c.id));
+                        m.upload_failed(c.id);
+                    }
+                }
+            }
+        }
+        Ok(done)
+    }
+
+    /// Streams one blob from L1 to L2. Returns true if the blob was marked
+    /// clean, false if it changed during the upload and stays dirty.
+    fn upload_one(&self, l2: &dyn BlobStore, claim: &Claim<'_>) -> Result<bool> {
+        let id = claim.id;
+        let before = self.meta.blob(id)?;
+        if !before.in_l1 || !before.dirty {
+            return Ok(false);
+        }
+        let src = match self.l1.open(id, false) {
+            // A new empty file that nobody opened yet: L1 has no blob.
+            Err(Error::NotFound) if before.size == 0 => {
+                self.create_empty_l1(id)?;
+                self.l1.open(id, false)?
+            }
+            r => r?,
+        };
+        let started = Instant::now();
+        let len = copy_into(&*src, l2, id, &|| claim.check())?;
+        if let Some(m) = &self.metrics {
+            // The file may have moved under another rule since it was
+            // written: report the upload under its current location.
+            m.relabel(id, || self.rule_of(m, id));
+        }
+        let raced = |len: u64| {
+            if let Some(m) = &self.metrics {
+                m.upload(id, len, started.elapsed(), true);
+            }
+        };
+        let changed = || -> Result<bool> {
+            if self.open_count(id).writers > 0 {
+                return Ok(true);
+            }
+            Ok(self.meta.blob(id)?.last_write != before.last_write)
+        };
+        let drop_copy = || {
+            warn!("tier: blob {id} vanished during upload, dropping the L2 copy");
+            if let Err(e) = l2.delete(id) {
+                warn!("tier: delete of L2 blob {id} failed: {e}");
+            }
+        };
+        let dirty_again = LayerUpdate {
+            dirty: Some(true),
+            ..Default::default()
+        };
+        // Before the flip an error is harmless: the blob stays dirty.
+        match changed() {
+            Ok(false) => {}
+            Ok(true) => {
+                info!("tier: blob {id} written or opened for writing during upload, stays dirty");
+                raced(len);
+                return Ok(false);
+            }
+            Err(Error::NotFound) => {
+                drop_copy();
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        }
+        let clean = LayerUpdate {
+            in_l1: None,
+            in_l2: Some(true),
+            dirty: Some(false),
+        };
+        if let Err(e) = self.meta.update_layers(id, clean) {
+            // We cannot tell whether the update was applied.
+            self.undo_layers(claim, dirty_again);
+            return Err(e);
+        }
+        // A writer may have registered or written between the check and the
+        // flip. A write only comes from a registered writer, and a writer
+        // that already closed has changed last_write. Any doubt (also a
+        // failing check) counts as a change: a spurious dirty costs one more
+        // upload, a wrong clean loses data.
+        match changed() {
+            Ok(false) => {
+                info!("tier: uploaded blob {id} ({len} bytes)");
+                if let Some(m) = &self.metrics {
+                    m.upload(id, len, started.elapsed(), false);
+                }
+                Ok(true)
+            }
+            Err(Error::NotFound) => {
+                drop_copy();
+                Ok(false)
+            }
+            Ok(true) | Err(_) => {
+                info!("tier: blob {id} may have changed during upload, marking dirty again");
+                self.undo_layers(claim, dirty_again);
+                raced(len);
+                Ok(false)
+            }
+        }
+    }
+
+    /// Writes a layer update that undoes an optimistic flip. Retries with
+    /// backoff while holding the caller's claim until it succeeds. On
+    /// shutdown it records the update in `repair`, which is applied before
+    /// the blob is fetched, opened, uploaded or evicted again. Returns true
+    /// if the update was written (or the blob is gone).
+    ///
+    /// Gives up without a repair entry once a delete cancelled the claim:
+    /// the blob is going away.
+    fn undo_layers(&self, claim: &Claim<'_>, update: LayerUpdate) -> bool {
+        let id = claim.id;
+        let mut delay = Duration::from_millis(10);
+        loop {
+            if claim.cancel.load(Ordering::SeqCst) {
+                debug!("tier: undo of layer flags of {id} dropped, blob is being deleted");
+                return false;
+            }
+            match self.meta.update_layers(id, update) {
+                Ok(()) | Err(Error::NotFound) => return true,
+                Err(e) => {
+                    warn!("tier: undo of layer flags of {id} failed: {e}");
+                    if self.stopping() {
+                        let mut repair = lock(&self.repair);
+                        let u = repair.entry(id).or_default();
+                        u.in_l1 = update.in_l1.or(u.in_l1);
+                        u.in_l2 = update.in_l2.or(u.in_l2);
+                        u.dirty = update.dirty.or(u.dirty);
+                        error!("tier: layer flags of {id} left for repair");
+                        return false;
+                    }
+                    self.sleep_for(delay);
+                    delay = (delay * 2).min(Duration::from_secs(1));
+                }
+            }
+        }
+    }
+
+    /// Applies a pending repair of `id`. Returns false if one is still
+    /// pending afterwards.
+    fn repair_one(&self, id: BlobId) -> bool {
+        let Some(update) = lock(&self.repair).get(&id).copied() else {
+            return true;
+        };
+        match self.meta.update_layers(id, update) {
+            Ok(()) | Err(Error::NotFound) => {
+                lock(&self.repair).remove(&id);
+                if update.in_l1 == Some(true) {
+                    // Handles reading from L2 may switch to L1 now.
+                    self.fetch_gen.fetch_add(1, Ordering::SeqCst);
+                }
+                info!("tier: repaired layer flags of {id}");
+                true
+            }
+            Err(e) => {
+                warn!("tier: repair of layer flags of {id} failed: {e}");
+                false
+            }
+        }
+    }
+
+    fn repair_all(&self) {
+        let ids: Vec<BlobId> = lock(&self.repair).keys().copied().collect();
+        for id in ids {
+            self.repair_one(id);
+        }
+    }
+
+    /// Evicts L1 copies, least recently accessed first, if the effective L1
+    /// free space (free minus outstanding reservations) is below `min_free`,
+    /// until it reaches `target_free`. Returns how many blobs were evicted.
+    /// Retries failed L1 deletes of earlier passes first.
+    fn evict_pass(&self) -> Result<usize> {
+        self.evict_to(self.cfg.min_free, self.cfg.target_free, 0)
+    }
+
+    /// Effective L1 free space minus `extra`: what is left after the
+    /// outstanding reservations and `extra` more bytes.
+    fn effective_free(&self, extra: u64) -> Result<u64> {
+        let free = self.l1.space()?.free;
+        Ok(free
+            .saturating_sub(self.outstanding_reservations())
+            .saturating_sub(extra))
+    }
+
+    /// True if `extra` more reserved bytes leave at least `min_free` of
+    /// effective free space. Checked arithmetic: a request larger than the
+    /// free space never fits, also with `min_free = 0`.
+    fn fits(&self, extra: u64) -> Result<bool> {
+        let free = self.l1.space()?.free;
+        Ok(free
+            .checked_sub(self.outstanding_reservations())
+            .and_then(|f| f.checked_sub(extra))
+            .is_some_and(|f| f >= self.cfg.min_free))
+    }
+
+    /// The eviction loop: if `effective_free(extra) < trigger`, evicts until
+    /// it reaches `target`.
+    fn evict_to(&self, trigger: u64, target: u64, extra: u64) -> Result<usize> {
+        if self.l2.is_none() {
+            return Ok(0);
+        }
+        self.repair_all();
+        self.retry_evict_deletes();
+        let mut free = self.effective_free(extra)?;
+        if free >= trigger {
+            return Ok(0);
+        }
+        info!("tier: effective L1 free {free} below {trigger}, evicting to {target}");
+        let mut evicted = 0;
+        'rounds: loop {
+            let cands = self.meta.eviction_candidates(EVICT_BATCH)?;
+            let mut progress = false;
+            for c in &cands {
+                if free >= target || self.stopping() {
+                    break 'rounds;
+                }
+                if self.open_count(c.id).handles > 0 {
+                    debug!("tier: eviction of {} skipped, open", c.id);
+                    continue;
+                }
+                let Some(claim) = self.try_claim(c.id) else {
+                    continue;
+                };
+                match self.evict_one(&claim) {
+                    Ok(true) => {
+                        evicted += 1;
+                        progress = true;
+                        free = self.effective_free(extra)?;
+                    }
+                    Ok(false) => {}
+                    Err(e) => warn!("tier: eviction of {} failed: {e}", c.id),
+                }
+            }
+            if !progress || cands.len() < EVICT_BATCH {
+                break;
+            }
+        }
+        if free < target {
+            warn!(
+                "tier: effective L1 free {free} still below target after evicting {evicted} blobs"
+            );
+        }
+        Ok(evicted)
+    }
+
+    /// Drops the L1 copy of one blob. The caller holds its claim.
+    fn evict_one(&self, claim: &Claim<'_>) -> Result<bool> {
+        let id = claim.id;
+        if self.open_count(id).handles > 0 || !self.repair_one(id) {
+            return Ok(false);
+        }
+        let st = self.meta.blob(id)?;
+        if !st.in_l1 || !st.in_l2 || st.dirty || st.is_pinned() {
+            return Ok(false);
+        }
+        let back = LayerUpdate {
+            in_l1: Some(true),
+            ..Default::default()
+        };
+        if let Err(e) = self.meta.update_layers(
+            id,
+            LayerUpdate {
+                in_l1: Some(false),
+                ..Default::default()
+            },
+        ) {
+            // We cannot tell whether the update was applied.
+            self.undo_layers(claim, back);
+            return Err(e);
+        }
+        // A handle registers before it reads in_l1. If one registered before
+        // this check, it may use the L1 copy: undo (never leave in_l1 false
+        // under such a handle). One that registers after it sees in_l1 =
+        // false and reads from L2, or waits for our claim to fetch.
+        if self.open_count(id).handles > 0 {
+            self.undo_layers(claim, back);
+            return Ok(false);
+        }
+        // Without an L1 copy there is nothing to keep space for.
+        self.clamp_reservation(id, 0);
+        // From here on reads go to L2: the blob counts as evicted for the
+        // metrics even if the delete below fails (see the crate docs).
+        if let Some(m) = &self.metrics {
+            let idle = SystemTime::now().duration_since(st.last_access).ok();
+            m.relabel(id, || self.rule_of(m, id));
+            m.evict(id, st.size, idle);
+        }
+        if let Err(e) = self.l1.delete(id) {
+            warn!("tier: L1 delete of evicted blob {id} failed, retrying later: {e}");
+            lock(&self.evict_retry).insert(id);
+            return Ok(false);
+        }
+        debug!("tier: evicted blob {id} from L1");
+        Ok(true)
+    }
+
+    /// Retries L1 deletes that failed after eviction. Skips a blob that was
+    /// fetched back into L1 meanwhile.
+    fn retry_evict_deletes(&self) {
+        let ids: Vec<BlobId> = lock(&self.evict_retry).iter().copied().collect();
+        for id in ids {
+            let Some(_claim) = self.try_claim(id) else {
+                continue;
+            };
+            if !self.repair_one(id) {
+                // The flags are unknown: keep the L1 file.
+                continue;
+            }
+            let stale = match self.meta.blob(id) {
+                Ok(st) => !st.in_l1,
+                Err(Error::NotFound) => true,
+                Err(e) => {
+                    warn!("tier: blob state of {id}: {e}");
+                    continue;
+                }
+            };
+            if stale {
+                if let Err(e) = self.l1.delete(id) {
+                    warn!("tier: retry of L1 delete of {id} failed: {e}");
+                    continue;
+                }
+                debug!("tier: retried L1 delete of {id}");
+            }
+            lock(&self.evict_retry).remove(&id);
+        }
+    }
+}
+
+/// Clears `cow_running` and wakes waiting writers when dropped, also when
+/// copy on write panics.
+struct CowRunning<'a>(&'a StateCell);
+
+impl Drop for CowRunning<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.st).cow_running = false;
+        self.0.cow_done.notify_all();
+    }
+}
+
+/// An open file. Dropping it is the release.
+pub struct Handle {
+    tier: Arc<Tier>,
+    state: SharedState,
+    ino: Option<Ino>,
+    write: bool,
+    /// Last `record_access` by this handle.
+    last_access: Mutex<Instant>,
+}
+
+impl Handle {
+    /// Locks the state and makes sure it has a file that serves this kind
+    /// of access: a writable L1 file for writes, else L1 if it has the blob,
+    /// else L2. A writer's fetch into L1 runs without the state lock.
+    fn ready(&self, write: bool) -> Result<MutexGuard<'_, FileState>> {
+        let tier = &*self.tier;
+        for _ in 0..4 {
+            let mut st = lock(&self.state.st);
+            if st.file.is_some() && (st.writable || !write) {
+                return Ok(st);
+            }
+            let id = st.id;
+            tier.repair_one(id);
+            let gen = tier.fetch_gen.load(Ordering::SeqCst);
+            let bs = tier.meta.blob(id)?;
+            if write && !bs.in_l1 {
+                drop(st);
+                if let Err(e) = tier.ensure_l1(id) {
+                    // `share` or `refresh_ino` may have repointed the state
+                    // meanwhile (and the old blob is gone): try the new one.
+                    if lock(&self.state.st).id == id {
+                        return Err(e);
+                    }
+                }
+                // Relock and check again: the state may have moved on.
+                continue;
+            }
+            if bs.in_l1 {
+                st.file = Some(tier.open_l1(id, write, bs.size)?);
+                st.layer = Layer::L1;
+                st.writable = write;
+            } else {
+                let l2 = tier.l2.as_ref().ok_or(Error::NotFound)?;
+                st.file = Some(Arc::from(l2.open(id, false)?));
+                st.layer = Layer::L2;
+                st.writable = false;
+                st.l2_seen_gen = gen;
+            }
+            return Ok(st);
+        }
+        Err(Error::Other("blob kept changing while opening".into()))
+    }
+
+    /// Reads up to `buf.len()` bytes at `off`. Returns fewer only at the end
+    /// of the file. The state lock is not held during the read itself, so
+    /// handles of one inode read in parallel.
+    ///
+    /// A handle whose blob is not in L1 reads through the shared fetch of
+    /// the blob (see `Tier::read_through`): the chunks it needs are copied
+    /// from L2 into the fetch's temporary blob in L1 and served from there,
+    /// and chunks already there are served without touching L2.
+    pub fn read_at(&self, buf: &mut [u8], off: u64) -> Result<usize> {
+        let mut direct = false;
+        loop {
+            let (file, id, on_l2) = {
+                let mut st = self.ready(false)?;
+                if st.layer == Layer::L2 {
+                    self.tier.maybe_switch_to_l1(&mut st);
+                }
+                let file = st.file.clone().ok_or(Error::NotFound)?;
+                (file, st.id, st.layer == Layer::L2)
+            };
+            if !on_l2 {
+                let n = file.read_at(buf, off)?;
+                self.after_read(id, Layer::L1, off, n);
+                return Ok(n);
+            }
+            if let Some(m) = self.tier.metrics.as_deref() {
+                // Count this read toward the coverage of the copy the fetch
+                // makes, unless that copy is already there.
+                match self.tier.meta.blob(id) {
+                    Ok(bs) if !bs.in_l1 => {
+                        m.fetch_started(id, bs.size, || self.tier.rule_of(m, id))
+                    }
+                    Ok(_) => {}
+                    Err(e) => debug!("tier: blob state of {id} for metrics: {e}"),
+                }
+            }
+            match self.tier.read_through(id, &*file, buf, off, direct)? {
+                Some((n, layer)) => {
+                    self.after_read(id, layer, off, n);
+                    return Ok(n);
+                }
+                // The fetch ended: look for the L1 copy once, then read L2
+                // directly.
+                None => direct = true,
+            }
+        }
+    }
+
+    /// Metrics and the throttled `record_access` of a read.
+    fn after_read(&self, id: BlobId, layer: Layer, off: u64, n: usize) {
+        if let Some(m) = self.tier.metrics.as_deref() {
+            m.read_at(id, layer, off, n as u64);
+        }
+        let due = {
+            let mut last = lock(&self.last_access);
+            let due = last.elapsed() >= ACCESS_INTERVAL;
+            if due {
+                *last = Instant::now();
+            }
+            due
+        };
+        if due {
+            if let Err(e) = self.tier.meta.record_access(id, SystemTime::now()) {
+                warn!("tier: record_access of {id} failed: {e}");
+            }
+        }
+    }
+
+    /// Shared part of `write_at` and `set_len`: copy on write if needed,
+    /// mark dirty before the data reaches L1, run `op`, record the write
+    /// with the size `op` returns. The `refs` check and `op` run under one
+    /// state lock. Orphans are deleted after the state lock is released.
+    ///
+    /// The `refs` check runs on every write, not only the first. The engine
+    /// is not told about every new sharer (only through `share`), so a cached
+    /// "not shared" flag could let a writer modify a copy in place. One
+    /// indexed metadata read per write is the price of staying correct.
+    fn modify(&self, op: impl FnOnce(&dyn BlobFile) -> Result<u64>) -> Result<()> {
+        if !self.write {
+            return Err(Error::Invalid("handle not opened for writing".into()));
+        }
+        let mut orphaned = Vec::new();
+        let r = self.modify_inner(op, &mut orphaned);
+        self.tier.delete_blobs(&orphaned);
+        r
+    }
+
+    /// Locks the state with a writable L1 file whose blob no other inode
+    /// shares, copying on write first if needed.
+    fn private_state(
+        &self,
+        orphaned: &mut Vec<BlobId>,
+    ) -> Result<(MutexGuard<'_, FileState>, Arc<dyn BlobFile>)> {
+        let tier = &*self.tier;
+        let meta = &tier.meta;
+        let mut attempts = 0;
+        loop {
+            let mut st = self.ready(true)?;
+            if st.cow_running {
+                // Another writer of this inode copies right now. Wait for it
+                // and check again instead of copying the blob a second time.
+                while st.cow_running {
+                    st = self
+                        .state
+                        .cow_done
+                        .wait(st)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                continue;
+            }
+            let bs = meta.blob(st.id)?;
+            let file = st.file.clone().ok_or(Error::NotFound)?;
+            if bs.refs > 1 {
+                let Some(ino) = self.ino else {
+                    warn!(
+                        "tier: write to shared blob {} through a handle without inode",
+                        st.id
+                    );
+                    return Err(Error::Unsupported);
+                };
+                attempts += 1;
+                if attempts > COW_ATTEMPTS {
+                    return Err(Error::Other(
+                        "blob kept changing during copy on write".into(),
+                    ));
+                }
+                let (old, gen) = (st.id, st.gen);
+                st.cow_running = true;
+                drop(st);
+                let running = CowRunning(&self.state);
+                let r = tier.copy_on_write(self, ino, old, gen, bs.last_write, file, orphaned);
+                drop(running);
+                r?;
+                continue;
+            }
+            return Ok((st, file));
+        }
+    }
+
+    /// Makes the file private (copy on write if its blob is shared) without
+    /// writing anything. Returns the blob that backs the file afterwards.
+    /// Another inode may share the blob again later (a whole-file copy).
+    pub fn make_private(&self) -> Result<BlobId> {
+        if !self.write {
+            return Err(Error::Invalid("handle not opened for writing".into()));
+        }
+        let mut orphaned = Vec::new();
+        let r = self.private_state(&mut orphaned).map(|(st, _)| st.id);
+        self.tier.delete_blobs(&orphaned);
+        r
+    }
+
+    fn modify_inner(
+        &self,
+        op: impl FnOnce(&dyn BlobFile) -> Result<u64>,
+        orphaned: &mut Vec<BlobId>,
+    ) -> Result<()> {
+        let tier = &*self.tier;
+        let meta = &tier.meta;
+        let (mut st, file) = self.private_state(orphaned)?;
+        if !st.dirty_marked {
+            // A crash after the data write must not leave a clean blob
+            // whose L1 copy differs from L2.
+            meta.record_write(st.id, file.len()?, SystemTime::now())?;
+            st.dirty_marked = true;
+        }
+        st.gen += 1;
+        match op(&*file) {
+            Ok(size) => {
+                meta.record_write(st.id, size, SystemTime::now())?;
+                if let Some(m) = &tier.metrics {
+                    let id = st.id;
+                    m.l1_resident(id, size, || tier.rule_of(m, id));
+                }
+                Ok(())
+            }
+            Err(e) => {
+                // The op may have changed the length partway.
+                match file.len() {
+                    Ok(len) => {
+                        if let Err(e2) = meta.record_write(st.id, len, SystemTime::now()) {
+                            warn!("tier: size fix-up of {} failed: {e2}", st.id);
+                        }
+                    }
+                    Err(e2) => warn!("tier: length of {} unknown: {e2}", st.id),
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Writes all of `buf` at `off` into L1.
+    pub fn write_at(&self, buf: &[u8], off: u64) -> Result<()> {
+        if buf.is_empty() {
+            return if self.write {
+                Ok(())
+            } else {
+                Err(Error::Invalid("handle not opened for writing".into()))
+            };
+        }
+        let end = off
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| Error::Invalid("write offset overflow".into()))?;
+        self.modify(|f| {
+            f.write_at(buf, off)?;
+            // The file length, not a cached size: other states (a handle
+            // opened by blob id) may have grown the blob too.
+            Ok(f.len()?.max(end))
+        })
+    }
+
+    /// Truncates or extends the file to `len`. A reservation of the blob
+    /// beyond `len` is cut down to `len`.
+    pub fn set_len(&self, len: u64) -> Result<()> {
+        self.modify(|f| {
+            f.set_len(len)?;
+            Ok(len)
+        })?;
+        self.tier.clamp_reservation(self.blob_id(), len);
+        Ok(())
+    }
+
+    /// Flushes the file to stable storage.
+    pub fn sync(&self) -> Result<()> {
+        let file = lock(&self.state.st).file.clone();
+        match file {
+            Some(f) => f.sync(),
+            None => Ok(()),
+        }
+    }
+
+    /// The blob currently backing this handle (changes on copy on write,
+    /// `share` and `refresh_ino`).
+    pub fn blob_id(&self) -> BlobId {
+        lock(&self.state.st).id
+    }
+
+    /// First half of the release: detaches from the state and the open
+    /// counts. Returns a blob to delete now.
+    fn release_state(&self) -> Option<BlobId> {
+        let mut st = lock(&self.state.st);
+        st.handles = st.handles.saturating_sub(1);
+        if self.write {
+            st.writers = st.writers.saturating_sub(1);
+            if st.writers == 0 {
+                st.dirty_marked = false;
+            }
+        }
+        let id = st.id;
+        self.tier
+            .unregister(id, 1, u32::from(self.write))
+            .then_some(id)
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        let delete = self.release_state();
+        if let Some(ino) = self.ino {
+            self.tier.release_file(ino);
+        }
+        if self.write {
+            // Its writes may have allocated reserved space.
+            self.tier.invalidate_outstanding();
+        }
+        if let Some(id) = delete {
+            self.tier.delete_now(id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
