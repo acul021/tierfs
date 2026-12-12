@@ -1704,3 +1704,33 @@ fn make_durable_syncs_the_directory_of_a_new_wal_once() {
     m.make_durable().unwrap();
     assert_eq!(m.dir_syncs.load(Ordering::SeqCst), 1);
 }
+
+/// With a symbolic link as the database path, SQLite writes the WAL file
+/// next to the link's target: that is the file `make_durable` syncs, with
+/// its directory.
+#[test]
+fn make_durable_syncs_the_wal_next_to_the_target_of_a_symlinked_path() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("real")).unwrap();
+    let target = dir.path().join("real").join("meta.db");
+    let link = dir.path().join("link.db");
+    // Created through the target, so the link points at a file.
+    drop(SqliteMeta::open(&target, Policy::Tiered).unwrap());
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let m = SqliteMeta::open(&link, Policy::Tiered).unwrap();
+    mkfile(&m, ROOT_INO, "f", Policy::Tiered);
+    assert!(target.with_file_name("meta.db-wal").exists());
+    assert!(!dir.path().join("link.db-wal").exists());
+    m.make_durable().unwrap();
+    assert_eq!(m.wal_syncs.load(Ordering::SeqCst), 1);
+    assert_eq!(m.dir_syncs.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        m.wal.as_deref(),
+        Some(
+            &*std::fs::canonicalize(dir.path())
+                .unwrap()
+                .join("real/meta.db-wal")
+        )
+    );
+}

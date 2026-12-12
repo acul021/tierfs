@@ -934,7 +934,8 @@ pub struct SqliteMeta {
     /// Schema version of the database: `SCHEMA_VERSION`, or 1 for a
     /// database that `open_read_only` opened before its migration.
     version: i64,
-    /// The WAL file of a file-backed database, for `make_durable`.
+    /// The WAL file of a file-backed database, for `make_durable`: next to
+    /// the database file SQLite opened, with symbolic links resolved.
     wal: Option<PathBuf>,
     /// A commit with `synchronous = NORMAL` was attempted, or a commit
     /// failed, since the last successful durable commit or WAL sync: what a
@@ -969,7 +970,13 @@ impl SqliteMeta {
     /// call `retag(ROOT_INO, ..)` to update the rest of the tree.
     pub fn open(path: &Path, root_policy: Policy) -> Result<Self> {
         let conn = Connection::open(path).map_err(Fail::from)?;
-        let mut wal = path.as_os_str().to_owned();
+        // The WAL file lies next to the database file that SQLite opened,
+        // after it resolved symbolic links: take its name from SQLite.
+        let db = match conn.path() {
+            Some(p) if !p.is_empty() => PathBuf::from(p),
+            _ => std::fs::canonicalize(path).map_err(Error::Io)?,
+        };
+        let mut wal = db.into_os_string();
         wal.push("-wal");
         Self::init(conn, root_policy, Some(PathBuf::from(wal)))
     }
@@ -1969,22 +1976,21 @@ impl MetaStore for SqliteMeta {
         }
         if let Some(wal) = &self.wal {
             // The WAL holds every commit since the last checkpoint, and a
-            // checkpoint syncs the database file. A missing WAL has nothing
-            // to sync.
-            let exists = match std::fs::File::open(wal) {
-                Ok(f) => {
-                    f.sync_data().map_err(Error::Io)?;
-                    true
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                Err(e) => return Err(Error::Io(e)),
-            };
+            // checkpoint syncs the database file. SQLite keeps the WAL file
+            // while the connection is open, so a missing one means this is
+            // the wrong file, and nothing would be synced.
+            let f = std::fs::File::open(wal).map_err(|e| {
+                Error::Other(format!(
+                    "opening the WAL file {} to sync it: {e}",
+                    wal.display()
+                ))
+            })?;
+            f.sync_data().map_err(Error::Io)?;
             #[cfg(test)]
             self.wal_syncs.fetch_add(1, Ordering::SeqCst);
             // The WAL file was created after the open: its directory entry
-            // needs a sync of the directory, once. SQLite keeps the file
-            // until the last connection closes.
-            if exists && !self.wal_dir_synced.load(Ordering::SeqCst) {
+            // needs a sync of the directory, once.
+            if !self.wal_dir_synced.load(Ordering::SeqCst) {
                 let dir = match wal.parent() {
                     Some(d) if !d.as_os_str().is_empty() => d,
                     _ => Path::new("."),
