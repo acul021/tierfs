@@ -983,3 +983,8 @@ The draft has these known gaps, collected from the crate docs:
   write copies it under the lock, and the other handles wait for that copy.
 - The second eviction stage needs an L1 filesystem that can punch holes.
   Without it, the stage turns itself off after the first attempt.
+- Since 0.3.0 (schema version 3) the metadata keeps no digest of the
+  chunks in L2, only their slot `data` bits. Reads and `tierfs fsck` find
+  slots of L2 that lost their data (holes), not stale or foreign bytes in
+  L2. That follows from the threat model: tierfs is the only writer of L2
+  (see "Encryption" and "Assumptions").

@@ -217,7 +217,13 @@ neither layer, and blobs with a dirty chunk (written and not uploaded since)
 that is not in L1. It also lists blobs a store holds that the metadata
 does not mark in that layer: wasted space if the other layer holds every
 chunk of the blob, otherwise a copy that may be the only one of some chunk
-and must be kept. It exits with 0
+and must be kept. For blobs in L2 it lists those whose L2 file has a hole
+in a slot that the metadata says was uploaded with data (L2 lost data it
+had confirmed); it asks the filesystem for holes and reads nothing. In the
+plain layout only a slot that is a hole from end to end counts, since a
+filesystem may store blocks of zeros inside a slot as holes (ZFS with
+compression and a `recordsize` below 64 KiB does). A filesystem that
+reports no holes shows none. It exits with 0
 if everything matches, 1 if it found problems, and 2 on errors (for example
 a missing database). It opens the database read-only and needs no key, so it
 is safe to run while the filesystem is mounted, but only exact while it is
@@ -673,6 +679,13 @@ This is a draft. Among others:
   keep old bytes in slots that are zeros now, until they are written
   again; reads return zeros there (the slot bits say so), only the space
   stays used.
+- Since 0.3.0 the metadata keeps no digest of the chunks in L2, only which
+  slots hold data. Reads and `tierfs fsck` detect slots of L2 that lost
+  their data (holes), not stale or foreign bytes in L2: tierfs assumes it
+  is the only writer of L2 (see [Assumptions](#assumptions)). With
+  `encrypt = true` the authentication of each slot still rejects corrupted
+  slots and slots moved from elsewhere, but not an older copy of the same
+  slot.
 - The crate docs (`cargo doc --open`) list the known gaps of each layer.
   [DESIGN.md](DESIGN.md) summarizes them.
 

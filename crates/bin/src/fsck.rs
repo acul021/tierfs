@@ -15,7 +15,14 @@
 //! `data` bits of `tierfs_core::ChunkMap`): a hole there means L2 lost
 //! data that it had confirmed with a sync. The check asks the filesystem
 //! of L2 for holes (`SEEK_HOLE`), one call per run of such slots, and reads
-//! nothing. A filesystem that does not report holes shows none.
+//! nothing. A filesystem that does not report holes shows none. In the
+//! plain layout a filesystem may also store blocks of zeros inside a slot
+//! with data as holes (ZFS with compression and a record size below
+//! 64 KiB does): a run with a hole is then checked slot by slot, and only
+//! a slot that is a hole from end to end (or past the end of the file)
+//! counts. It finds no stale or foreign bytes in L2, only holes: the
+//! metadata keeps no digest of the chunks since schema 3, and tierfs is
+//! the only writer of L2.
 //!
 //! It opens the database read-only and changes nothing, so it is safe to
 //! run while the filesystem is mounted. Its results are only exact while it
@@ -367,6 +374,11 @@ fn slot_bytes(format: Format, a: u64, b: u64, size: u64) -> (u64, u64) {
 
 /// True if the L2 file of the blob with chunk map `map` has a hole in (or
 /// ends before the end of) a run of slots that the map says hold data.
+///
+/// In the plain layout a slot counts as lost only if all of it is a hole:
+/// a filesystem may store blocks of zeros inside a slot with data as holes
+/// (ZFS with compression and records smaller than a slot does). The
+/// encrypted layout has no runs of zeros inside a stored slot.
 fn lacks_data(file: &dyn BlobFile, map: &ChunkMap, format: Format) -> Result<bool> {
     let n = map.data.len();
     let mut s = 0;
@@ -380,8 +392,18 @@ fn lacks_data(file: &dyn BlobFile, map: &ChunkMap, format: Format) -> Result<boo
             s += 1;
         }
         let (start, end) = slot_bytes(format, a, s, map.size);
-        if file.has_hole(start, end - start)? {
+        if !file.has_hole(start, end - start)? {
+            continue;
+        }
+        if format == Format::Encrypted || file.len()? < end {
             return Ok(true);
+        }
+        // Some slot of the run must be a hole from end to end.
+        for t in a..s {
+            let (x, y) = slot_bytes(format, t, t + 1, map.size);
+            if !file.has_data(x, y - x)? {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -878,6 +900,32 @@ mod tests {
             if f.has_hole(0, d).unwrap() && !f.has_hole(d, 0).unwrap() {
                 let r = fsck(&m, &l1, Some((&l2, format))).unwrap();
                 assert_eq!(r.l2_data_holes, vec![id], "{format:?}");
+            }
+            drop(f);
+            if format == Format::Encrypted {
+                continue;
+            }
+            // Slot 1 with data only in its first and last 4 KiB, the rest
+            // a hole: the filesystem made holes of zero blocks, the slot
+            // is not lost.
+            let blk = 4096;
+            let mut partial = good.clone();
+            partial[(a as usize + slot + blk)..(a as usize + 2 * slot - blk)].fill(0);
+            let f = l2.create(id).unwrap();
+            f.set_len(partial.len() as u64).unwrap();
+            for (off, piece) in partial.chunks(blk).enumerate() {
+                if piece.iter().any(|&x| x != 0) {
+                    f.write_at(piece, (off * blk) as u64).unwrap();
+                }
+            }
+            f.sync().unwrap();
+            drop(f);
+            l2.commit(id).unwrap();
+            let f = l2.open(id, false).unwrap();
+            let inner = (a as usize + slot + blk) as u64;
+            if f.has_hole(inner, (slot - 2 * blk) as u64).unwrap() {
+                let r = fsck(&m, &l1, Some((&l2, format))).unwrap();
+                assert!(r.l2_data_holes.is_empty(), "{r:?}");
             }
         }
     }
