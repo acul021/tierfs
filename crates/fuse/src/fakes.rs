@@ -193,6 +193,8 @@ pub struct MemMeta {
     pub durable: std::sync::atomic::AtomicU32,
     /// Test hook: runs at the start of every `setattr`.
     pub on_setattr: Mutex<Option<SetattrHook>>,
+    /// Test hook: runs at the start of every `retag`.
+    pub on_retag: Mutex<Option<SetattrHook>>,
 }
 
 pub type SetattrHook = Box<dyn Fn(&MemMeta) + Send + Sync>;
@@ -224,6 +226,7 @@ impl MemMeta {
             fail_unlinks: std::sync::atomic::AtomicU32::new(0),
             durable: std::sync::atomic::AtomicU32::new(0),
             on_setattr: Mutex::new(None),
+            on_retag: Mutex::new(None),
             s: Mutex::new(State {
                 nodes,
                 dentries: BTreeMap::new(),
@@ -587,6 +590,9 @@ impl MetaStore for MemMeta {
 
     fn retag(&self, ino: Ino, resolver: &dyn PolicyResolver) -> Result<()> {
         use std::sync::atomic::Ordering;
+        if let Some(hook) = self.on_retag.lock().unwrap().as_ref() {
+            hook(self);
+        }
         if self
             .fail_retags
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))

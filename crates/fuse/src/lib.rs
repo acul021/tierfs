@@ -988,17 +988,30 @@ impl<E: Engine> TierFs<E> {
             tries += 1;
             if tries == RETAG_TRIES {
                 warn!("marking inode {} for early upload failed: {e}", attr.ino);
-                // The name may lead to another file by now: a rename may
-                // have run between the tries.
+                // The name may lead to another file by now: a rename or
+                // an unlink may have run between the tries. Only a file
+                // that is still there under another name needs the
+                // operator.
                 let removed = match self.meta.lookup(parent, name) {
                     Ok(a) if a.ino == attr.ino => self
                         .meta
                         .unlink(parent, name)
                         .map(|rel| self.release_orphans(rel.orphaned)),
-                    Ok(_) => Err(Error::Other(format!(
-                        "the name leads to another file now, inode {} was renamed",
-                        attr.ino
-                    ))),
+                    Ok(_) | Err(Error::NotFound) => {
+                        let unlinked = {
+                            let f = lock(&self.files);
+                            f.unlinked.contains(&attr.ino) || f.reaping.contains(&attr.ino)
+                        };
+                        match self.meta.getattr(attr.ino) {
+                            Err(Error::NotFound) => Ok(()),
+                            Ok(_) if unlinked => Ok(()),
+                            Ok(_) => Err(Error::Other(format!(
+                                "inode {} has another name now",
+                                attr.ino
+                            ))),
+                            Err(e2) => Err(e2),
+                        }
+                    }
                     Err(e2) => Err(e2),
                 };
                 // The file stays without the early flag until the next

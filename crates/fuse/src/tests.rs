@@ -1613,6 +1613,39 @@ fn a_failed_cleanup_of_a_failed_create_is_logged_as_an_error_with_the_path() {
     );
 }
 
+/// A new file that another process unlinked between the retag tries of
+/// its create leaves nothing to clean up: no error tells the operator to
+/// remove it.
+#[test]
+fn a_failed_create_whose_file_was_unlinked_meanwhile_logs_no_cleanup() {
+    capture_logs();
+    let meta = Arc::new(MemMeta::new(Policy::Tiered));
+    let l1 = Arc::new(MemStore::default());
+    let tier = Arc::new(FakeTier::new(meta.clone(), l1.clone()));
+    let fs = TierFs::new(meta.clone(), tier.clone(), Arc::new(EarlyPrefixes));
+    let dir = fs
+        .op_mkdir(ROOT_INO, n("early"), 0o755, 0, 0, 0)
+        .unwrap()
+        .ino;
+    let name = "unlinked-during-a-failed-create";
+    meta.fail_retags.store(100, Ordering::SeqCst);
+    *meta.on_retag.lock().unwrap() = Some(Box::new(move |m: &MemMeta| {
+        let _ = m.unlink(dir, n(name));
+    }));
+    assert!(fs
+        .op_mknod(dir, n(name), libc::S_IFREG | 0o644, 0, 0, 0)
+        .is_err());
+    meta.fail_retags.store(0, Ordering::SeqCst);
+    *meta.on_retag.lock().unwrap() = None;
+    let logs = LOGS.lock().unwrap();
+    assert!(
+        !logs
+            .iter()
+            .any(|(l, m)| *l == log::Level::Error && m.contains(name)),
+        "{logs:?}"
+    );
+}
+
 #[test]
 fn fsyncdir_makes_the_metadata_durable() {
     let e = env();
