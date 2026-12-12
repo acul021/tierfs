@@ -206,6 +206,14 @@ pub trait BlobFile: Send + Sync {
         let _ = (offset, len);
         Err(Error::Unsupported)
     }
+    /// False if the bytes `offset..offset + len` are known to hold no data:
+    /// a hole of a sparse file (never written, or punched), which reads as
+    /// zeros and takes no space. True if they may hold data. The default
+    /// returns true.
+    fn has_data(&self, offset: u64, len: u64) -> Result<bool> {
+        let _ = (offset, len);
+        Ok(true)
+    }
 }
 
 /// A flat store of blobs keyed by [`BlobId`]. One instance per layer.

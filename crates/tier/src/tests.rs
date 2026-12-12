@@ -58,6 +58,26 @@ struct Shared {
     fail_sync: AtomicBool,
     /// Number of `set_len` calls.
     set_lens: AtomicUsize,
+    /// `set_len` growth leaves a hole (in `punched`), like a sparse file.
+    sparse: AtomicBool,
+}
+
+/// Removes `a..b` from the holes `m`, splitting the ones it cuts.
+fn carve(m: &mut BTreeMap<u64, u64>, a: u64, b: u64) {
+    let hit: Vec<(u64, u64)> = m
+        .iter()
+        .filter(|&(&s, &e)| s < b && e > a)
+        .map(|(&s, &e)| (s, e))
+        .collect();
+    for (s, e) in hit {
+        m.remove(&s);
+        if s < a {
+            m.insert(s, a);
+        }
+        if e > b {
+            m.insert(b, e);
+        }
+    }
 }
 
 type WriteHook = Box<dyn Fn(BlobId) + Send + Sync>;
@@ -94,6 +114,7 @@ impl MemStore {
                 punched: Mutex::new(HashMap::new()),
                 fail_sync: AtomicBool::new(false),
                 set_lens: AtomicUsize::new(0),
+                sparse: AtomicBool::new(false),
             }),
         })
     }
@@ -195,15 +216,49 @@ impl BlobFile for MemFile {
         d[offset as usize..end].copy_from_slice(buf);
         drop(d);
         if let Some(m) = lock(&self.s.punched).get_mut(&(Arc::as_ptr(&self.data) as usize)) {
-            let (a, b) = (offset, end as u64);
-            m.retain(|&s, &mut e| e <= a || s >= b);
+            carve(m, offset, end as u64);
         }
         Ok(())
     }
     fn set_len(&self, len: u64) -> Result<()> {
         self.s.set_lens.fetch_add(1, Ordering::SeqCst);
-        lock(&self.data).resize(len as usize, 0);
+        let mut d = lock(&self.data);
+        let old = d.len() as u64;
+        d.resize(len as usize, 0);
+        drop(d);
+        let mut punched = lock(&self.s.punched);
+        let key = Arc::as_ptr(&self.data) as usize;
+        if len < old {
+            if let Some(m) = punched.get_mut(&key) {
+                carve(m, len, u64::MAX);
+            }
+        } else if len > old && self.s.sparse.load(Ordering::SeqCst) {
+            punched.entry(key).or_default().insert(old, len);
+        }
         Ok(())
+    }
+    fn has_data(&self, offset: u64, len: u64) -> Result<bool> {
+        let size = lock(&self.data).len() as u64;
+        let (a, b) = (offset.min(size), offset.saturating_add(len).min(size));
+        let mut holes = BTreeMap::new();
+        if let Some(m) = lock(&self.s.punched).get(&(Arc::as_ptr(&self.data) as usize)) {
+            holes = m.clone();
+        }
+        // Data is what the holes leave of a..b.
+        let mut pos = a;
+        for (&s, &e) in holes.range(..b) {
+            if e <= pos {
+                continue;
+            }
+            if s > pos {
+                return Ok(true);
+            }
+            pos = e;
+            if pos >= b {
+                return Ok(false);
+            }
+        }
+        Ok(pos < b)
     }
     fn len(&self) -> Result<u64> {
         Ok(lock(&self.data).len() as u64)
@@ -220,10 +275,12 @@ impl BlobFile for MemFile {
         let b = (offset.saturating_add(len) as usize).min(d.len());
         d[a..b].fill(0);
         drop(d);
-        lock(&self.s.punched)
-            .entry(Arc::as_ptr(&self.data) as usize)
-            .or_default()
-            .insert(a as u64, b as u64);
+        let mut punched = lock(&self.s.punched);
+        let m = punched.entry(Arc::as_ptr(&self.data) as usize).or_default();
+        carve(m, a as u64, b as u64);
+        if a < b {
+            m.insert(a as u64, b as u64);
+        }
         Ok(())
     }
 }

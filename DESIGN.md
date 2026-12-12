@@ -225,6 +225,15 @@ without open writers). A blob with no chunk in L2 and no `upload_early`
 inode is uploaded whole, as before. A blob whose chunks are all uploaded is
 clean, so moving a finished early file to a tiered path uploads nothing.
 
+A chunk that is a hole in the L1 file (`SEEK_DATA` finds no data in it:
+the file grew over it with `truncate` or after a `fallocate` reservation,
+and nothing was written there) is uploaded without data. If it lies past
+the old length of the L2 blob, growing the L2 blob made it a hole there
+too, which reads as zeros in both stores; inside the old length the upload
+punches the range in L2 (or writes zeros where L2 cannot punch). The chunk
+is then clean with the digest of its zeros. On stores that cannot tell
+holes (the default of `BlobFile::has_data`), every chunk counts as data.
+
 Writing an encrypted L2 blob chunk by chunk needs no format change. The
 blob keeps its salt from its creation on, and the associated data of every
 64 KiB chunk binds the chunk index, so chunks can be written in any order
@@ -290,8 +299,10 @@ chunk is read from L2, which has it. The
 evictor holds the blob's claim and an exclusive lock that every read of the
 blob's L1 file holds shared, so no read sees a chunk vanish between its
 choice of L1 and its read. A blob that is being read is skipped for that
-pass. The punched bytes do not count as outstanding in the blob's
-`fallocate` reservation, which keeps its length. A fetch for a write or for a pinned
+pass. It skips chunks that are holes in the L1 file: punching them would
+free nothing. The punched bytes do not count as outstanding in the blob's
+`fallocate` reservation, which keeps its length; since only chunks with
+data are punched, a reserved range that was never written stays promised. A fetch for a write or for a pinned
 inode (`ensure_l1`) of a blob with punched chunks copies those chunks back
 into the L1 file in place; a whole fetch would replace the dirty chunks.
 It holds the blob's claim while it copies. Once a punched blob is clean,

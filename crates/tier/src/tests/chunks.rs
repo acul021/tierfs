@@ -1394,3 +1394,58 @@ fn an_upload_whose_record_may_have_failed_leaves_the_next_write_dirty() {
     e.tier.punch_pass(u64::MAX, 0).expect("punch");
     assert_eq!(read_range(&w, 10, 3), b"NEW".to_vec());
 }
+
+#[test]
+fn chunks_that_were_never_written_are_neither_uploaded_nor_punched() {
+    let e = env();
+    e.l1.s.sparse.store(true, Ordering::SeqCst);
+    let w = early_file(&e, &pattern(10, 3));
+    // A reservation of 8 chunks, and the file extended over them.
+    e.tier.reserve(E, 8 * C).expect("reserve");
+    w.set_len(8 * C).expect("extend");
+    e.tier.invalidate_outstanding();
+    assert_eq!(e.tier.outstanding_reservations(), 8 * C - 10);
+    let l2_writes = count_writes(&e.l2);
+    assert_eq!(e.tier.upload_pass().expect("upload"), 1);
+    let map = e.meta.map(E);
+    assert!(!map.dirty.any() && map.l2.all());
+    // Only chunk 0 has data: one chunk of writes (1 MiB pieces).
+    assert_eq!(l2_writes.load(Ordering::SeqCst), CU / COPY_BUF);
+    let l2 = e.l2.get(E).expect("l2");
+    assert_eq!(l2.len() as u64, 8 * C);
+    assert!(l2[CU..].iter().all(|&b| b == 0));
+    // Only chunk 0 is punched; the holes stay in L1.
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).expect("punch"), 1);
+    assert_eq!(
+        bits(&e.meta.map(E).l1),
+        vec![false, true, true, true, true, true, true, true]
+    );
+    e.tier.invalidate_outstanding();
+    // The punched chunk 0 comes off the reservation, the holes do not.
+    assert_eq!(e.tier.outstanding_reservations(), 7 * C);
+    // A write into a reserved hole needs no space and copies nothing.
+    let reads = e.l2.read_bytes();
+    assert_eq!(e.tier.write_need(E, 5 * C, 5 * C + 1), 0);
+    w.write_at(b"x", 5 * C).expect("write");
+    assert_eq!(e.l2.read_bytes(), reads);
+    assert_eq!(read_range(&w, 5 * C, 1), b"x".to_vec());
+}
+
+#[test]
+fn a_hole_chunk_inside_the_l2_blob_is_punched_there() {
+    let e = env();
+    e.l1.s.sparse.store(true, Ordering::SeqCst);
+    let data = pattern(2 * CU, 9);
+    let w = early_file(&e, &data);
+    e.tier.upload_pass().expect("upload");
+    // Chunk 0 is punched out of L1 by a truncation to 0 and a regrowth:
+    // the L1 file has a hole there, L2 still has the old bytes.
+    w.set_len(0).expect("truncate");
+    w.set_len(2 * C).expect("extend");
+    w.write_at(b"tail", 2 * C - 4).expect("write");
+    e.tier.upload_pass().expect("upload");
+    let l2 = e.l2.get(E).expect("l2");
+    assert!(l2[..CU].iter().all(|&b| b == 0), "old bytes left in L2");
+    assert_eq!(&l2[2 * CU - 4..], b"tail");
+    assert!(!e.meta.map(E).dirty.any());
+}

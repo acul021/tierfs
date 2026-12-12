@@ -104,6 +104,13 @@ impl BlobFile for MemFile {
         data[start..end].fill(0);
         Ok(())
     }
+    /// Zeros count as a hole.
+    fn has_data(&self, offset: u64, len: u64) -> Result<bool> {
+        let data = self.data.lock().unwrap();
+        let start = (offset as usize).min(data.len());
+        let end = (offset.saturating_add(len) as usize).min(data.len());
+        Ok(data[start..end].iter().any(|&b| b != 0))
+    }
 }
 
 impl MemStore {
@@ -1288,6 +1295,22 @@ fn punch_hole_frees_whole_chunks_only() {
     let got = read_all(&*f).unwrap();
     assert_eq!(&got[CHUNK + 5..CHUNK + 8], b"xyz");
     assert!(got[CHUNK..CHUNK + 5].iter().all(|&b| b == 0));
+}
+
+#[test]
+fn has_data_asks_about_the_slots_of_the_range() {
+    let (_mem, enc) = setup();
+    let id = BlobId(901);
+    let data = pattern(3 * CHUNK + 100, 4);
+    make_blob(&enc, id, &data);
+    let f = enc.open(id, true).unwrap();
+    f.set_len(8 * CHUNK_SIZE).unwrap();
+    f.punch_hole(CHUNK_SIZE, CHUNK_SIZE).unwrap();
+    assert!(f.has_data(0, 10).unwrap());
+    assert!(!f.has_data(CHUNK_SIZE, CHUNK_SIZE).unwrap());
+    assert!(f.has_data(CHUNK_SIZE, CHUNK_SIZE + 1).unwrap());
+    assert!(!f.has_data(5 * CHUNK_SIZE, 3 * CHUNK_SIZE).unwrap());
+    assert!(!f.has_data(0, 0).unwrap());
 }
 
 /// The tier engine uploads a blob to L2 in pieces (4 MiB chunks there; two

@@ -232,6 +232,9 @@ impl BlobFile for MixedFile {
     fn punch_hole(&self, offset: u64, len: u64) -> Result<()> {
         self.l1.punch_hole(offset, len)
     }
+    fn has_data(&self, offset: u64, len: u64) -> Result<bool> {
+        self.l1.has_data(offset, len)
+    }
 }
 
 /// The chunks a write marked dirty before its data reached L1. Ends the
@@ -1009,8 +1012,12 @@ impl Tier {
             r => r?,
         };
         let mut buf = vec![0u8; (b - a) as usize];
+        // A chunk that is a hole in L1 (never written since the file grew
+        // over it, or a reservation) holds only zeros: it needs no data in
+        // L2, only a hole there too.
+        let hole = !src.has_data(a, b - a)?;
         let mut got = 0;
-        while got < buf.len() {
+        while !hole && got < buf.len() {
             let n = src.read_at(&mut buf[got..], a + got as u64)?;
             if n == 0 {
                 // L1 is shorter than the metadata says (a write in
@@ -1041,11 +1048,24 @@ impl Tier {
         // The length first: growing the L2 blob rewrites the encrypted
         // tail at its old length, which lies in a chunk that is dirty (see
         // the crate docs). The chunk write then never grows it.
-        if dst.len()? != size {
+        let old_len = dst.len()?;
+        if old_len != size {
             dst.set_len(size)?;
         }
+        // A hole chunk past the old L2 length is a hole of the L2 blob now
+        // (both stores leave growth sparse). Inside it, L2 may hold bytes
+        // of an earlier upload: punch them, or write the zeros where L2
+        // cannot punch.
+        let mut write = !hole;
+        if hole && a < old_len {
+            match dst.punch_hole(a, b - a) {
+                Ok(()) => {}
+                Err(Error::Unsupported) => write = true,
+                Err(e) => return Err(e),
+            }
+        }
         let mut off = 0usize;
-        while off < buf.len() {
+        while write && off < buf.len() {
             claim.check()?;
             let n = (buf.len() - off).min(COPY_BUF);
             dst.write_at(&buf[off..off + n], a + off as u64)?;
@@ -1088,7 +1108,7 @@ impl Tier {
                 m.chunk_reuploaded(id);
             }
         }
-        Ok(ChunkUpload::Clean(b - a))
+        Ok(ChunkUpload::Clean(if write { b - a } else { 0 }))
     }
 
     // -- second eviction stage -------------------------------------------------
@@ -1174,6 +1194,13 @@ impl Tier {
             if !st.map.punchable(k) || m.writing > 0 || m.filling {
                 continue;
             }
+            let (a, b) = st.map.chunk_range(k);
+            // A hole in L1 (never written) frees nothing; punched, it would
+            // only cost a copy of zeros from L2 at its next write, and the
+            // space it never took would come off the blob's reservation.
+            if !file.has_data(a, b - a)? {
+                continue;
+            }
             // Checked again for every chunk: a rename or link since the
             // candidate query may have put the blob under a pinned path
             // without `upload_early`. One that comes after this check is
@@ -1191,7 +1218,6 @@ impl Tier {
                 return Err(e);
             }
             cell.set_holes(&st);
-            let (a, b) = st.map.chunk_range(k);
             if let Err(e) = file.punch_hole(a, b - a) {
                 if matches!(e, Error::Unsupported) {
                     // Nothing was punched: the chunk is still in L1, and

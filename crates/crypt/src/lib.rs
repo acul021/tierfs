@@ -1102,6 +1102,19 @@ impl BlobFile for EncryptedFile {
         self.inner.sync()
     }
 
+    /// Asks the inner file about the slots of the chunks the range touches:
+    /// a slot that was never written or was punched is a hole.
+    fn has_data(&self, offset: u64, len: u64) -> Result<bool> {
+        if len == 0 {
+            return Ok(false);
+        }
+        let first = offset / CHUNK_SIZE;
+        let last = (offset.saturating_add(len) - 1) / CHUNK_SIZE;
+        let start = slot_off(first)?;
+        let stop = slot_off(last)?.saturating_add(SLOT_SIZE);
+        self.inner.has_data(start, stop - start)
+    }
+
     /// Punches the slots of the chunks that lie entirely inside the range
     /// and inside the plaintext length. A punched slot is all zeros on
     /// disk, a hole, and reads as zeros. Partly covered chunks at the edges

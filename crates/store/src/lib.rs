@@ -435,6 +435,32 @@ impl BlobFile for LocalBlobFile {
             }
         }
     }
+
+    /// `lseek` with `SEEK_DATA`: the range has data if the next data at or
+    /// after `offset` starts inside it. A filesystem without support for
+    /// holes reports the whole file as data.
+    fn has_data(&self, offset: u64, len: u64) -> Result<bool> {
+        use std::os::fd::AsRawFd;
+        if len == 0 {
+            return Ok(false);
+        }
+        let Ok(off) = libc::off_t::try_from(offset) else {
+            return Ok(false);
+        };
+        // SAFETY: lseek on a descriptor this file owns. Positioned I/O
+        // does not use the file offset it moves.
+        let rc = unsafe { libc::lseek(self.file.as_raw_fd(), off, libc::SEEK_DATA) };
+        if rc < 0 {
+            let e = io::Error::last_os_error();
+            return match e.raw_os_error() {
+                // No data at or after `offset`.
+                Some(libc::ENXIO) => Ok(false),
+                Some(code) if code == libc::EINVAL || code == libc::EOPNOTSUPP => Ok(true),
+                _ => Err(io_err(e)),
+            };
+        }
+        Ok((rc as u64) < offset.saturating_add(len))
+    }
 }
 
 /// Converts an I/O error. ENOSPC and EDQUOT become `Error::NoSpace`, so the
@@ -520,6 +546,28 @@ mod tests {
         drop(f);
         let a = s.allocated(b).unwrap();
         assert!(a <= (2 << 20) + 65536, "punched range still allocated: {a}");
+    }
+
+    #[test]
+    fn has_data_sees_holes_of_sparse_files() {
+        let (_dir, s) = store();
+        let b = id(78);
+        put(&s, b, &vec![7u8; 1 << 20]);
+        let f = s.open(b, true).unwrap();
+        f.set_len(16 << 20).unwrap();
+        f.write_at(b"x", 12 << 20).unwrap();
+        assert!(f.has_data(0, 1 << 20).unwrap());
+        assert!(f.has_data(8 << 20, 8 << 20).unwrap());
+        // Filesystems without hole support report data everywhere.
+        let sparse = !f.has_data(4 << 20, 4 << 20).unwrap();
+        if sparse {
+            f.punch_hole(0, 1 << 20).unwrap();
+            assert!(!f.has_data(0, 1 << 20).unwrap());
+            assert!(!f.has_data(13 << 20, 3 << 20).unwrap());
+        } else {
+            eprintln!("filesystem without SEEK_DATA support, holes not checked");
+        }
+        assert!(!f.has_data(0, 0).unwrap());
     }
 
     #[test]
