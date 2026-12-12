@@ -130,9 +130,11 @@
 //! other writers of that state wait on its condvar and then check again, so
 //! the blob is copied once.
 //!
-//! Lock order: `reserving` first (held by `reserve`, by the admission of a
-//! fetch and by `ensure_l1` across the space check, the eviction pass and
-//! the start of the fetch, so it comes before everything those take); then
+//! Lock order (the whole list, with every wait, is in DESIGN.md, "Locks
+//! and waits"): a truncation's resize hold first, then `reserving` (held
+//! by `reserve`, by the admission of a fetch and by `ensure_l1` across the
+//! space check, the eviction pass and the start of the fetch, so it comes
+//! before everything those take); then
 //! `files` before state locks; two state locks only in `share`, in inode
 //! order; a state lock may be followed by `counts` or `busy`.
 //! `outstanding` and `episodes` are leaves: nothing else is locked while
@@ -392,8 +394,10 @@
 //! I/O (the punch itself is the exception: one `fallocate`). The `punch`
 //! lock comes before the cell lock; readers take it without a state lock,
 //! and the evictor only tries it. A claim (the `busy` map) comes before
-//! the cell lock. A truncation's hold comes after the state lock; a fill
-//! holds no state lock and waits for no claim while it runs.
+//! the cell lock. A truncation's hold comes before the state lock (or is
+//! taken under it without waiting for another hold); a fill holds no
+//! state lock and waits for no claim while it runs, and a fill under a
+//! claim waits for no hold.
 //!
 //! # Metrics
 //!

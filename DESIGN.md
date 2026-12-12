@@ -515,6 +515,88 @@ Every tiering series has a `rule` label taken from the matching
 `[[rule]]`, so the answer can differ per directory. The number of series
 grows with the number of rules, not the number of files.
 
+## Locks and waits
+
+The engine takes its locks in this order, outermost first. A thread that
+holds one of them takes only locks further down the list, and it waits
+only for the things listed with the locks it holds.
+
+1. The space of a write (`wait_for_write_space`). Not a lock, but taken
+   first: a write waits for its L1 space before it takes anything else.
+2. The resize hold of a blob (`ChunkCell::hold_resize`), taken by a
+   truncation before the state lock and held until the new length is
+   recorded.
+3. `reserving`, held across the space check of a fetch, a fill, a copy on
+   write or a reservation, including the eviction pass that check may run.
+4. The engine's table of open inodes (`files`). Only `share` holds it
+   while it takes state locks.
+5. The state lock of an inode. Two only in `share`, in inode order. Never
+   held together with `reserving`: the evictor, which runs under
+   `reserving`, only tries state locks.
+6. The claim of a blob (the `busy` map). A fetch, an upload of a chunk or
+   a whole blob, an eviction, a fill (`fill_l1`) and a delete each hold
+   one.
+7. The `punch` lock of a blob: shared by reads of its L1 file, exclusive
+   by the second eviction stage, which only tries it and skips a blob that
+   is being read.
+8. The `rewrite` lock of a blob: shared by reads from L2, exclusive by a
+   chunk upload under its claim.
+9. The cell lock of a blob (one at a time; the table of cells is never
+   held with it), or the state of a fetch.
+10. The connection lock of the metadata, a leaf. A cell lock is held
+    across a metadata call, never across L1 or L2 I/O except the
+    `fallocate` of a punch.
+
+The FUSE layer's namespace lock is outside this list: it is held only
+across metadata calls, and the deletes of orphaned blobs go to the reaper
+thread. Small tables (`counts`, the retry lists, the queues, the episode
+map) are leaves.
+
+The waits, with what the waiting thread holds:
+
+- A write waits for space (up to `write_wait_timeout`) holding nothing.
+- `hold_resize` waits for the running fills and for another truncation's
+  hold, holding only the write's space. A fill copies one chunk between
+  two checks and waits for nothing while it copies.
+- A write under its state lock waits for a fill to end its copy of a chunk
+  the write touches (`filling`), and a truncation under the state lock
+  that has no hold yet waits for the running fills
+  (`hold_resize_locked`). It does not wait for another truncation: it
+  returns `Begin::Retry`, and `modify` waits (`wait_resizes`, or
+  `hold_resize` for a truncation) after it dropped the state lock.
+- `prefill` waits for a truncation of the blob before each chunk, holding
+  nothing. `fill_l1` waits for the claim holding nothing; under the claim
+  it never waits for a truncation (the truncating thread may need the
+  claim to bring the blob into L1). It lets go of the claim, waits for the
+  truncation, and starts over. Its wait for another thread's copy of a
+  chunk checks the claim's cancel flag and shutdown every 100 ms.
+- A writer of an inode waits on the state's condition variable while
+  another writer of the same inode copies the blob on write; the copier
+  takes `reserving` without the state lock.
+- `ready` drops the state lock before it brings a blob into L1
+  (`ensure_l1`) and before it waits for a claim to change (a reader that
+  meets an eviction in its window). The truncating thread may do this
+  while it holds its resize hold; it then waits for the claim (`fill_l1`,
+  or `start_for_write` for a whole fetch), and no claim holder waits for
+  a resize hold.
+- A delete waits for the claim and cancels the holder. An upload, a
+  fetch and a fill check the cancel flag at every 1 MiB piece and in their
+  waits; an eviction ends after its metadata calls (an undo that keeps
+  failing keeps the claim until it succeeds or the engine stops). The
+  delete's sync of the metadata runs under the claim, without other
+  locks.
+- A chunk upload waits for the reads from L2 in progress in steps of
+  100 ms under its claim, checking the cancel flag. Reads that start while
+  it waits wait for it. Those reads hold at most the `punch` lock, which
+  the upload does not take.
+- A fetch's runner and its readers wait for chunks that another of them
+  copies, and the end of a fetch waits for the readers inside it; they
+  hold no lock while they copy. `ensure_l1` waits for a fetch it joined.
+
+So no cycle forms: the resize hold, `reserving`, state locks and claims
+are each awaited only by threads that hold locks above them in the list,
+and the holders of a lock never wait for a lock above it.
+
 ## Assumptions
 
 tierfs is correct only under these assumptions:
