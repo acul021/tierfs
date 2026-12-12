@@ -90,9 +90,16 @@ impl Report {
             && self.corrupt.is_empty()
     }
 
-    /// Writes the report as text, one problem per line. `mounted`: a tierfs
-    /// instance serves the database right now (it holds the lock file).
-    pub fn print(&self, out: &mut impl std::io::Write, mounted: bool) -> std::io::Result<()> {
+    /// Writes the report as text, one problem per line: the blob id and,
+    /// with `meta`, the paths of the files that use it
+    /// (`MetaStore::blob_paths`; blobs unknown to the metadata have none).
+    /// `mounted`: a tierfs instance may serve the database right now.
+    pub fn print(
+        &self,
+        out: &mut impl std::io::Write,
+        mounted: bool,
+        meta: Option<&dyn MetaStore>,
+    ) -> std::io::Result<()> {
         if mounted {
             writeln!(
                 out,
@@ -147,7 +154,16 @@ impl Report {
             }
             writeln!(out, "{} blobs {what}:", ids.len())?;
             for id in ids {
-                writeln!(out, "  {id}")?;
+                let paths = meta
+                    .and_then(|m| m.blob_paths(*id).ok())
+                    .unwrap_or_default();
+                if paths.is_empty() {
+                    writeln!(out, "  {id}")?;
+                } else {
+                    let paths: Vec<String> =
+                        paths.iter().map(|p| p.display().to_string()).collect();
+                    writeln!(out, "  {id}  {}", paths.join(", "))?;
+                }
             }
         }
         if self.is_clean() {
@@ -416,9 +432,15 @@ mod tests {
         assert_eq!(r.dirty_lost, vec![gone_id]);
         assert!(!r.is_clean());
         let mut out = Vec::new();
-        r.print(&mut out, false).unwrap();
+        r.print(&mut out, false, Some(&m)).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains(&stray1.to_hex()));
+        // Known blobs show the paths of their files.
+        let line = text
+            .lines()
+            .find(|l| l.contains(&gone_id.to_hex()))
+            .expect("a line of the blob without a copy");
+        assert!(line.ends_with("  /gone"), "{line}");
     }
 
     #[test]
@@ -520,7 +542,7 @@ mod tests {
         assert!(r.l1_unmarked.is_empty(), "not wasted space");
         assert!(!r.is_clean());
         let mut out = Vec::new();
-        r.print(&mut out, false).unwrap();
+        r.print(&mut out, false, None).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("do not delete the L1 file"), "{text}");
     }
@@ -566,7 +588,7 @@ mod tests {
         };
         let text = |mounted: bool| {
             let mut out = Vec::new();
-            r.print(&mut out, mounted).unwrap();
+            r.print(&mut out, mounted, None).unwrap();
             String::from_utf8(out).unwrap()
         };
         let unmounted = text(false);
@@ -621,7 +643,7 @@ mod tests {
         assert_eq!(r.l2_unmarked_keep, vec![b_id]);
         assert!(r.l2_unmarked.is_empty(), "{r:?}");
         let mut out = Vec::new();
-        r.print(&mut out, false).unwrap();
+        r.print(&mut out, false, None).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("may hold the only copy"), "{text}");
         // With the other layer complete, the unmarked copies are wasted.
@@ -764,7 +786,7 @@ mod tests {
         assert!(r.l1_unknown.is_empty(), "a corrupt blob is still known");
         assert!(!r.is_clean());
         let mut out = Vec::new();
-        r.print(&mut out, false).unwrap();
+        r.print(&mut out, false, None).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("corrupt chunk state"), "{text}");
         assert!(text.contains(&bad.to_string()), "{text}");

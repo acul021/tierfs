@@ -151,10 +151,43 @@ fn run_fsck(config: &Path) -> Result<bool> {
     };
     // Read-only: fsck never changes the database, also while it is mounted.
     let meta = SqliteMeta::open_read_only(&cfg.db)?;
+    // Before and after the scan: a mount that started or ended during it
+    // makes its results just as unreliable.
+    let before = instance_running(&cfg.db);
     let report = fsck::fsck(&meta, &l1, l2.as_ref().map(|s| s as &dyn BlobStore))?;
-    let mounted = instance_running(&cfg.db)?;
-    report.print(&mut std::io::stdout().lock(), mounted)?;
+    let after = instance_running(&cfg.db);
+    let (mounted, note) = mount_state(before, after);
+    let mut out = std::io::stdout().lock();
+    if let Some(note) = note {
+        use std::io::Write;
+        writeln!(out, "{note}")?;
+    }
+    report.print(&mut out, mounted, Some(&meta))?;
     Ok(report.is_clean())
+}
+
+/// Whether fsck must treat the filesystem as mounted, from the probes
+/// (`instance_running`) before and after its scan: if either saw a running
+/// instance, or either failed. A failed probe also gives a line for the
+/// report.
+fn mount_state(before: Result<bool>, after: Result<bool>) -> (bool, Option<String>) {
+    let mut mounted = false;
+    let mut errors = Vec::new();
+    for r in [before, after] {
+        match r {
+            Ok(m) => mounted |= m,
+            Err(e) => errors.push(e.to_string()),
+        }
+    }
+    if errors.is_empty() {
+        return (mounted, None);
+    }
+    let note = format!(
+        "WARNING: could not tell whether the filesystem is mounted ({}); \
+         treat it as mounted.",
+        errors.join("; ")
+    );
+    (true, Some(note))
 }
 
 // ---------------------------------------------------------------------------
@@ -337,17 +370,58 @@ fn signal_loop(set: libc::sigset_t, mut unmounter: fuser::SessionUnmounter, moun
     }
 }
 
-/// Path of the lock file of the database `db`: `<db>.lock`.
+/// The database path `db` with every symlink resolved, also when the file
+/// does not exist yet (its directory is resolved then, and a dangling
+/// symlink is followed to its target), so that every path of one database
+/// names one lock file.
+fn resolve_db(db: &Path) -> PathBuf {
+    let mut path = db.to_path_buf();
+    // A bound on symlink chains, like the kernel's.
+    for _ in 0..40 {
+        if let Ok(p) = std::fs::canonicalize(&path) {
+            return p;
+        }
+        match std::fs::read_link(&path) {
+            Ok(target) => {
+                path = match path.parent() {
+                    Some(dir) => dir.join(target),
+                    None => target,
+                };
+            }
+            Err(_) => break,
+        }
+    }
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return path;
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    match std::fs::canonicalize(dir) {
+        Ok(d) => d.join(name),
+        Err(_) => path,
+    }
+}
+
+/// Path of the lock file of the database `db`: `<db>.lock`, next to the
+/// database file that `db` resolves to (`resolve_db`).
 fn lock_path(db: &Path) -> PathBuf {
-    let mut name = db.as_os_str().to_os_string();
+    let mut name = resolve_db(db).into_os_string();
     name.push(".lock");
     PathBuf::from(name)
 }
 
+/// How long the daemon retries its lock while another process holds it: a
+/// `tierfs fsck` probe holds it shared for a moment.
+const LOCK_RETRY: Duration = Duration::from_secs(2);
+
 /// Takes an exclusive `flock` on `<db>.lock`, so only one tierfs instance
 /// serves a database (and its L1 and L2). The lock lasts as long as the
-/// returned file is open. Fails if another process holds it.
-fn lock_instance(db: &Path) -> Result<std::fs::File> {
+/// returned file is open. Fails if another process holds it for longer
+/// than `wait`.
+fn lock_instance(db: &Path, wait: Duration) -> Result<std::fs::File> {
     use std::os::fd::AsRawFd;
     let path = lock_path(db);
     let file = std::fs::OpenOptions::new()
@@ -356,24 +430,31 @@ fn lock_instance(db: &Path) -> Result<std::fs::File> {
         .write(true)
         .open(&path)
         .map_err(|e| Error::Other(format!("opening lock file {}: {e}", path.display())))?;
-    // SAFETY: flock on a file descriptor we own.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        // SAFETY: flock on a file descriptor we own.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(file);
+        }
         let e = std::io::Error::last_os_error();
-        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+        if e.raw_os_error() != Some(libc::EWOULDBLOCK) {
+            return Err(Error::Other(format!("locking {}: {e}", path.display())));
+        }
+        if std::time::Instant::now() >= deadline {
             return Err(Error::Other(format!(
-                "another tierfs instance holds {}; only one may serve a database",
+                "another process holds {}: another tierfs instance (only one may serve \
+                 a database), or a tierfs fsck that probes it",
                 path.display()
             )));
         }
-        return Err(Error::Other(format!("locking {}: {e}", path.display())));
+        std::thread::sleep(Duration::from_millis(50));
     }
-    Ok(file)
 }
 
 /// True if a tierfs instance holds the lock file of the database `db`
 /// (`lock_instance`): the filesystem is mounted. Probes with a shared
 /// `flock` and drops it at once; creates nothing. A daemon that starts
-/// during the probe fails to take its lock and refuses to start.
+/// during the probe retries its lock for `LOCK_RETRY`.
 fn instance_running(db: &Path) -> Result<bool> {
     use std::os::fd::AsRawFd;
     let path = lock_path(db);
@@ -401,7 +482,7 @@ fn instance_running(db: &Path) -> Result<bool> {
 fn run_mount(config: &Path) -> Result<()> {
     let cfg = Arc::new(Config::load(config)?);
     // Held until this function returns, after the unmount and shutdown.
-    let _instance = lock_instance(&cfg.db)?;
+    let _instance = lock_instance(&cfg.db, LOCK_RETRY)?;
 
     let l1 = layer_store(
         "l1",
@@ -596,9 +677,9 @@ mod tests {
     fn second_instance_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("meta.sqlite");
-        let first = lock_instance(&db).unwrap();
+        let first = lock_instance(&db, Duration::ZERO).unwrap();
         assert!(dir.path().join("meta.sqlite.lock").exists());
-        match lock_instance(&db) {
+        match lock_instance(&db, Duration::ZERO) {
             Err(Error::Other(m)) => assert!(m.contains("another tierfs instance"), "{m}"),
             other => panic!("expected a refusal, got {other:?}"),
         }
@@ -613,7 +694,7 @@ mod tests {
         drop(SqliteMeta::open(&db, tierfs_core::Policy::Tiered).unwrap());
         assert!(run_fsck(&cfg).unwrap());
         drop(first);
-        drop(lock_instance(&db).unwrap());
+        drop(lock_instance(&db, Duration::ZERO).unwrap());
     }
 
     #[test]
@@ -622,12 +703,78 @@ mod tests {
         let db = dir.path().join("meta.sqlite");
         assert!(!instance_running(&db).unwrap());
         assert!(!dir.path().join("meta.sqlite.lock").exists());
-        let held = lock_instance(&db).unwrap();
+        let held = lock_instance(&db, Duration::ZERO).unwrap();
         assert!(instance_running(&db).unwrap());
         drop(held);
         assert!(!instance_running(&db).unwrap());
         // The probe leaves the lock free.
-        drop(lock_instance(&db).unwrap());
+        drop(lock_instance(&db, Duration::ZERO).unwrap());
+    }
+
+    #[test]
+    fn the_daemon_waits_for_a_probe_of_fsck() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.sqlite");
+        drop(lock_instance(&db, Duration::ZERO).unwrap());
+        // An fsck probe holds the lock shared for a moment.
+        let probe = std::fs::File::open(lock_path(&db)).unwrap();
+        // SAFETY: flock on a file descriptor we own.
+        assert_eq!(
+            unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) },
+            0
+        );
+        match lock_instance(&db, Duration::ZERO) {
+            Err(Error::Other(m)) => assert!(m.contains("tierfs fsck"), "{m}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(probe);
+        });
+        assert!(lock_instance(&db, LOCK_RETRY).is_ok());
+        release.join().unwrap();
+    }
+
+    #[test]
+    fn a_symlinked_database_path_shares_the_lock_of_the_real_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let db = real.join("meta.sqlite");
+        let link_dir = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link_dir).unwrap();
+        let db_link = dir.path().join("meta-link.sqlite");
+        std::os::unix::fs::symlink(&db, &db_link).unwrap();
+        // Before the database exists (the first mount creates it), and
+        // after.
+        for exists in [false, true] {
+            if exists {
+                std::fs::write(&db, b"").unwrap();
+            }
+            let want = lock_path(&db);
+            assert_eq!(lock_path(&link_dir.join("meta.sqlite")), want, "{exists}");
+            assert_eq!(lock_path(&db_link), want, "{exists}");
+        }
+        let held = lock_instance(&db, Duration::ZERO).unwrap();
+        assert!(lock_instance(&db_link, Duration::ZERO).is_err());
+        assert!(instance_running(&link_dir.join("meta.sqlite")).unwrap());
+        drop(held);
+    }
+
+    #[test]
+    fn fsck_treats_a_mount_seen_by_either_probe_or_a_failed_probe_as_mounted() {
+        let err = || Err(Error::Other("probe failed".into()));
+        assert_eq!(mount_state(Ok(false), Ok(false)), (false, None));
+        assert_eq!(mount_state(Ok(true), Ok(false)), (true, None));
+        assert_eq!(mount_state(Ok(false), Ok(true)), (true, None));
+        let (mounted, note) = mount_state(Ok(false), err());
+        assert!(mounted);
+        let note = note.expect("a note");
+        assert!(
+            note.contains("could not tell") && note.contains("probe failed"),
+            "{note}"
+        );
     }
 
     #[test]

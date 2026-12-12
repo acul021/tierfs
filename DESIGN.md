@@ -619,7 +619,12 @@ tierfs is correct only under these assumptions:
   tierfs's own, so other data on that filesystem shows up as Used.
 - One tierfs instance serves one database, one L1 and one L2. The daemon
   takes an exclusive lock on `<db>.lock` and refuses to start if another
-  process holds it. `tierfs fsck` only reads and does not take the lock.
+  process holds it for more than 2 seconds. The lock file sits next to the
+  database file with every symlink of the configured path resolved, so two
+  paths of one database share it. `tierfs fsck` only reads the database; it
+  takes the lock shared for a moment before and after its scan, to tell
+  whether the filesystem is mounted (a daemon that starts meanwhile waits
+  for it).
 - Nothing outside tierfs changes the blobs. The encrypted store caches
   headers per open file, and `keep_cache` lets the kernel keep file pages
   across opens. An outside edit of a blob gives stale reads, even after a

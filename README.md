@@ -189,10 +189,12 @@ and must be kept. It exits with 0
 if everything matches, 1 if it found problems, and 2 on errors (for example
 a missing database). It opens the database read-only and needs no key, so it
 is safe to run while the filesystem is mounted, but only exact while it is
-not: work in progress shows up as transient differences. If a daemon holds
-`<db>.lock`, the report starts with a warning, and the wasted-space lists
-say not to delete anything; delete wasted copies only after a run on the
-unmounted filesystem.
+not: work in progress shows up as transient differences. It checks
+`<db>.lock` before and after its scan; if a daemon held it at either check,
+or a check failed, the report starts with a warning, and the wasted-space
+lists say not to delete anything; delete wasted copies only after a run on
+the unmounted filesystem. Each listed blob comes with the paths of the
+files that use it.
 
 Logs go to stderr. `RUST_LOG` sets the level (`info` by default).
 
@@ -284,8 +286,11 @@ byte crosses L2 once.
 **One tierfs instance per database, L1 and L2, and no outside changes to
 the blobs.** With `keep_cache`, a second instance or an outside edit of a
 blob gives stale reads, even after a reopen. The daemon takes an exclusive
-lock on `<db>.lock` and refuses to start if another process holds it
-(`tierfs fsck` only reads and runs without it).
+lock on `<db>.lock` (next to the database file, with symlinks in its path
+resolved) and refuses to start if another process holds it for more than
+2 seconds. `tierfs fsck` holds the lock shared for a moment, before and
+after its scan, to tell whether the filesystem is mounted; a daemon that
+starts then waits for it.
 
 **tierfs is the only allocator on each layer's filesystem.** The L1 and L2
 directories should each sit on a filesystem (partition, volume or share)
