@@ -1476,6 +1476,23 @@ fn delete_makes_the_metadata_durable_first() {
     assert_eq!(e.meta.durable.load(Ordering::SeqCst), before + 1);
 }
 
+/// A delete that could not make the metadata durable is retried by the
+/// next eviction pass.
+#[test]
+fn a_delete_without_a_durable_commit_is_retried_by_the_evictor() {
+    let e = env();
+    e.l1.put(A, b"bye");
+    e.l2.put(A, b"bye");
+    e.meta.fail_durable.store(true, Ordering::SeqCst);
+    e.tier.delete_blobs(&[A]);
+    e.tier.evict_pass().expect("evict");
+    assert!(e.l1.has(A) && e.l2.has(A));
+    e.meta.fail_durable.store(false, Ordering::SeqCst);
+    e.tier.evict_pass().expect("evict");
+    assert!(!e.l1.has(A) && !e.l2.has(A));
+    assert!(lock(&e.tier.delete_retry).is_empty());
+}
+
 #[test]
 fn delete_cancels_upload_promptly() {
     let e = env();

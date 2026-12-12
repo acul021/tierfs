@@ -219,7 +219,9 @@ whole-file copies) keep the cheap commit too; `fsync` of a directory syncs
 the WAL file the same way. Before the files of a blob that such a change
 orphaned are deleted from L1 and L2, the WAL file is synced (once for a
 batch of deletes), so a power failure cannot bring back a name whose blob
-is gone. A chunk upload works only
+is gone. If the sync fails, the blob stays in both layers and the next
+eviction pass deletes it (after a sync); a shutdown before that leaves it
+to `tierfs fsck`, which reports it as unknown to the metadata. A chunk upload works only
 while the bits in memory are all in the metadata, so it never cuts the L2
 blob to a length the metadata does not have.
 

@@ -738,6 +738,9 @@ pub struct Tier {
     /// Blobs whose L1 delete failed after eviction cleared `in_l1`. The next
     /// eviction pass retries them.
     evict_retry: Mutex<HashSet<BlobId>>,
+    /// Orphaned blobs not deleted because the metadata could not be made
+    /// durable first (`delete_now`). The next eviction pass retries them.
+    delete_retry: Mutex<HashSet<BlobId>>,
     /// Blobs with punched chunks whose fill an admitted read queued (see
     /// `admit_partial`). A fetch worker runs it.
     fills: Mutex<HashSet<BlobId>>,
@@ -1405,6 +1408,7 @@ impl Tier {
             fetch_cv: Condvar::new(),
             files: Mutex::new(HashMap::new()),
             evict_retry: Mutex::new(HashSet::new()),
+            delete_retry: Mutex::new(HashSet::new()),
             fills: Mutex::new(HashSet::new()),
             repair: Mutex::new(HashMap::new()),
             fetch_gen: AtomicU64::new(0),
@@ -2548,13 +2552,17 @@ impl Tier {
     /// blob: the metadata is made durable first (`make_durable`, which
     /// costs nothing when no commit came since the last time, so a batch
     /// of deletes syncs once). If that fails, the blob stays in both
-    /// layers; `tierfs fsck` reports it as unknown to the metadata.
+    /// layers, and the next eviction pass tries again (`retry_deletes`);
+    /// after a shutdown before that, `tierfs fsck` reports it as unknown
+    /// to the metadata.
     fn delete_now(&self, id: BlobId) {
         let _claim = self.claim_cancel(id);
         if let Err(e) = self.meta.make_durable() {
-            error!("tier: blob {id} not deleted, making the metadata durable failed: {e}");
+            error!("tier: blob {id} not deleted yet, making the metadata durable failed: {e}");
+            lock(&self.delete_retry).insert(id);
             return;
         }
+        lock(&self.delete_retry).remove(&id);
         if let Err(e) = self.l1.delete(id) {
             warn!("tier: delete of blob {id} from L1 failed: {e}");
         }
@@ -3769,6 +3777,9 @@ impl Tier {
     /// until it reaches `target_free`. Returns how many blobs were evicted.
     /// Retries failed L1 deletes of earlier passes first.
     fn evict_pass(&self) -> Result<usize> {
+        // Not in `evict_to`: `make_room` runs that under `reserving`, and a
+        // delete waits for the blob's claim.
+        self.retry_deletes();
         // Writes that wait for space count as used space.
         let waiting = self.space_needed.load(Ordering::SeqCst);
         self.evict_to(self.cfg.min_free, self.cfg.target_free, waiting)
@@ -4006,6 +4017,15 @@ impl Tier {
             if st.id == id && st.layer == Layer::L1 && st.file.is_some() && st.writers == 0 {
                 st.drop_l1_file();
             }
+        }
+    }
+
+    /// Retries the deletes of orphaned blobs that `delete_now` left because
+    /// the metadata could not be made durable.
+    fn retry_deletes(&self) {
+        let ids: Vec<BlobId> = lock(&self.delete_retry).iter().copied().collect();
+        for id in ids {
+            self.delete_now(id);
         }
     }
 
