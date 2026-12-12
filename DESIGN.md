@@ -433,7 +433,10 @@ This holds for an unencrypted L2 as well. What it does not cover:
   commits) return what L2 returns, unchecked: checking them would need the
   whole 4 MiB chunk for every small read.
 - Blobs uploaded before the digests existed (migrated from schema version
-  1) have none until their next upload, and are not checked.
+  1) have none, and their chunks are not checked. A later upload stores
+  digests only for what it writes: a whole-blob upload for every chunk, a
+  chunk upload only for the chunks it uploads. The chunks of a migrated
+  blob that are never written again stay unchecked for good.
 - The digests live in the metadata on L1. They guard against L2 returning
   old or foreign data, not against changes of the metadata.
 
