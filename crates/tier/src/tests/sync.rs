@@ -523,6 +523,29 @@ fn a_delete_closes_the_l2_blob_of_pending_slot_uploads() {
     assert!(!e.l2.has(E));
 }
 
+/// An unlinked file that is still open: its blob is gone from the
+/// metadata, so its sync point fails with `NotFound`. The failure forgets
+/// its uploads, and the cell no longer counts as sync work (which would
+/// wake the evictor at every space check until the close).
+#[test]
+fn a_deleted_blob_with_an_open_writer_leaves_no_sync_work() {
+    let (e, _m) = sparse_env(cfg(), 1 << 40);
+    let w = early_empty(&e, E, EINO);
+    w.write_at(&pattern(2 * CU, 21), 0).expect("write");
+    e.tier.upload_pass().expect("upload");
+    assert!(e.tier.has_sync_work());
+    e.meta.remove_inode(EINO);
+    e.tier.delete_blobs(&[E]);
+    assert!(e.tier.has_sync_work(), "the writer keeps the cell");
+    e.tier.sync_pending(SyncReason::Evict, false);
+    assert!(!e.tier.has_sync_work());
+    let cell = e.tier.chunk_cell(E).expect("cell");
+    assert!(!cell.pending.load(Ordering::SeqCst));
+    assert!(cell.lock().unsynced.l2.is_none());
+    drop(w);
+    assert!(!e.l2.has(E) && !e.l1.has(E));
+}
+
 /// Sync points with a writer open do not count the blob as uploaded each
 /// time it is clean: it counts once, when the writer closes. Sync points
 /// take no upload time.

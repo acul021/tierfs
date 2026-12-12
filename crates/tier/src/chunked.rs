@@ -1769,8 +1769,15 @@ impl Tier {
         let id = cell.id;
         let started = Instant::now();
         // A blob deleted since the caller found its cell: its L2 blob must
-        // not be opened or created again (see `drop_cell`).
-        self.meta.blob(id)?;
+        // not be opened or created again (see `drop_cell`). Its uploads
+        // wait for no sync point any more: an unlinked file that is still
+        // open would otherwise keep `has_sync_work` true until its close.
+        if let Err(e) = self.meta.blob(id) {
+            if matches!(e, Error::NotFound) {
+                self.requeue(cell);
+            }
+            return Err(e);
+        }
         // The L2 length below is the one of memory: it must be in the
         // metadata first (see `upload_slots`).
         self.persist_unsaved(cell)?;
@@ -1888,6 +1895,8 @@ impl Tier {
 
     /// Sends the slots uploaded since the last sync point back to their
     /// upload after a failed sync: L2 or L1 may not have them on disk.
+    /// Also for a blob found deleted, whose cell then waits for no sync
+    /// point (its slots are never uploaded again).
     fn requeue(&self, cell: &ChunkCell) {
         let mut st = cell.lock();
         let st = &mut *st;
