@@ -25,8 +25,9 @@
 //!   `admit_bytes` and `max_fetch_fraction` steer when a read of a blob that
 //!   is not in L1 fetches the whole blob (see [`TieringConfig`]).
 //!   `episode_gap` must be greater than 0, `admit_window` at least
-//!   `episode_gap`, and `max_fetch_fraction` in (0, 1].
-//!   `write_wait_timeout` must be greater than 0 and at most 15 minutes.
+//!   `episode_gap`, and `max_fetch_fraction` in (0, 1]. `chunk_quiet`
+//!   must be greater than 0. `write_wait_timeout` must be greater than 0
+//!   and at most 15 minutes.
 //! - `[[rule]] upload_early`: `false`. With `true`, files under the rule
 //!   are uploaded chunk by chunk while they are still being written (each
 //!   chunk once it was not written for `chunk_quiet`), also under a pinned

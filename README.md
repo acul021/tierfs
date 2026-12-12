@@ -144,10 +144,12 @@ uploaded, unchanged 4 MiB chunks out of the L1 files that stay (with
 within a file the chunk uploaded first. This also applies to pinned files
 under an `upload_early` rule, never to other pinned files (a file with a
 hard link under a pinned path without the option counts as one of those).
-The last chunk
-of a file stays in L1. Reads of such a file take the punched chunks from L2
-without putting them back into L1. A write into a punched chunk first
-copies the chunk back from L2.
+The last chunk of a file stays in L1. A read of such a file takes the
+punched chunks it needs from L2 and does not put those bytes into L1. Once the reads of the
+file are admitted (by the same rules that make reads fetch a whole file),
+a fetch worker copies all its punched chunks back into L1
+(`tierfs_chunks_refilled_total{cause="fill"}`). A write into a punched
+chunk first copies the chunk back from L2.
 
 Writes need L1 space for the bytes they add; overwrites of bytes in L1 need
 none. A write that brings the free space below `min_free` wakes the evictor

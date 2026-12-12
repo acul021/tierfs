@@ -27,7 +27,7 @@ use std::time::SystemTime;
 
 mod chunks;
 mod space;
-pub use chunks::{Bits, ChunkHash, ChunkMap, Geometry, CHUNK_SIZE, MAX_FILE_SIZE};
+pub use chunks::{Bits, ChunkHash, ChunkMap, Geometry, CHUNK_ALIGN, CHUNK_SIZE, MAX_FILE_SIZE};
 pub use space::{fs_space, FsSpace, LayerRole, LayerSpace};
 
 // ---------------------------------------------------------------------------
@@ -198,9 +198,13 @@ pub trait BlobFile: Send + Sync {
     /// Flushes data and metadata to stable storage.
     fn sync(&self) -> Result<()>;
     /// Frees the storage of the plaintext bytes `offset..offset + len`
-    /// without changing the length: they read as zeros afterwards. An
-    /// implementation may free less than the range (for example only whole
-    /// blocks) but never anything outside it. The default returns
+    /// without changing the length. An implementation may free less than
+    /// the range (only whole blocks, or for the encrypted store only whole
+    /// 64 KiB chunks, [`CHUNK_ALIGN`]) but never anything outside it. The
+    /// bytes it freed read as zeros afterwards; the others keep their data.
+    /// A range that starts and ends on multiples of [`CHUNK_ALIGN`], or ends
+    /// at the end of the blob, reads as zeros as a whole (chunk geometries
+    /// are aligned so, see [`Geometry::is_valid`]). The default returns
     /// `Error::Unsupported`.
     fn punch_hole(&self, offset: u64, len: u64) -> Result<()> {
         let _ = (offset, len);

@@ -30,6 +30,12 @@ use crate::LayerUpdate;
 /// encrypted store, so a chunk never splits an encrypted chunk.
 pub const CHUNK_SIZE: u64 = 4 << 20;
 
+/// Every chunk boundary is a multiple of this: the 64 KiB plaintext chunks
+/// of the encrypted store. A store may free only whole such chunks when it
+/// punches a hole (`BlobFile::punch_hole`), so a chunk of a blob must never
+/// split one.
+pub const CHUNK_ALIGN: u64 = 64 << 10;
+
 /// Largest file size tierfs accepts: 16 TiB. A write or truncation beyond
 /// it fails with `EFBIG` ([`crate::Error::FileTooBig`]). The chunk bits
 /// grow with the size (3 bits per chunk in the metadata, and about 50 bytes
@@ -48,8 +54,8 @@ pub type ChunkHash = [u8; 16];
 ///
 /// Chunk boundaries lie at `offset + k * size` for `k >= 0`. With an offset
 /// above 0, chunk 0 is the short head `0..offset` and chunk `i >= 1` covers
-/// `offset + (i - 1) * size .. offset + i * size`. Both values should be
-/// multiples of 64 KiB, and `offset < size`.
+/// `offset + (i - 1) * size .. offset + i * size`. Both values must be
+/// multiples of [`CHUNK_ALIGN`], and `offset < size` ([`Geometry::is_valid`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Geometry {
     pub size: u64,
@@ -69,9 +75,13 @@ impl Geometry {
         offset: 0,
     };
 
-    /// True if the values describe a usable geometry.
+    /// True if the values describe a usable geometry: a size above 0, both
+    /// values multiples of [`CHUNK_ALIGN`], and the offset below the size.
     pub fn is_valid(&self) -> bool {
-        self.size > 0 && self.offset < self.size
+        self.size > 0
+            && self.size.is_multiple_of(CHUNK_ALIGN)
+            && self.offset.is_multiple_of(CHUNK_ALIGN)
+            && self.offset < self.size
     }
 
     /// Index of the chunk that holds byte `pos`.
@@ -434,6 +444,19 @@ mod tests {
         assert_eq!(g.count(64 << 10), 1);
         assert_eq!(g.count((64 << 10) + 1), 2);
         assert!(!Geometry { size: M, offset: M }.is_valid());
+        // Chunk boundaries never split a 64 KiB chunk of the encrypted
+        // store.
+        assert!(!Geometry {
+            size: M + 4096,
+            offset: 0
+        }
+        .is_valid());
+        assert!(!Geometry {
+            size: M,
+            offset: 4096
+        }
+        .is_valid());
+        assert!(!Geometry { size: 0, offset: 0 }.is_valid());
     }
 
     #[test]
