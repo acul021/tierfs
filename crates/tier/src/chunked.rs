@@ -621,8 +621,9 @@ impl Tier {
         if !cell.unsaved.load(Ordering::SeqCst) {
             return Ok(());
         }
-        // A size change also goes to the inodes, which only a write record
-        // updates.
+        // A size change comes from a write whose record failed: it gets a
+        // write time now. The metadata gives the inodes the new size with
+        // the bits either way.
         let when = (self.meta.blob(cell.id)?.size != st.map.size).then(SystemTime::now);
         self.meta.write_chunks(cell.id, &st.map, when)?;
         cell.unsaved.store(false, Ordering::SeqCst);

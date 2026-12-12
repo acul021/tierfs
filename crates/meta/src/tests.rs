@@ -1814,3 +1814,32 @@ fn a_version_1_database_without_one_of_its_indexes_migrates() {
         .unwrap();
     assert_eq!(n, 1, "the index of version 2 exists");
 }
+
+#[test]
+fn every_size_change_of_a_blob_reaches_its_inodes() {
+    use std::sync::atomic::Ordering;
+    let m = meta();
+    let f = mkfile(&m, ROOT_INO, "f", Policy::Tiered);
+    let id = m.blob_of(f).unwrap();
+    m.record_write(id, 100, t(1)).unwrap();
+    let g = mkfile(&m, ROOT_INO, "g", Policy::Tiered);
+    m.share_blob(f, g).unwrap();
+    // The write record of a growth fails; a later persist of the bits
+    // carries the size without a write time.
+    let mut map = m.chunks(id).unwrap();
+    map.resize(200);
+    m.fail_commits.store(true, Ordering::SeqCst);
+    assert!(m.write_chunks(id, &map, Some(t(2))).is_err());
+    m.fail_commits.store(false, Ordering::SeqCst);
+    assert_eq!(m.getattr(f).unwrap().size, 100);
+    m.write_chunks(id, &map, None).unwrap();
+    assert_eq!(m.blob(id).unwrap().size, 200);
+    assert_eq!(m.getattr(f).unwrap().size, 200);
+    assert_eq!(m.getattr(g).unwrap().size, 200);
+    // A shrink the same way, and a whole-blob change that only keeps it.
+    map.resize(50);
+    m.write_chunks(id, &map, None).unwrap();
+    uploaded(&m, id);
+    assert_eq!(m.getattr(f).unwrap().size, 50);
+    assert_eq!(m.getattr(g).unwrap().size, 50);
+}

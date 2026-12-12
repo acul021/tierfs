@@ -30,7 +30,9 @@
 //! the transitions of [`ChunkMap`]: `update_layers` applies a whole-blob
 //! change to every chunk, `record_write` and `setattr` resize the bitmaps
 //! (and `record_write` marks every chunk in L1 dirty), and `write_chunks`
-//! stores the bits the tier engine computed.
+//! stores the bits the tier engine computed. `store_map` also gives the
+//! inodes of the blob its size, so they follow every size change of the
+//! blob, also one that a later persist of the bits carries.
 //!
 //! Inodes carry an `early` flag next to their policy: an inode with a path
 //! under a rule with `upload_early` (`PolicyResolver::upload_early_for`)
@@ -624,7 +626,8 @@ fn load_map(c: &Connection, id: BlobId) -> R<ChunkMap> {
 }
 
 /// Writes the chunk state and size of a blob and the flags derived from
-/// them. Returns the number of rows changed (0 if there is no such blob).
+/// them, and the size to every inode of the blob whose size differs.
+/// Returns the number of rows changed (0 if there is no such blob).
 fn store_map(c: &Connection, id: BlobId, map: &ChunkMap) -> R<usize> {
     let n = c
         .prepare_cached(
@@ -653,6 +656,11 @@ fn store_map(c: &Connection, id: BlobId, map: &ChunkMap) -> R<usize> {
     // Digests of chunks that a shrink removed.
     c.prepare_cached("DELETE FROM chunk_hashes WHERE blob = ?1 AND idx >= ?2")?
         .execute(params![&id_bytes(id)[..], size_i64(map.count())?])?;
+    // The inodes of the blob have its size, whichever call changed it: a
+    // persist without a write record (a retry after a failed one) must
+    // not leave them at the old size.
+    c.prepare_cached("UPDATE inodes SET size = ?2, ctime = ?3 WHERE blob = ?1 AND size != ?2")?
+        .execute(params![&id_bytes(id)[..], size_i64(map.size)?, now_ns()])?;
     Ok(n)
 }
 
