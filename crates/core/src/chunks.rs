@@ -32,7 +32,9 @@
 //! `unchecked` bit is set has unknown data bits (it was uploaded before the
 //! bits existed): nothing is checked for it until its next upload. Slots
 //! do not depend on the chunk geometry, so a change of the geometry keeps
-//! the bits.
+//! the bits: the metadata store moves the stored ones to the new chunk
+//! indices, also for a caller whose map lacks them
+//! ([`crate::MetaStore::write_chunks`]).
 
 use crate::LayerUpdate;
 

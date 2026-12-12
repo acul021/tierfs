@@ -1613,6 +1613,20 @@ fn slot_bits_are_stored_with_a_sync_and_go_with_the_chunks() {
     let got = m.chunks(id).unwrap();
     assert_eq!(got.data.len(), 2 * 64 + 1);
     assert!(got.data.get(128) && got.data.count_ones() == 1);
+    // The row of the boundary chunk lost the bit of slot 191 too: a
+    // growth back does not bring it back.
+    assert_eq!(slot_rows(&m, id), vec![(2, Value::Integer(1))]);
+    m.record_write(id, 3 * MB4, t(2)).unwrap();
+    let got = m.chunks(id).unwrap();
+    assert!(got.data.get(128) && got.data.count_ones() == 1);
+    m.setattr(
+        f,
+        &SetAttr {
+            size: Some(2 * MB4 + 1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     m.setattr(
         f,
         &SetAttr {
@@ -1655,9 +1669,11 @@ fn slot_bits_of_chunks_with_more_than_64_slots_are_bytes() {
         size: 2 * MB4,
         offset: 0,
     };
+    // The map passed in has no data bits (as for a caller that loads the
+    // map without them): the stored ones move to the new indices anyway.
     let mut wide = ChunkMap::uniform(4 * MB4, g8, true, false, true);
-    wide.data = map.data.clone();
     m.write_chunks(id, &wide, None).unwrap();
+    wide.data = map.data.clone();
     assert_eq!(m.chunks(id).unwrap(), wide);
     let rows = slot_rows(&m, id);
     assert_eq!(rows.len(), 2);

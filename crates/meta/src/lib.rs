@@ -18,8 +18,10 @@
 //!   slots (see [`ChunkMap`] and [`MetaStore::write_chunks_slots`]): an
 //!   integer for chunks of at most 64 slots, a little-endian blob for
 //!   larger ones. A chunk without a row has no `data` bit. Its rows go with
-//!   the blob row, the rows of chunks a shrink removed go with the shrink,
-//!   and a change of the geometry writes them again. A separate table, so
+//!   the blob row. A size change drops the rows of chunks past the end and
+//!   the bits of the boundary chunk past the shorter length, and a change
+//!   of the geometry moves the stored bits to the new chunk indices; both
+//!   work from the stored rows, not from the map being written. A separate table, so
 //!   the frequent updates of the bits do not rewrite the slot bits, and a
 //!   sync point updates one small row per chunk.
 //!   The table `geometry_hints` is empty: it is reserved for chunk
@@ -729,40 +731,61 @@ fn load_map_v2(c: &Connection, id: BlobId) -> R<ChunkMap> {
 /// Reads the `data` bits of `map` from `chunk_slots`. Rows of chunks the
 /// blob no longer has are ignored, and so are bits past its end.
 fn load_slots(c: &Connection, id: BlobId, map: &mut ChunkMap) -> R<()> {
-    use rusqlite::types::Value;
     let rows = c
         .prepare_cached("SELECT idx, data_mask FROM chunk_slots WHERE blob = ?1")?
         .query_map([&id_bytes(id)[..]], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, Value>(1)?))
+            Ok((r.get::<_, i64>(0)?, r.get::<_, rusqlite::types::Value>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let count = map.count();
+    let per = map.geometry.slots_per_chunk();
     for (idx, v) in rows {
         let i = i64_u64(idx);
         if i >= count {
             continue;
         }
-        let per = map.geometry.slots_per_chunk();
-        let bits = match v {
-            Value::Integer(m) => Bits::from_bytes(&m.to_le_bytes(), per),
-            Value::Blob(b) => Bits::from_bytes(&b, per),
-            _ => {
-                return fail(Error::Corrupt(format!(
-                    "blob {id} has a slot mask of chunk {i} that is neither a number nor bytes"
-                )))
-            }
-        };
+        let bits = slot_mask(id, i, v, per)?;
         map.set_chunk_data(i, &bits);
     }
     Ok(())
+}
+
+/// The stored `data` bits of chunk `i` (clear if it has no row), one per
+/// slot of a chunk of `geometry`.
+fn load_chunk_slots(c: &Connection, id: BlobId, geometry: Geometry, i: u64) -> R<Bits> {
+    let per = geometry.slots_per_chunk();
+    let v: Option<rusqlite::types::Value> = c
+        .prepare_cached("SELECT data_mask FROM chunk_slots WHERE blob = ?1 AND idx = ?2")?
+        .query_row(params![&id_bytes(id)[..], size_i64(i)?], |r| r.get(0))
+        .optional()?;
+    match v {
+        Some(v) => slot_mask(id, i, v, per),
+        None => Ok(Bits::new(per, false)),
+    }
+}
+
+/// The `data` bits of a `chunk_slots` row of chunk `i`, `per` of them.
+fn slot_mask(id: BlobId, i: u64, v: rusqlite::types::Value, per: u64) -> R<Bits> {
+    use rusqlite::types::Value;
+    match v {
+        Value::Integer(m) => Ok(Bits::from_bytes(&m.to_le_bytes(), per)),
+        Value::Blob(b) => Ok(Bits::from_bytes(&b, per)),
+        _ => fail(Error::Corrupt(format!(
+            "blob {id} has a slot mask of chunk {i} that is neither a number nor bytes"
+        ))),
+    }
 }
 
 /// Stores the `data` bits of chunk `i` of `map`: a row with the mask (an
 /// integer for chunks of at most 64 slots, bytes otherwise), or no row if
 /// no bit is set.
 fn store_slots(c: &Connection, id: BlobId, map: &ChunkMap, i: u64) -> R<()> {
+    put_slots(c, id, i, &map.chunk_data(i))
+}
+
+/// Stores `bits` as the `data` bits of chunk `i` (see `store_slots`).
+fn put_slots(c: &Connection, id: BlobId, i: u64, bits: &Bits) -> R<()> {
     use rusqlite::types::Value;
-    let bits = map.chunk_data(i);
     if !bits.any() {
         c.prepare_cached("DELETE FROM chunk_slots WHERE blob = ?1 AND idx = ?2")?
             .execute(params![&id_bytes(id)[..], size_i64(i)?])?;
@@ -785,23 +808,22 @@ fn store_slots(c: &Connection, id: BlobId, map: &ChunkMap, i: u64) -> R<()> {
 
 /// Writes the chunk state and size of a blob and the flags derived from
 /// them, and the size to every inode of the blob whose size differs.
-/// Returns the number of rows changed (0 if there is no such blob). The
-/// `data` bits are written only for a change of the geometry (all of
-/// them, since their chunk indices change): `write_chunks_slots` writes
-/// those of the chunks it is given. The rows of chunks past the end go.
+/// Returns the number of rows changed (0 if there is no such blob).
+///
+/// It does not store the `data` bits of `map` (`write_chunks_slots` writes
+/// those of the chunks it is given), so a caller may pass a map loaded
+/// without them. It keeps the stored ones in step with the size and the
+/// geometry (`resize_slots`): the rows of chunks past the end go, the
+/// bits of the boundary chunk past the shorter of the two lengths are
+/// cleared, and a change of the geometry moves the bits to the new chunk
+/// indices (they belong to slots, which do not depend on it).
 fn store_map(c: &Connection, id: BlobId, map: &ChunkMap) -> R<usize> {
-    let regrid: bool = c
-        .prepare_cached("SELECT chunk_size != ?2 OR chunk_offset != ?3 FROM blobs WHERE id = ?1")?
-        .query_row(
-            params![
-                &id_bytes(id)[..],
-                size_i64(map.geometry.size)?,
-                size_i64(map.geometry.offset)?,
-            ],
-            |r| r.get(0),
-        )
-        .optional()?
-        .unwrap_or(false);
+    let old: Option<(i64, i64, i64)> = c
+        .prepare_cached("SELECT size, chunk_size, chunk_offset FROM blobs WHERE id = ?1")?
+        .query_row([&id_bytes(id)[..]], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()?;
     let n = c
         .prepare_cached(
             "UPDATE blobs SET size = ?2, chunk_size = ?3, chunk_offset = ?4,
@@ -827,22 +849,68 @@ fn store_map(c: &Connection, id: BlobId, map: &ChunkMap) -> R<usize> {
             size_i64(map.dirty_chunks())?,
             map.unchecked.to_bytes(),
         ])?;
-    if regrid {
-        c.prepare_cached("DELETE FROM chunk_slots WHERE blob = ?1")?
-            .execute([&id_bytes(id)[..]])?;
-        for i in 0..map.count() {
-            store_slots(c, id, map, i)?;
-        }
+    if let Some((size, csize, coff)) = old {
+        let geometry = Geometry {
+            size: i64_u64(csize),
+            offset: i64_u64(coff),
+        };
+        resize_slots(c, id, i64_u64(size), geometry, map)?;
     }
-    // Slot bits of chunks that a shrink removed.
-    c.prepare_cached("DELETE FROM chunk_slots WHERE blob = ?1 AND idx >= ?2")?
-        .execute(params![&id_bytes(id)[..], size_i64(map.count())?])?;
     // The inodes of the blob have its size, whichever call changed it: a
     // persist without a write record (a retry after a failed one) must
     // not leave them at the old size.
     c.prepare_cached("UPDATE inodes SET size = ?2, ctime = ?3 WHERE blob = ?1 AND size != ?2")?
         .execute(params![&id_bytes(id)[..], size_i64(map.size)?, now_ns()])?;
     Ok(n)
+}
+
+/// Keeps the stored `data` bits of a blob in step with a change of its
+/// size from `old_size` and its geometry from `old_geometry` to those of
+/// `map` (see `store_map`). Reads only the row of the boundary chunk for a
+/// size change; a geometry change rewrites every row.
+fn resize_slots(
+    c: &Connection,
+    id: BlobId,
+    old_size: u64,
+    old_geometry: Geometry,
+    map: &ChunkMap,
+) -> R<()> {
+    if old_geometry != map.geometry {
+        // The bits of a row of an invalid geometry say nothing: they go.
+        let mut data = Bits::new(slot_count(map.size), false);
+        if old_geometry.is_valid() {
+            let mut was = ChunkMap::uniform(old_size, old_geometry, false, false, false);
+            load_slots(c, id, &mut was)?;
+            data = was.data;
+            data.resize(slot_count(map.size), false);
+        }
+        let mut now = ChunkMap::uniform(map.size, map.geometry, false, false, false);
+        now.data = data;
+        c.prepare_cached("DELETE FROM chunk_slots WHERE blob = ?1")?
+            .execute([&id_bytes(id)[..]])?;
+        for i in 0..now.count() {
+            store_slots(c, id, &now, i)?;
+        }
+        return Ok(());
+    }
+    if old_size == map.size {
+        return Ok(());
+    }
+    // Rows of chunks that a shrink removed.
+    c.prepare_cached("DELETE FROM chunk_slots WHERE blob = ?1 AND idx >= ?2")?
+        .execute(params![&id_bytes(id)[..], size_i64(map.count())?])?;
+    // Bits of the boundary chunk past the shorter length: after a shrink
+    // they lie past the end, and a later growth must not bring them back.
+    let short = old_size.min(map.size);
+    let b = ChunkMap::boundary(map.geometry, old_size, map.size);
+    let (first, _) = map.geometry.slots(b);
+    let keep = slot_count(short).saturating_sub(first);
+    let mut bits = load_chunk_slots(c, id, map.geometry, b)?;
+    if (keep..bits.len()).any(|s| bits.get(s)) {
+        bits.set_range(keep, bits.len(), false);
+        put_slots(c, id, b, &bits)?;
+    }
+    Ok(())
 }
 
 /// True if storing `new` over `old` makes a chunk dirty, clean, or leave

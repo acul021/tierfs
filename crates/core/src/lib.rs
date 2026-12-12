@@ -492,9 +492,11 @@ pub trait MetaStore: Send + Sync {
     /// Every inode that uses the blob gets its size, also without `write`.
     /// With `write`, it also records a write at that time: `last_write` of
     /// the blob, and mtime and ctime of every inode that uses it.
-    /// The `unchecked` bits are stored, the `data` bits are not
-    /// (`write_chunks_slots` stores them), except that the bits of chunks
-    /// a shrink removed go away.
+    /// The `unchecked` bits are stored, the `data` bits of `map` are not
+    /// (`write_chunks_slots` stores them), so `map` may lack them. The
+    /// stored ones follow the size and the geometry: a size change drops
+    /// the bits past the shorter of the two lengths, and a change of the
+    /// geometry keeps every bit under its new chunk index.
     /// The default maps this onto `record_write` and `update_layers`.
     fn write_chunks(&self, id: BlobId, map: &ChunkMap, write: Option<SystemTime>) -> Result<()> {
         if let Some(now) = write {
@@ -517,8 +519,9 @@ pub trait MetaStore: Send + Sync {
     /// the given chunks (taken from `map.data`, see [`ChunkMap`]) in the
     /// same transaction, which is durable: what a sync point of the tier
     /// engine commits, or a whole-blob upload, for chunks that become
-    /// clean. `write_chunks` never stores `data` bits; it only drops those
-    /// of chunks a shrink removed. The `data` bits of a chunk are only
+    /// clean. `write_chunks` never stores the `data` bits of its map; it
+    /// only keeps the stored ones in step with the size and the geometry.
+    /// The `data` bits of a chunk are only
     /// used while it is clean, so a chunk becomes clean only through this
     /// call. The default stores no `data` bits.
     fn write_chunks_slots(&self, id: BlobId, map: &ChunkMap, chunks: &[u64]) -> Result<()> {
