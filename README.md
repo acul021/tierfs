@@ -597,6 +597,8 @@ This is a draft. Among others:
 
 - Truncating an evicted or shared file fetches or copies it first. If an
   evicted file does not fit into L1, the truncation fails with `ENOSPC`.
+  A truncation to the size the file has changes nothing and fetches
+  nothing, but opening an evicted file for writing fetches it.
 - `readdir` offsets are positions, so entries added or removed between two
   calls on one open directory can be skipped or repeated.
 - A fetch brings a whole file back into L1. Eviction punches chunks only

@@ -286,7 +286,8 @@
 //! resizes the bits (new chunks are dirty holes; the chunk that holds the
 //! end of the shorter length becomes dirty), bumps the generations of
 //! every chunk it touched and persists the bits with the write time. A
-//! truncation touches the chunk at its new end the same way.
+//! truncation touches the chunk at its new end the same way. A truncation
+//! to the current length touches nothing (`Tier::keep_len`).
 //!
 //! Fills and length changes exclude each other. A fill (the copy of chunks
 //! from L2 into L1 by `prefill`, `fill_l1`, or a `begin_write` that changes
@@ -1928,6 +1929,26 @@ impl Tier {
             Ok(()) => self.invalidate_outstanding(),
             Err(e) => warn!("tier: copying the reservation to blob {new} failed: {e}"),
         }
+    }
+
+    /// A truncation of file `ino` to `len` that changes nothing: if its
+    /// blob has that length already, cuts the blob's reservation down to
+    /// `len` like a truncation and returns true, without opening the file,
+    /// bringing it into L1 or recording a write. False if the length
+    /// differs, or if another length change of the blob runs or waits: the
+    /// caller then truncates through a writable handle.
+    pub fn keep_len(&self, ino: Ino, len: u64) -> Result<bool> {
+        let id = self.meta.blob_of(ino)?;
+        self.keep_blob_len(id, len)
+    }
+
+    /// `keep_len` for blob `id` (see `has_len`).
+    fn keep_blob_len(&self, id: BlobId, len: u64) -> Result<bool> {
+        if !self.has_len(id, len)? {
+            return Ok(false);
+        }
+        self.clamp_reservation(id, len);
+        Ok(true)
     }
 
     /// Cuts the reservation of `id` down to `max` bytes (0 drops it), with
@@ -4602,9 +4623,19 @@ impl Handle {
     /// Truncates or extends the file to `len`. A reservation of the blob
     /// beyond `len` is cut down to `len`. `Error::FileTooBig` beyond
     /// `MAX_FILE_SIZE`.
+    ///
+    /// A truncation to the current length changes nothing
+    /// (`Tier::keep_blob_len`): it does not bring the blob into L1, marks
+    /// no chunk dirty and records no write, so nothing is uploaded again.
     pub fn set_len(&self, len: u64) -> Result<()> {
         if len > MAX_FILE_SIZE {
             return Err(Error::FileTooBig);
+        }
+        if !self.write {
+            return Err(Error::Invalid("handle not opened for writing".into()));
+        }
+        if self.tier.keep_blob_len(self.blob_id(), len)? {
+            return Ok(());
         }
         self.modify(len, len, Some(len), |f| {
             f.set_len(len)?;

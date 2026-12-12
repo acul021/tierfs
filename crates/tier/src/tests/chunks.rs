@@ -2609,3 +2609,101 @@ fn a_fill_waiting_for_a_claim_gives_up_on_shutdown() {
     assert!(quick, "the fill kept waiting after the stop");
     assert!(r.is_err());
 }
+
+/// A truncation to the length the file has changes nothing: no read from
+/// L2, no dirty chunk, no new write time, nothing to upload. The
+/// reservation is cut down like with any truncation.
+#[test]
+fn a_truncation_to_the_current_length_of_a_blob_in_l2_does_nothing() {
+    let e = env();
+    e.l2.put(A, b"0123456789");
+    e.meta.add_blob(A, 10, false, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    e.meta.set_reservation(A, 1000).unwrap();
+    let before = e.meta.state(A);
+    assert!(e.tier.keep_len(2, 10).expect("same length"));
+    assert_eq!(e.l2.reads(), 0, "read L2");
+    assert!(!e.l1.has(A), "brought the blob into L1");
+    let after = e.meta.state(A);
+    assert!(!after.dirty && !after.in_l1 && after.in_l2);
+    assert_eq!((after.size, after.last_write), (10, before.last_write));
+    assert!(!e.meta.map(A).dirty.any());
+    assert_eq!(e.meta.reservations().unwrap(), vec![(A, 10)]);
+    assert_eq!(e.tier.upload_pass().unwrap(), 0);
+    // Another length goes through a writable handle.
+    assert!(!e.tier.keep_len(2, 9).expect("other length"));
+    assert!(!e.tier.keep_len(2, 11).expect("other length"));
+    assert_eq!(e.l2.reads(), 0);
+}
+
+#[test]
+fn a_truncation_to_the_current_length_of_a_partly_punched_blob_does_nothing() {
+    let (e, m) = metrics_env_with(cfg(), 1 << 40);
+    let data = pattern(3 * CU + 1000, 5);
+    let w = early_file(&e, &data);
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).expect("punch"), 3);
+    let map = e.meta.map(E);
+    let state = e.meta.state(E);
+    let (reads, set_lens) = (e.l2.reads(), e.l1.s.set_lens.load(Ordering::SeqCst));
+    let len = data.len() as u64;
+    w.set_len(len).expect("same length");
+    // A second writer opened now finds the punched L1 file and does the same.
+    let w2 = e.tier.open_ino(EINO, true).expect("open");
+    w2.set_len(len).expect("same length");
+    assert_eq!(e.l2.reads(), reads, "brought chunks back from L2");
+    assert_eq!(e.l1.s.set_lens.load(Ordering::SeqCst), set_lens);
+    assert_eq!(e.meta.map(E), map, "changed the chunk bits");
+    let after = e.meta.state(E);
+    assert!(!after.dirty);
+    assert_eq!(after.last_write, state.last_write, "recorded a write");
+    assert_eq!(e.tier.upload_pass().unwrap(), 0, "uploaded again");
+    assert!(has_line(
+        &m,
+        "tierfs_chunks_reuploaded_total{rule=\"default\"} 0"
+    ));
+    assert!(e.tier.keep_len(EINO, len).expect("same length"));
+    assert!(!m
+        .encode()
+        .unwrap()
+        .lines()
+        .any(|l| l.starts_with("tierfs_chunks_refilled_total{") && !l.ends_with(" 0")));
+    // A real shrink still brings the chunk at the new end back and marks
+    // it dirty, and a growth after it as well.
+    w.set_len(C + 5).expect("shrink");
+    let map = e.meta.map(E);
+    assert_eq!(map.size, C + 5);
+    assert_eq!(bits(&map.dirty), vec![false, true]);
+    assert_eq!(read_range(&w, 0, 2 * CU), data[..CU + 5]);
+    w.set_len(2 * C).expect("grow");
+    assert_eq!(e.meta.map(E).size, 2 * C);
+    let mut want = data[..CU + 5].to_vec();
+    want.resize(2 * CU, 0);
+    assert_eq!(read_range(&w, 0, 2 * CU), want);
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(e.l2.get(E).as_deref(), Some(&want[..]));
+}
+
+/// A length change that holds the cell, or waits for it, may be about to
+/// change the length: a truncation to the old length must not be skipped
+/// then, but take the full path, which waits for it.
+#[test]
+fn a_truncation_to_the_current_length_is_not_skipped_during_another_length_change() {
+    let e = env();
+    let data = pattern(CU + 10, 6);
+    let w = early_file(&e, &data);
+    let len = data.len() as u64;
+    let cell = e.tier.chunk_cell(E).expect("cell");
+    let hold = cell.hold_resize();
+    assert!(!e.tier.keep_len(EINO, len).expect("held"));
+    drop(hold);
+    cell.lock().resize_waiting += 1;
+    assert!(!e.tier.keep_len(EINO, len).expect("waiting"));
+    cell.lock().resize_waiting -= 1;
+    // Unsaved bits go through the full path, which persists them.
+    cell.unsaved.store(true, Ordering::SeqCst);
+    assert!(!e.tier.keep_len(EINO, len).expect("unsaved"));
+    w.set_len(len).expect("full path");
+    assert!(!cell.unsaved.load(Ordering::SeqCst));
+    assert!(e.tier.keep_len(EINO, len).expect("same length"));
+}

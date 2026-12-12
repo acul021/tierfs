@@ -618,6 +618,26 @@ impl Tier {
         }
     }
 
+    /// Whether blob `id` has the length `len`, so that a truncation to
+    /// `len` changes nothing. Reads the length of the cell (loaded if no
+    /// one has it), which has the truth (see `ChunkCell`), under its lock.
+    /// Touches neither L1 nor L2. False while a length change holds the
+    /// cell or waits for it, and while the cell has unsaved bits: the
+    /// caller then takes the full path of a truncation, which waits for
+    /// the other length change and persists the bits.
+    ///
+    /// A write that is still running counts with the length before it:
+    /// the truncation to that length then comes first, and the write
+    /// after it leaves the same result.
+    pub(crate) fn has_len(&self, id: BlobId, len: u64) -> Result<bool> {
+        let cell = self.chunk_cell(id)?;
+        let st = cell.lock();
+        Ok(!st.resizing
+            && st.resize_waiting == 0
+            && !cell.unsaved.load(Ordering::SeqCst)
+            && st.map.size == len)
+    }
+
     /// Writes the bits of a cell with unsaved bits (`ChunkCell::unsaved`)
     /// to the metadata: the whole map, with the size of memory. Does
     /// nothing for a cell without unsaved bits, whose map is the one the

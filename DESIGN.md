@@ -545,6 +545,26 @@ Every tiering series has a `rule` label taken from the matching
 `[[rule]]`, so the answer can differ per directory. The number of series
 grows with the number of rules, not the number of files.
 
+## Truncation to the current size
+
+Some programs call `ftruncate` or `truncate` with the size the file
+already has. That changes no data, so tierfs does nothing with the data:
+it does not open the file for writing, fetch it, bring punched chunks
+back, take the resize hold, mark a chunk dirty or record a write, and
+nothing is uploaded again. The inode keeps its mtime unless the request
+sets one, and the other attributes of the request apply as usual. A
+reservation beyond the size is cut down like with any truncation.
+
+The engine checks the size under the lock of the blob's chunk cell
+(`Tier::keep_len`, and `Handle::set_len` for a truncation through a
+handle). The cell holds the true size, and every size change goes
+through it. The check gives up, and the truncation takes the full path,
+while another truncation holds the cell or waits for it, and while the
+cell has unsaved bits. A write that still runs counts with the size
+before it: the truncation comes first, and the result is the same. The
+check skips only a truncation that leaves the size as it is, never a
+concurrent size change.
+
 ## Locks and waits
 
 The engine takes its locks in this order, outermost first. A thread that
@@ -682,7 +702,9 @@ The draft has these known gaps, collected from the crate docs:
 - Truncating a file (`O_TRUNC` or `truncate`) opens it for writing. If it
   was evicted, the whole blob is fetched first, and the truncation fails
   with `ENOSPC` if the blob does not fit into L1. If it is shared, it is
-  copied first, even to truncate to 0.
+  copied first, even to truncate to 0. A truncation to the size the file
+  has is the exception (see "Truncation to the current size"). An open
+  for writing of an evicted file still fetches it, whatever comes after.
 - An unlink that the kernel sends after the path lookup of an open, but
   before the open request arrives, still deletes the file. The open then
   fails with `ENOENT`.

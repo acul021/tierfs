@@ -968,6 +968,18 @@ impl Drop for FakeHandle {
 impl Engine for FakeTier {
     type Handle = FakeHandle;
 
+    fn keep_len(&self, ino: Ino, len: u64) -> Result<bool> {
+        let id = self.meta.blob_of(ino)?;
+        if self.meta.blob(id)?.size != len {
+            return Ok(false);
+        }
+        let r = reservation(&self.meta, id);
+        if r > len {
+            self.meta.set_reservation_if(id, r, len)?;
+        }
+        Ok(true)
+    }
+
     fn open_ino(&self, ino: Ino, write: bool) -> Result<FakeHandle> {
         self.opened.lock().unwrap().push((ino, write));
         let existing = self.inos.lock().unwrap().get(&ino).and_then(Weak::upgrade);

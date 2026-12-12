@@ -892,6 +892,9 @@ fn drop_does_not_wait_for_a_busy_pin_thread() {
         fn share(&self, _: Ino, _: Ino) -> Result<Released> {
             Ok(Released::default())
         }
+        fn keep_len(&self, _: Ino, _: u64) -> Result<bool> {
+            Ok(false)
+        }
         fn delete_blobs(&self, _: &[BlobId]) {}
         fn reserve(&self, _: BlobId, _: u64) -> Result<u64> {
             Ok(0)
@@ -1776,4 +1779,125 @@ fn a_failing_entry_does_not_stop_the_fetch_of_pinned_blobs() {
     e.meta.fail_blob_of.lock().unwrap().insert(b);
     fetch_pinned(&*e.meta, &*e.tier, ROOT_INO, &AtomicBool::new(false));
     assert!(e.tier.ensured.lock().unwrap().contains(&aid));
+}
+
+/// Some programs call ftruncate with the size the file has. That changes
+/// no data: the file is not opened for writing (which would fetch an
+/// evicted blob), the engine records no write, and the mtime stays unless
+/// the caller set one. The other attributes still apply.
+#[test]
+fn a_truncation_to_the_current_size_changes_no_data() {
+    let e = env();
+    let f = e.file(ROOT_INO, "f", b"0123456789");
+    let id = e.evict(f);
+    e.meta
+        .update_layers(
+            id,
+            LayerUpdate {
+                dirty: Some(false),
+                ..LayerUpdate::default()
+            },
+        )
+        .unwrap();
+    let before = e.meta.getattr(f).unwrap();
+    let last_write = e.meta.blob(id).unwrap().last_write;
+    e.tier.opened.lock().unwrap().clear();
+    let set = SetAttr {
+        size: Some(10),
+        perm: Some(0o600),
+        ..SetAttr::default()
+    };
+    let a = e.fs.op_setattr(f, &set, None).unwrap();
+    assert_eq!((a.size, a.perm, a.mtime), (10, 0o600, before.mtime));
+    // Through a read-only handle as well.
+    let ro = e.fs.op_open(f, libc::O_RDONLY).unwrap();
+    e.fs.op_setattr(f, &set, Some(ro)).unwrap();
+    e.fs.op_release(ro).unwrap();
+    e.fs.wait_reaper();
+    assert!(
+        !e.tier.opened.lock().unwrap().iter().any(|&(_, w)| w),
+        "opened for writing"
+    );
+    assert!(e.tier.ensured.lock().unwrap().is_empty(), "fetched");
+    let b = e.meta.blob(id).unwrap();
+    assert!(!b.dirty && !b.in_l1 && b.in_l2);
+    assert_eq!(b.last_write, last_write);
+    // An mtime the caller sets applies.
+    let t = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let set = SetAttr {
+        size: Some(10),
+        mtime: Some(t),
+        ..SetAttr::default()
+    };
+    assert_eq!(e.fs.op_setattr(f, &set, None).unwrap().mtime, t);
+    assert!(!e.meta.blob(id).unwrap().dirty);
+}
+
+/// The same through the writable handle of an ftruncate.
+#[test]
+fn a_truncation_to_the_current_size_through_a_writable_handle_changes_no_data() {
+    let e = env();
+    let f = e.file(ROOT_INO, "f", b"0123456789");
+    let id = e.meta.blob_of(f).unwrap();
+    let old = SetAttr {
+        mtime: Some(std::time::SystemTime::UNIX_EPOCH),
+        ..SetAttr::default()
+    };
+    e.meta.setattr(f, &old).unwrap();
+    let fh = e.fs.op_open(f, RW).unwrap();
+    e.meta
+        .update_layers(
+            id,
+            LayerUpdate {
+                in_l2: Some(true),
+                dirty: Some(false),
+                ..LayerUpdate::default()
+            },
+        )
+        .unwrap();
+    let before = e.meta.getattr(f).unwrap();
+    let set = SetAttr {
+        size: Some(10),
+        ..SetAttr::default()
+    };
+    let a = e.fs.op_setattr(f, &set, Some(fh)).unwrap();
+    assert_eq!((a.size, a.mtime), (10, before.mtime));
+    assert!(!e.meta.blob(id).unwrap().dirty, "recorded a write");
+    // A real change still goes through the handle and sets the mtime.
+    let set = SetAttr {
+        size: Some(4),
+        ..SetAttr::default()
+    };
+    let a = e.fs.op_setattr(f, &set, Some(fh)).unwrap();
+    assert_eq!(a.size, 4);
+    assert!(a.mtime > before.mtime);
+    assert!(e.meta.blob(id).unwrap().dirty);
+    e.fs.op_release(fh).unwrap();
+    assert_eq!(e.read_all(f), b"0123");
+}
+
+/// `O_TRUNC` on an empty file truncates nothing.
+#[test]
+fn o_trunc_of_an_empty_file_changes_no_data() {
+    let e = env();
+    let f = e.file(ROOT_INO, "f", b"");
+    let id = e.meta.blob_of(f).unwrap();
+    e.meta
+        .update_layers(
+            id,
+            LayerUpdate {
+                in_l2: Some(true),
+                dirty: Some(false),
+                ..LayerUpdate::default()
+            },
+        )
+        .unwrap();
+    let before = e.meta.getattr(f).unwrap();
+    let last_write = e.meta.blob(id).unwrap().last_write;
+    let fh = e.fs.op_open(f, RW | libc::O_TRUNC).unwrap();
+    e.fs.op_release(fh).unwrap();
+    let b = e.meta.blob(id).unwrap();
+    assert!(!b.dirty);
+    assert_eq!(b.last_write, last_write);
+    assert_eq!(e.meta.getattr(f).unwrap().mtime, before.mtime);
 }

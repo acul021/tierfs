@@ -21,8 +21,9 @@
 #      the tiered file back from L2 and compare checksums; the fetch is
 #      denied for lack of space, so nothing lands in L1. The uploaded
 #      chunks of the early file are punched out of L1, and it still reads
-#      back intact. Remount with room and check that a long read fetches
-#      the tiered file back
+#      back intact. A truncate of the evicted file to its current size
+#      fetches nothing. Remount with room and check that a long read
+#      fetches the tiered file back
 #   6. SIGTERM while a file is open: the mount is detached lazily and the
 #      daemon exits once the file is closed
 #   7. fsck after the final unmount
@@ -324,6 +325,18 @@ denied=$(metric tierfs_fetch_admissions_total 'reason="denied_space",rule="archi
 head -c 4096 <&4 | cmp -s - <(head -c 4096 "$WORK/a.ref") || fail "open reader broken"
 exec 4<&-
 echo "fetch denied for space, read through from L2"
+# A truncation to the current size changes no data: no fetch (which would
+# fail here for lack of room), no L1 copy.
+if command -v python3 >/dev/null; then
+    python3 -c 'import os, sys; os.truncate(sys.argv[1], int(sys.argv[2]))' \
+        "$MNT/archive/a" "$SIZE_A" || fail "truncate to the current size failed"
+    [ ! -f "$L1BLOB" ] || fail "truncate to the current size brought the file into L1"
+    [ "$(fetched_archive)" -eq 0 ] || fail "truncate to the current size fetched the file"
+    [ "$(stat -c %s "$MNT/archive/a")" -eq "$SIZE_A" ] || fail "truncate changed the size"
+    echo "truncate to the current size: no fetch, no L1 copy"
+else
+    echo "python3 not installed, truncate check skipped"
+fi
 cmp -s "$MNT/staging/r" "$WORK/r.ref" || fail "pinned file changed after restart"
 cmp -s "$MNT/staging/c" "$WORK/c.ref" || fail "pinned copy source changed after restart"
 # The early file is pinned, but its uploaded chunks may leave L1.

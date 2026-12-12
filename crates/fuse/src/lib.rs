@@ -78,7 +78,9 @@
 //!   engine fetches the whole blob into L1 first if it was evicted, and
 //!   copies it first if it is shared (copy on write), even to truncate to 0.
 //!   If the evicted blob does not fit into the free L1 space, that open
-//!   fails with `ENOSPC`, like any open for writing of such a file.
+//!   fails with `ENOSPC`, like any open for writing of such a file. A
+//!   truncation to the size the file has opens nothing
+//!   ([`Engine::keep_len`]).
 //! - An open counts as in use from the moment `op_open` starts. An unlink
 //!   that the kernel sends after its path lookup for that open but before
 //!   the FUSE open request arrives still deletes the file; the open then
@@ -909,8 +911,14 @@ impl<E: Engine> TierFs<E> {
                 FileKind::Dir => return Err(Error::IsDir),
                 FileKind::Symlink => return Err(Error::Invalid("truncate of a symlink".into())),
             }
+            // A truncation to the current length (some programs call
+            // ftruncate with the size the file has) changes no data: no
+            // fetch, no dirty chunk, no new upload, and no new mtime unless
+            // the caller set one.
+            let unchanged = self.tier.keep_len(ino, size)?;
             let open = fh.and_then(|fh| self.handle(fh).ok());
             match open {
+                _ if unchanged => {}
                 Some((h_ino, true, handle)) if h_ino == ino => handle.set_len(size)?,
                 _ => {
                     // A temporary handle: an open in flight for silly
@@ -929,9 +937,13 @@ impl<E: Engine> TierFs<E> {
             // every inode that uses it, and the write time. A size here
             // would resize the blob and its bits once more outside the
             // engine, and undo a write that grew the file in between.
+            let mtime = match unchanged {
+                true => set.mtime,
+                false => set.mtime.or_else(|| Some(SystemTime::now())),
+            };
             let rest = SetAttr {
                 size: None,
-                mtime: set.mtime.or_else(|| Some(SystemTime::now())),
+                mtime,
                 ..set.clone()
             };
             return self.meta.setattr(ino, &rest).map(|a| self.fix_attr(a));

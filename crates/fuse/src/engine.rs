@@ -23,6 +23,13 @@ pub trait Engine: Send + Sync + 'static {
     /// writes through them. Returns the orphaned old blob of `dst`.
     fn share(&self, src: Ino, dst: Ino) -> Result<Released>;
 
+    /// A truncation of file `ino` to `len` that changes nothing: if the file
+    /// has that length already, cuts the reservation of its blob down to
+    /// `len` and returns true, without opening the file, fetching it or
+    /// recording a write. False if the length differs or another length
+    /// change runs: the caller then truncates through a writable handle.
+    fn keep_len(&self, ino: Ino, len: u64) -> Result<bool>;
+
     /// Deletes blobs whose last reference went away. Best effort. Blobs
     /// with open handles are deleted when their last handle is released.
     fn delete_blobs(&self, ids: &[BlobId]);
@@ -74,6 +81,10 @@ mod real {
 
         fn share(&self, src: Ino, dst: Ino) -> Result<Released> {
             Tier::share(self, src, dst)
+        }
+
+        fn keep_len(&self, ino: Ino, len: u64) -> Result<bool> {
+            Tier::keep_len(self, ino, len)
         }
 
         fn delete_blobs(&self, ids: &[BlobId]) {
