@@ -885,8 +885,9 @@ all_states! {
 // ftruncate and truncate to the current size. ftruncate on Linux sets the
 // mtime and ctime even if the size stays (POSIX asks for it only if the
 // size changes): the kernel sends the mtime, so the times may move.
-// truncate(path) to the same size sends the size alone and changes no
-// time. The blob must not change in either case.
+// truncate(path) to the same size sends the size alone, and tierfs keeps
+// both times (POSIX allows it; ext4 and tmpfs move them). The blob must
+// not change in either case.
 const TRUNCATE: Allow = Allow {
     mtime: true,
     ..CTIME
@@ -974,8 +975,9 @@ fn a_whole_file_copy_of_an_evicted_file_stays_in_l2() {
 }
 
 /// The state of a new empty file (uploaded), and the open of it that
-/// `apply` makes. The inode times must stay unless `times_may_move`.
-fn o_trunc_empty(times_may_move: bool, apply: impl Fn(&Fx, Ino)) {
+/// `apply` makes: the blob must stay as it is. Returns the inode's
+/// attributes before and after.
+fn o_trunc_empty(apply: impl Fn(&Fx, Ino)) -> (Attr, Attr) {
     let fx = setup(State::Clean);
     let ino = fx.empty("empty");
     let id = fx.meta.blob_of(ino).unwrap();
@@ -984,50 +986,89 @@ fn o_trunc_empty(times_may_move: bool, apply: impl Fn(&Fx, Ino)) {
     let attr = fx.meta.getattr(ino).unwrap();
     let l2 = files_under(&fx.dir.path().join("l2"), id, true);
     let uploaded = counter(&fx.metrics, "tierfs_upload_bytes_total", "");
+    std::thread::sleep(Duration::from_millis(2));
     apply(&fx, ino);
     fx.tier.test_upload_pass().unwrap();
     let st2 = fx.meta.blob(id).unwrap();
     let attr2 = fx.meta.getattr(ino).unwrap();
     assert_eq!(st2.last_write, st.last_write, "write time");
     assert_eq!((st2.dirty, st2.in_l2), (st.dirty, st.in_l2));
-    if !times_may_move {
-        assert_eq!((attr2.mtime, attr2.ctime), (attr.mtime, attr.ctime));
-    }
     assert_eq!(files_under(&fx.dir.path().join("l2"), id, true), l2);
     assert_eq!(
         counter(&fx.metrics, "tierfs_upload_bytes_total", ""),
         uploaded
     );
+    (attr, attr2)
 }
 
-/// `open(O_TRUNC)` of an empty file through `op_open` (as with
-/// `FUSE_ATOMIC_O_TRUNC`): nothing to truncate.
+/// `open(O_TRUNC)` as the kernel sends it: `init` does not ask for
+/// `FUSE_ATOMIC_O_TRUNC`, so the kernel opens without `O_TRUNC` and then
+/// truncates to 0 with a setattr that carries no file handle (it passes
+/// no file for `ATTR_OPEN`) and the mtime set to now.
+fn o_trunc_as_the_kernel_sends_it(fx: &Fx, ino: Ino) {
+    let fh = fx.fs.op_open(ino, RW).unwrap();
+    let s = SetAttr {
+        size: Some(0),
+        mtime: Some(SystemTime::now()),
+        ..SetAttr::default()
+    };
+    fx.fs.op_setattr(ino, &s, None).unwrap();
+    fx.close(fh);
+}
+
+/// `open(O_TRUNC)` of an empty file changes no data. The mtime and ctime
+/// move: POSIX asks for that on every `O_TRUNC` of an existing file, and
+/// Linux does it.
 #[test]
-fn open_o_trunc_of_an_empty_file_changes_nothing() {
-    o_trunc_empty(false, |fx, ino| {
+fn open_o_trunc_of_an_empty_file_as_the_kernel_sends_it_changes_no_data() {
+    let (before, after) = o_trunc_empty(o_trunc_as_the_kernel_sends_it);
+    assert!(after.mtime > before.mtime, "mtime");
+    assert!(after.ctime > before.ctime, "ctime");
+}
+
+/// `open(O_TRUNC)` through `op_open` itself, as with
+/// `FUSE_ATOMIC_O_TRUNC` (which `init` does not ask for): no data work
+/// for an empty file either, and new times as POSIX asks for.
+#[test]
+fn open_o_trunc_of_an_empty_file_through_op_open_changes_no_data() {
+    let (before, after) = o_trunc_empty(|fx, ino| {
         for flags in [RW | libc::O_TRUNC, libc::O_WRONLY | libc::O_TRUNC] {
             let fh = fx.fs.op_open(ino, flags).unwrap();
             fx.close(fh);
         }
     });
+    assert!(after.mtime > before.mtime, "mtime");
+    assert!(after.ctime > before.ctime, "ctime");
 }
 
-/// `open(O_TRUNC)` of an empty file as the kernel sends it: `init` does
-/// not ask for `FUSE_ATOMIC_O_TRUNC`, so the kernel opens without
-/// `O_TRUNC` and then truncates to 0 with a setattr on the handle (with
-/// the mtime set to now). The blob stays as it is. The mtime and ctime
-/// move: POSIX asks for that on every `O_TRUNC` of an existing file, and
-/// Linux does it.
+/// `open(O_TRUNC)` of a non-empty file as the kernel sends it truncates
+/// the file and moves the mtime and ctime.
 #[test]
-fn open_o_trunc_of_an_empty_file_as_the_kernel_sends_it_changes_no_data() {
-    o_trunc_empty(true, |fx, ino| {
-        let fh = fx.fs.op_open(ino, RW).unwrap();
-        let s = SetAttr {
-            size: Some(0),
-            mtime: Some(SystemTime::now()),
-            ..SetAttr::default()
-        };
-        fx.fs.op_setattr(ino, &s, Some(fh)).unwrap();
-        fx.close(fh);
-    });
+fn open_o_trunc_of_a_non_empty_file_moves_the_times() {
+    let fx = setup(State::Clean);
+    let before = fx.meta.getattr(fx.ino).unwrap();
+    std::thread::sleep(Duration::from_millis(2));
+    o_trunc_as_the_kernel_sends_it(&fx, fx.ino);
+    let after = fx.meta.getattr(fx.ino).unwrap();
+    assert_eq!(after.size, 0);
+    assert!(after.mtime > before.mtime, "mtime");
+    assert!(after.ctime > before.ctime, "ctime");
+    assert!(fx.content().is_empty());
+}
+
+/// A setattr that sets nothing (`chown(f, -1, -1)`) moves the ctime, as
+/// on Linux. A truncation to the current size without a time
+/// (`truncate(path)`) moves neither time, which POSIX allows.
+#[test]
+fn an_empty_setattr_moves_the_ctime_a_same_size_truncate_does_not() {
+    let fx = setup(State::Clean);
+    let before = fx.meta.getattr(fx.ino).unwrap();
+    std::thread::sleep(Duration::from_millis(2));
+    truncate_same(&fx);
+    let mid = fx.meta.getattr(fx.ino).unwrap();
+    assert_eq!((mid.mtime, mid.ctime), (before.mtime, before.ctime));
+    set_nothing(&fx);
+    let after = fx.meta.getattr(fx.ino).unwrap();
+    assert_eq!(after.mtime, before.mtime);
+    assert!(after.ctime > before.ctime, "ctime");
 }

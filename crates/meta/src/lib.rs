@@ -1483,10 +1483,6 @@ impl MetaStore for SqliteMeta {
     }
 
     fn setattr(&self, ino: Ino, set: &SetAttr) -> Result<Attr> {
-        // Nothing to change: no write, and the ctime stays.
-        if set.is_empty() {
-            return self.getattr(ino);
-        }
         let attr = self.write(|c| {
             let node = load_inode(c, ino)?;
             let now = now_ns();

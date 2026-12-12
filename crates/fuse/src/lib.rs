@@ -82,8 +82,9 @@
 //!   truncation fails with `ENOSPC`, like any write to such a file. A
 //!   truncation to the size the file has opens nothing
 //!   ([`Engine::keep_len`]). `init` does not ask for `FUSE_ATOMIC_O_TRUNC`:
-//!   the kernel sends `O_TRUNC` as a setattr on the new handle, which takes
-//!   the same path.
+//!   the kernel opens the file without `O_TRUNC` and then sends the
+//!   truncation as a setattr without a file handle (it passes no file for
+//!   `ATTR_OPEN`), which takes the same path.
 //! - An open counts as in use from the moment `op_open` starts. An unlink
 //!   that the kernel sends after its path lookup for that open but before
 //!   the FUSE open request arrives still deletes the file; the open then
@@ -917,9 +918,12 @@ impl<E: Engine> TierFs<E> {
             // A truncation to the current length (some programs call
             // ftruncate with the size the file has) changes no data: no
             // fetch, no dirty chunk, no new upload, and no new mtime or
-            // ctime unless the request sets a time. On Linux, ftruncate
-            // and open(O_TRUNC) send the mtime (now), truncate(path) sends
-            // the size alone. An error (the blob row may be gone after a
+            // ctime unless the request sets a time. Linux sends the mtime
+            // (now) with ftruncate and open(O_TRUNC), and the size alone
+            // with truncate(path). So truncate(path) to the current size
+            // keeps the mtime and ctime here. POSIX allows that (it asks
+            // for new times only when the size changes); ext4 and tmpfs
+            // move them. An error (the blob row may be gone after a
             // concurrent share) falls back to the full path.
             let unchanged = self.tier.keep_len(ino, size).unwrap_or_else(|e| {
                 debug!("truncation of inode {ino} to its length: {e}, taking the full path");
@@ -955,6 +959,10 @@ impl<E: Engine> TierFs<E> {
                 mtime,
                 ..set.clone()
             };
+            // Only a truncation to the current size with nothing else to
+            // set skips the metadata call. An empty setattr without a size
+            // (`chown(f, -1, -1)`) goes to the metadata below and moves
+            // the ctime, as on Linux.
             if rest.is_empty() {
                 return self.op_getattr(ino);
             }
@@ -1253,10 +1261,23 @@ impl<E: Engine> TierFs<E> {
                 return Err(e);
             }
         };
-        if write && flags & libc::O_TRUNC != 0 && attr.size != 0 {
-            // The engine records the size and the write time (see
-            // `op_setattr`).
-            let truncated = self.handle(fh).and_then(|(_, _, handle)| handle.set_len(0));
+        if write && flags & libc::O_TRUNC != 0 {
+            // Not reached while `init` does not ask for
+            // `FUSE_ATOMIC_O_TRUNC`: without it the kernel takes `O_TRUNC`
+            // out of the open flags and sends a setattr. With it, the open
+            // truncates. The engine records the size and the write time of
+            // a non-empty file (see `op_setattr`); an empty file gets new
+            // times only, as POSIX asks for every `O_TRUNC` of an existing
+            // file.
+            let truncated = if attr.size != 0 {
+                self.handle(fh).and_then(|(_, _, handle)| handle.set_len(0))
+            } else {
+                let now = SetAttr {
+                    mtime: Some(SystemTime::now()),
+                    ..SetAttr::default()
+                };
+                self.meta.setattr(ino, &now).map(|_| ())
+            };
             if let Err(e) = truncated {
                 let _ = self.op_release(fh);
                 return Err(e);

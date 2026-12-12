@@ -301,8 +301,8 @@ pub struct SetAttr {
 }
 
 impl SetAttr {
-    /// True if no field is set: a `setattr` with it changes nothing, not
-    /// even the ctime.
+    /// True if no field is set. A `setattr` with it still moves the
+    /// ctime (Linux does so for `chown(f, -1, -1)`).
     pub fn is_empty(&self) -> bool {
         self.size.is_none()
             && self.perm.is_none()

@@ -643,8 +643,10 @@ and written within `upload_delay`. The engine suite is in
 `crates/tier/src/tests/noop.rs`, the FUSE suite in
 `crates/fuse/src/noop_tests.rs` (feature `real-tier`), and
 `tests/e2e_noop.sh` makes the same syscalls on a real mount (it also needs
-`python3`). `ftruncate` and `open(O_TRUNC)` may move the mtime and ctime,
-as on Linux; `truncate(2)` on a path to the current size moves neither. A
+`python3`). `ftruncate` and `open(O_TRUNC)` may move the mtime and ctime
+(Linux sends a new mtime with both). `truncate(2)` on a path to the
+current size moves neither in tierfs, which POSIX allows; ext4 and tmpfs
+move both. A
 known bug can be marked in the suites as an ignored test whose reason
 starts with `bug:`, and in `tests/e2e_noop.py` with a reason that
 `E2E_KNOWN_BUGS=1 tests/e2e_noop.sh` runs. None is marked now.

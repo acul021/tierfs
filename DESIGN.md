@@ -599,21 +599,27 @@ nothing is uploaded again. A reservation beyond the size is cut down like
 with any truncation, unless another inode shares the blob: then the
 blob keeps its reservation, as with copy on write.
 
-The inode times follow Linux. `ftruncate` and `open(O_TRUNC)` arrive with
-the mtime set to now (the kernel passes `ATTR_MTIME | ATTR_CTIME`), so
-the mtime and ctime move, as POSIX asks for `O_TRUNC` and Linux does for
-`ftruncate`. `truncate(2)` on a path arrives with the size alone and
-changes neither: a setattr with nothing else to set writes nothing, not
-even the ctime. The other attributes of the request apply as usual. If
-the check fails (the blob row may be gone after a concurrent `share`),
-the truncation takes the full path.
+The inode times change as the request says. `ftruncate` and
+`open(O_TRUNC)` arrive with the mtime set to now (the kernel passes
+`ATTR_MTIME | ATTR_CTIME`), so the mtime and ctime move, as POSIX asks
+for `O_TRUNC`; for `ftruncate` POSIX asks for it only when the size
+changes. `truncate(2)` on a path arrives with the size alone, and tierfs
+keeps both times: the truncation to the current size skips the metadata
+call when nothing else is set. POSIX allows that; ext4 and tmpfs move
+the mtime and ctime here. Only this path skips the call: a setattr that
+sets nothing at all (`chown(f, -1, -1)`) moves the ctime, as on Linux.
+The other attributes of the request apply as usual. If the check fails
+(the blob row may be gone after a concurrent `share`), the truncation
+takes the full path.
 
 `open(O_TRUNC)` needs no `FUSE_ATOMIC_O_TRUNC`. Without it the kernel
 opens the file without `O_TRUNC` and then sends the truncation to 0 as a
-setattr on the new handle, which is the path above: an empty file stays
-as it is, and a non-empty file is truncated through the handle. With the
-flag, `op_open` would truncate itself, which saves one request but adds a
-second truncation path; tierfs does not ask for it.
+setattr without a file handle (it passes no file for `ATTR_OPEN`), which
+is the path above: the data of an empty file stays as it is, and a
+non-empty file is truncated through a temporary handle. With the flag,
+`op_open` would truncate itself (and give an empty file new times),
+which saves one request but adds a second truncation path; tierfs does
+not ask for it.
 
 The engine checks the size under the lock of the blob's chunk cell
 (`Tier::keep_len`, and `Handle::set_len` for a truncation through a

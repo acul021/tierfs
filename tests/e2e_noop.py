@@ -307,7 +307,8 @@ OPS = [
     ("fsync_rw", op_fsync_rw, set(), {}, None),
     # ftruncate on Linux sets mtime and ctime even if the size stays (the
     # kernel sends the mtime); the blob must not change. truncate(2) on the
-    # path sends the size alone and changes nothing.
+    # path sends the size alone, and tierfs keeps both times (POSIX allows
+    # it; ext4 and tmpfs move them).
     ("ftruncate_same", op_ftruncate_same, {"mtime", "ctime"}, {}, None),
     ("truncate_same", op_truncate_same, {"mtime", "ctime"}, {}, None),
     ("truncate_path_same", op_truncate_path_same, set(), {}, None),
@@ -579,9 +580,9 @@ def cmd_run(db, url, states, l2_root):
 
 def cmd_o_trunc_empty(db):
     """open(O_TRUNC) of an empty file changes no data. The kernel sends it
-    as an open and a truncation to size 0 with the mtime (no
-    FUSE_ATOMIC_O_TRUNC). The mtime and ctime may move: POSIX asks for
-    that on every O_TRUNC of an existing file."""
+    as an open and a setattr to size 0 with the mtime and without a file
+    handle (no FUSE_ATOMIC_O_TRUNC). The mtime and ctime may move: POSIX
+    asks for that on every O_TRUNC of an existing file."""
     p = os.path.join(MNT, "a", "empty")
     os.close(os.open(p, os.O_WRONLY | os.O_CREAT, 0o644))
     time.sleep(2.5)
