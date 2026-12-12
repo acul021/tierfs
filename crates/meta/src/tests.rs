@@ -1570,3 +1570,22 @@ fn a_version_1_blob_above_the_size_limit_stops_the_migration() {
     }
     assert!(matches!(ro.chunks(big), Err(Error::Corrupt(_))));
 }
+
+#[test]
+fn punch_candidates_start_from_the_early_inodes() {
+    let m = meta();
+    let c = m.conn().unwrap();
+    let plan: Vec<String> = c
+        .prepare(&format!("EXPLAIN QUERY PLAN {PUNCH_CANDIDATES}"))
+        .unwrap()
+        .query_map([10], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let plan = plan.join("\n");
+    assert!(plan.contains("inodes_early"), "{plan}");
+    assert!(
+        !plan.lines().any(|l| l.starts_with("SCAN b")),
+        "a scan of every blob: {plan}"
+    );
+}

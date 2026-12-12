@@ -169,7 +169,6 @@ CREATE INDEX blobs_upload ON blobs(last_write) WHERE dirty = 1;
 CREATE INDEX blobs_evict ON blobs(last_access)
     WHERE (in_l1 = 1 OR l1_part = 1) AND in_l2 = 1 AND dirty = 0;
 CREATE INDEX blobs_l1 ON blobs(l1_size) WHERE in_l1 = 1 OR l1_part = 1;
-CREATE INDEX blobs_punch ON blobs(last_access) WHERE punchable > 0;
 CREATE INDEX inodes_early ON inodes(blob) WHERE early = 1;
 ";
 
@@ -208,8 +207,21 @@ SELECT b.id, b.size, b.in_l1, b.in_l2, b.dirty, b.last_access, b.last_write,
     };
 }
 const BLOB_SELECT: &str = concat!(blob_columns!(), "\nFROM blobs b");
-/// `BLOB_SELECT` plus the punchable bytes as column 9.
-const PUNCH_SELECT: &str = concat!(blob_columns!(), ", b.punchable\nFROM blobs b");
+/// Blobs with punchable chunks that an early inode uses and no pinned
+/// inode without the option does, least recently accessed first, with the
+/// punchable bytes as column 9. It starts from the early inodes
+/// (`inodes_early`) and looks their blobs up by id, so it reads only blobs
+/// of early files, not every clean blob with several chunks.
+const PUNCH_CANDIDATES: &str = concat!(
+    blob_columns!(),
+    ", b.punchable
+FROM blobs b
+WHERE b.id IN (SELECT blob FROM inodes WHERE early = 1)
+  AND b.punchable > 0
+  AND NOT EXISTS (SELECT 1 FROM inodes i
+                  WHERE i.blob = b.id AND i.policy = 0 AND i.early = 0)
+ORDER BY b.last_access, b.id LIMIT ?1"
+);
 
 const INODE_SELECT: &str = "
 SELECT ino, kind, perm, uid, gid, size, atime, mtime, ctime, policy, blob, target
@@ -1836,14 +1848,7 @@ impl MetaStore for SqliteMeta {
         self.flush_access(&mut c)?;
         Self::read_tx(&mut c, |c| {
             let rows = c
-                .prepare_cached(&format!(
-                    "{PUNCH_SELECT}
-                     WHERE b.punchable > 0
-                       AND EXISTS (SELECT 1 FROM inodes i WHERE i.blob = b.id AND i.early = 1)
-                       AND NOT EXISTS (SELECT 1 FROM inodes i
-                                       WHERE i.blob = b.id AND i.policy = 0 AND i.early = 0)
-                     ORDER BY b.last_access, b.id LIMIT ?1"
-                ))?
+                .prepare_cached(PUNCH_CANDIDATES)?
                 .query_map([limit_i64(limit)], |r| {
                     Ok((blob_from_row(r)?, r.get::<_, i64>(9)?))
                 })?
