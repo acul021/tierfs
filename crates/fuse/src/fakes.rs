@@ -183,6 +183,10 @@ pub struct MemMeta {
     /// Test hook: the next `.1` renames to name `.0` sleep for `.2`, then
     /// fail with `Error::Other`.
     pub fail_rename_to: Mutex<Option<(OsString, u32, std::time::Duration)>>,
+    /// Test hook: the next this many `retag` calls fail with `Error::Other`.
+    pub fail_retags: std::sync::atomic::AtomicU32,
+    /// Inodes that `retag` marked for early upload.
+    pub early: Mutex<std::collections::HashSet<Ino>>,
 }
 
 impl MemMeta {
@@ -207,6 +211,8 @@ impl MemMeta {
         );
         MemMeta {
             fail_rename_to: Mutex::new(None),
+            fail_retags: std::sync::atomic::AtomicU32::new(0),
+            early: Mutex::new(std::collections::HashSet::new()),
             s: Mutex::new(State {
                 nodes,
                 dentries: BTreeMap::new(),
@@ -549,9 +555,23 @@ impl MetaStore for MemMeta {
     }
 
     fn retag(&self, ino: Ino, resolver: &dyn PolicyResolver) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        if self
+            .fail_retags
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(Error::Other("injected retag failure".into()));
+        }
         let mut s = self.s.lock().unwrap();
         let mut stack = vec![ino];
         while let Some(i) = stack.pop() {
+            let early = s.paths(i).iter().any(|p| resolver.upload_early_for(p));
+            if early {
+                self.early.lock().unwrap().insert(i);
+            } else {
+                self.early.lock().unwrap().remove(&i);
+            }
             let pinned = s
                 .paths(i)
                 .iter()

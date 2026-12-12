@@ -1520,3 +1520,43 @@ fn mount_without_keep_cache_rereads() {
     session.umount_and_join().unwrap();
     result.unwrap();
 }
+
+/// `/pin` is pinned, `/early` uploads early.
+struct EarlyPrefixes;
+
+impl PolicyResolver for EarlyPrefixes {
+    fn policy_for(&self, path: &Path) -> Policy {
+        Prefixes(vec!["/pin"]).policy_for(path)
+    }
+    fn upload_early_for(&self, path: &Path) -> bool {
+        path.starts_with("/early")
+    }
+}
+
+#[test]
+fn create_on_an_early_path_retries_the_early_flag_or_fails_cleanly() {
+    let meta = Arc::new(MemMeta::new(Policy::Tiered));
+    let l1 = Arc::new(MemStore::default());
+    let tier = Arc::new(FakeTier::new(meta.clone(), l1.clone()));
+    let fs = TierFs::new(meta.clone(), tier.clone(), Arc::new(EarlyPrefixes));
+    let dir = fs
+        .op_mkdir(ROOT_INO, n("early"), 0o755, 0, 0, 0)
+        .unwrap()
+        .ino;
+    // One failure: the retry sets the flag.
+    meta.fail_retags.store(1, Ordering::SeqCst);
+    let a = fs
+        .op_mknod(dir, n("a"), libc::S_IFREG | 0o644, 0, 0, 0)
+        .unwrap();
+    assert!(meta.early.lock().unwrap().contains(&a.ino));
+    // It keeps failing: the create fails and leaves no file behind.
+    meta.fail_retags.store(100, Ordering::SeqCst);
+    let r = fs.op_mknod(dir, n("b"), libc::S_IFREG | 0o644, 0, 0, 0);
+    assert!(r.is_err());
+    meta.fail_retags.store(0, Ordering::SeqCst);
+    assert!(matches!(meta.lookup(dir, n("b")), Err(Error::NotFound)));
+    // Elsewhere no retag runs.
+    meta.fail_retags.store(100, Ordering::SeqCst);
+    fs.op_mknod(ROOT_INO, n("c"), libc::S_IFREG | 0o644, 0, 0, 0)
+        .unwrap();
+}

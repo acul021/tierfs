@@ -134,6 +134,10 @@ const TTL: Duration = Duration::from_secs(1);
 /// Block size reported by `statfs` and `stat`.
 const BLOCK_SIZE: u64 = 4096;
 
+/// How often a create on an `upload_early` path tries to set the early flag
+/// before it fails (with 10, 20 and 40 ms between the tries).
+const RETAG_TRIES: u32 = 4;
+
 /// Largest byte count one `copy_file_range` reply reports. The FUSE reply
 /// carries a u32, and the kernel clamps the request length to
 /// `UINT_MAX & PAGE_MASK`, so a whole-file copy of a large file arrives with
@@ -952,8 +956,23 @@ impl<E: Engine> TierFs<E> {
         let attr = self.meta.create(parent, name, &node, policy)?;
         if self.resolver.upload_early_for(&path) {
             // `create` knows only the policy; retag sets the early flag.
-            if let Err(e) = self.meta.retag(attr.ino, &*self.resolver) {
-                warn!("marking inode {} for early upload failed: {e}", attr.ino);
+            // Without it the file would be uploaded whole and late until the
+            // next startup retags everything: retry, and if it still fails,
+            // take the new file back and fail the create.
+            let mut delay = Duration::from_millis(10);
+            let mut tries = 0;
+            while let Err(e) = self.meta.retag(attr.ino, &*self.resolver) {
+                tries += 1;
+                if tries == RETAG_TRIES {
+                    warn!("marking inode {} for early upload failed: {e}", attr.ino);
+                    match self.meta.unlink(parent, name) {
+                        Ok(rel) => self.release_orphans(rel.orphaned),
+                        Err(e2) => warn!("removing the new file {path:?} failed: {e2}"),
+                    }
+                    return Err(e);
+                }
+                std::thread::sleep(delay);
+                delay *= 2;
             }
         }
         Ok(attr)
