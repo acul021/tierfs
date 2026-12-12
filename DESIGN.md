@@ -267,7 +267,10 @@ removed and a growth created again during the upload does not match. A delete ca
 the upload at its next 1 MiB piece. A tiered blob that has chunks in L2
 already uploads only its dirty chunks the same way (after `upload_delay`,
 without open writers). A blob with no chunk in L2 and no `upload_early`
-inode is uploaded whole, as before. A blob whose chunks are all uploaded is
+inode is uploaded whole, as before. It is marked clean only if the
+blob's generation counter did not move since the copy started, no write is
+in progress and no change of the bits is unsaved: a write whose record
+failed does not change `last_write`. A blob whose chunks are all uploaded is
 clean, so moving a finished early file to a tiered path uploads nothing.
 
 A chunk that is a hole in the L1 file (`SEEK_DATA` finds no data in it:

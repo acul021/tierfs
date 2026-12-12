@@ -2071,6 +2071,56 @@ fn upload_undo_when_writer_runs_inside_the_window() {
     assert_eq!(e.l2.get(A).as_deref(), Some(&b"v2"[..]));
 }
 
+/// A write between the copy of a whole-blob upload and its flip to clean
+/// whose record failed (`last_write` unchanged), with the bits saved again
+/// by another thread (`save`) or not.
+fn upload_with_an_unrecorded_write_in_the_window(save: bool) {
+    let e = upload_env();
+    let meta = Arc::clone(&e.meta);
+    let fired = AtomicBool::new(false);
+    set_layers_hook(&e, move |tier, _, u, phase| {
+        if phase == Phase::Before && u == CLEAN && !fired.swap(true, Ordering::SeqCst) {
+            let w = tier.open_ino(2, true).expect("open");
+            meta.fail_write_chunks.store(true, Ordering::SeqCst);
+            assert!(w.write_at(b"2", 1).is_err(), "the write record fails");
+            meta.fail_write_chunks.store(false, Ordering::SeqCst);
+            drop(w);
+            if save {
+                tier.save_unsaved();
+            }
+        }
+        Ok(())
+    });
+    let before = e.meta.state(A).last_write;
+    assert_eq!(e.tier.upload_pass().expect("upload"), 0);
+    assert_eq!(e.meta.state(A).last_write, before);
+    assert!(e.meta.state(A).dirty, "the blob stays dirty");
+    assert_eq!(e.l1.get(A).as_deref(), Some(&b"v2"[..]));
+    assert_eq!(e.tier.upload_pass().expect("upload"), 1);
+    assert_eq!(e.l2.get(A).as_deref(), Some(&b"v2"[..]));
+}
+
+#[test]
+fn upload_with_an_unrecorded_write_after_the_copy_stays_dirty() {
+    upload_with_an_unrecorded_write_in_the_window(false);
+}
+
+#[test]
+fn upload_with_an_unrecorded_write_saved_since_stays_dirty() {
+    upload_with_an_unrecorded_write_in_the_window(true);
+}
+
+#[test]
+fn a_failed_write_record_leaves_the_cell_unsaved() {
+    let e = upload_env();
+    let w = e.tier.open_ino(2, true).expect("open");
+    e.meta.fail_write_chunks.store(true, Ordering::SeqCst);
+    assert!(w.write_at(b"2", 1).is_err());
+    e.meta.fail_write_chunks.store(false, Ordering::SeqCst);
+    let cell = e.tier.chunk_cell(A).unwrap();
+    assert!(cell.unsaved.load(Ordering::SeqCst));
+}
+
 #[test]
 fn upload_undo_when_the_check_fails() {
     let e = upload_env();

@@ -475,7 +475,13 @@ impl WriteMark<'_> {
         let wall = SystemTime::now();
         let unsaved = self.cell.unsaved.load(Ordering::SeqCst);
         let r = if st.map == before && !force && !unsaved {
-            self.tier.meta.touch_write(self.cell.id, wall)
+            let r = self.tier.meta.touch_write(self.cell.id, wall);
+            // The metadata may lack the write time: a whole-blob upload
+            // must not take the write for one it copied (see `upload_one`).
+            if r.is_err() {
+                self.cell.unsaved.store(true, Ordering::SeqCst);
+            }
+            r
         } else {
             let r = self
                 .tier
@@ -677,8 +683,23 @@ impl Tier {
     /// `unsaved`: the metadata may or may not have the change, and the next
     /// persist writes the bits of memory.
     pub(crate) fn change_cell(&self, id: BlobId, change: impl FnOnce(&mut ChunkMap)) -> Result<()> {
+        self.change_cell_if(id, |_, _| true, change).map(|_| ())
+    }
+
+    /// Like `change_cell`, but only if `check` accepts the cell and its
+    /// state, under the cell lock. Returns false, and changes nothing, if
+    /// it does not.
+    pub(crate) fn change_cell_if(
+        &self,
+        id: BlobId,
+        check: impl FnOnce(&ChunkCell, &ChunkState) -> bool,
+        change: impl FnOnce(&mut ChunkMap),
+    ) -> Result<bool> {
         let cell = self.chunk_cell(id)?;
         let mut st = cell.lock();
+        if !check(&cell, &st) {
+            return Ok(false);
+        }
         let mut map = st.map.clone();
         change(&mut map);
         for (i, m) in st.mem.iter().enumerate() {
@@ -696,14 +717,25 @@ impl Tier {
         st.map = map;
         st.fit_mem();
         cell.set_holes(&st);
-        Ok(())
+        Ok(true)
     }
 
     /// Applies a whole-blob layer change (`ChunkMap::apply`) through the
     /// blob's cell (`change_cell`).
     pub(crate) fn apply_layers(&self, id: BlobId, update: LayerUpdate) -> Result<()> {
+        self.apply_layers_if(id, update, |_, _| true).map(|_| ())
+    }
+
+    /// Like `apply_layers`, but only if `check` accepts the cell and its
+    /// state (`change_cell_if`). Returns false if it does not.
+    pub(crate) fn apply_layers_if(
+        &self,
+        id: BlobId,
+        update: LayerUpdate,
+        check: impl FnOnce(&ChunkCell, &ChunkState) -> bool,
+    ) -> Result<bool> {
         self.layers_hook(id, update, crate::Phase::Before)?;
-        let r = self.change_cell(id, |m| m.apply(update));
+        let r = self.change_cell_if(id, check, |m| m.apply(update));
         self.layers_hook(id, update, crate::Phase::After).ok();
         r
     }

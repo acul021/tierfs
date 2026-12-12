@@ -257,7 +257,12 @@
 //! from the metadata. A whole-blob change keeps every chunk with a write in
 //! progress dirty, and the end of a write marks its chunks dirty again, so
 //! a whole-blob flip to clean that overlaps a write cannot leave a written
-//! chunk clean.
+//! chunk clean. A whole-blob upload also flips only if, under the cell
+//! lock, the cell has no write in progress, nothing unsaved, and the same
+//! generation counter as before its copy (`ChunkState::next_gen`, which
+//! every write that ends or fails moves on): a write after the copy whose
+//! record failed leaves `last_write` alone, so the check of `last_write`
+//! alone would miss it.
 //!
 //! A failed persist never leaves memory more dirty than the metadata
 //! unnoticed: a write that fails to mark its chunks restores the bits it
@@ -3689,7 +3694,12 @@ impl Tier {
         };
         let started = Instant::now();
         let cell = self.chunk_cell(id)?;
-        let geometry = cell.lock().map.geometry;
+        // Every write that ends (or fails) after this point, and every
+        // length change, moves the cell's generation counter on.
+        let (geometry, gen) = {
+            let st = cell.lock();
+            (st.map.geometry, st.next_gen)
+        };
         let mut hasher = chunked::ChunkHasher::new(geometry);
         let len = copy_into_seen(&*src, l2, id, &|| claim.check(), &mut |d| hasher.update(d))?;
         // The blob becomes clean below, and may be evicted or punched then:
@@ -3752,10 +3762,28 @@ impl Tier {
             in_l2: Some(true),
             dirty: Some(false),
         };
-        if let Err(e) = self.apply_layers(id, clean) {
-            // We cannot tell whether the update was applied.
-            self.undo_layers(claim, dirty_again.into());
-            return Err(e);
+        // Under the cell lock: no write may have ended, failed or begun
+        // since the copy started, and the metadata must have every write
+        // that memory knows of. A write whose record failed may have
+        // changed L1 after the copy without changing `last_write`.
+        let unchanged = |c: &chunked::ChunkCell, st: &chunked::ChunkState| {
+            std::ptr::eq(c, &*cell)
+                && !c.unsaved.load(Ordering::SeqCst)
+                && st.next_gen == gen
+                && st.mem.iter().all(|m| m.writing == 0)
+        };
+        match self.apply_layers_if(id, clean, unchanged) {
+            Ok(true) => {}
+            Ok(false) => {
+                info!("tier: blob {id} written during upload, stays dirty");
+                raced(len);
+                return Ok(false);
+            }
+            Err(e) => {
+                // We cannot tell whether the update was applied.
+                self.undo_layers(claim, dirty_again.into());
+                return Err(e);
+            }
         }
         // A writer may have registered or written between the check and the
         // flip. A write only comes from a registered writer, and a writer
