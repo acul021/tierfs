@@ -218,6 +218,15 @@ pub trait BlobFile: Send + Sync {
         let _ = (offset, len);
         Ok(true)
     }
+    /// True if some part of the bytes `offset..offset + len` is known to be
+    /// a hole: never written or punched, or past the end of the blob. False
+    /// if the store knows of no hole there. Only a hint: a store may miss
+    /// holes, or report freshly written data as a hole on a buggy
+    /// filesystem. The default returns false.
+    fn has_hole(&self, offset: u64, len: u64) -> Result<bool> {
+        let _ = (offset, len);
+        Ok(false)
+    }
 }
 
 /// A flat store of blobs keyed by [`BlobId`]. One instance per layer.

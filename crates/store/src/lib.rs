@@ -462,6 +462,33 @@ impl BlobFile for LocalBlobFile {
         }
         Ok((rc as u64) < offset.saturating_add(len))
     }
+
+    /// `lseek` with `SEEK_HOLE`: the range has a hole if the next hole at
+    /// or after `offset` starts inside it. The end of the file counts as a
+    /// hole, so a range past it has one. A filesystem without support for
+    /// holes knows only that one.
+    fn has_hole(&self, offset: u64, len: u64) -> Result<bool> {
+        use std::os::fd::AsRawFd;
+        if len == 0 {
+            return Ok(false);
+        }
+        let Ok(off) = libc::off_t::try_from(offset) else {
+            return Ok(true);
+        };
+        // SAFETY: lseek on a descriptor this file owns. Positioned I/O
+        // does not use the file offset it moves.
+        let rc = unsafe { libc::lseek(self.file.as_raw_fd(), off, libc::SEEK_HOLE) };
+        if rc < 0 {
+            let e = io::Error::last_os_error();
+            return match e.raw_os_error() {
+                // `offset` is at or past the end of the file.
+                Some(libc::ENXIO) => Ok(true),
+                Some(code) if code == libc::EINVAL || code == libc::EOPNOTSUPP => Ok(false),
+                _ => Err(io_err(e)),
+            };
+        }
+        Ok((rc as u64) < offset.saturating_add(len))
+    }
 }
 
 /// Converts an I/O error. ENOSPC and EDQUOT become `Error::NoSpace`, so the
@@ -569,6 +596,34 @@ mod tests {
             eprintln!("filesystem without SEEK_DATA support, holes not checked");
         }
         assert!(!f.has_data(0, 0).unwrap());
+    }
+
+    #[test]
+    fn has_hole_sees_holes_and_the_end_of_the_file() {
+        let (_dir, s) = store();
+        let b = id(79);
+        put(&s, b, &vec![7u8; 1 << 20]);
+        let f = s.open(b, true).unwrap();
+        // Written without preallocation: 4..5 MiB, then 8..9 MiB.
+        f.write_at(&vec![1u8; 1 << 20], 4 << 20).unwrap();
+        f.write_at(&vec![2u8; 1 << 20], 8 << 20).unwrap();
+        assert!(!f.has_hole(0, 1 << 20).unwrap());
+        assert!(!f.has_hole(4 << 20, 1 << 20).unwrap());
+        assert!(!f.has_hole(0, 0).unwrap());
+        // Past the end of the file there is always a hole.
+        assert!(f.has_hole(8 << 20, (1 << 20) + 1).unwrap());
+        assert!(f.has_hole(10 << 20, 1).unwrap());
+        // Filesystems without hole support report the end of the file only.
+        if f.has_hole(1 << 20, 3 << 20).unwrap() {
+            assert!(f.has_hole(3 << 20, 2 << 20).unwrap());
+            assert!(f.has_hole(4 << 20, 4 << 20).unwrap());
+            f.write_at(&vec![3u8; 3 << 20], 1 << 20).unwrap();
+            assert!(!f.has_hole(0, 5 << 20).unwrap());
+            f.punch_hole(2 << 20, 1 << 20).unwrap();
+            assert!(f.has_hole(0, 5 << 20).unwrap());
+        } else {
+            eprintln!("filesystem without SEEK_HOLE support, holes not checked");
+        }
     }
 
     #[test]

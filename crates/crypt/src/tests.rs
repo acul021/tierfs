@@ -1313,6 +1313,32 @@ fn has_data_asks_about_the_slots_of_the_range() {
     assert!(!f.has_data(0, 0).unwrap());
 }
 
+#[test]
+fn has_hole_asks_about_the_inside_of_each_slot() {
+    let (_mem, enc) = setup();
+    let id = BlobId(902);
+    let f = {
+        make_blob(&enc, id, b"");
+        enc.open(id, true).unwrap()
+    };
+    // Written out of order without preallocation: chunks 0 and 3.
+    f.write_at(&pattern(CHUNK, 5), 0).unwrap();
+    f.write_at(&pattern(CHUNK, 6), 3 * CHUNK_SIZE).unwrap();
+    assert!(!f.has_hole(0, CHUNK_SIZE).unwrap());
+    assert!(!f.has_hole(3 * CHUNK_SIZE, CHUNK_SIZE).unwrap());
+    assert!(f.has_hole(0, 2 * CHUNK_SIZE).unwrap());
+    assert!(f.has_hole(2 * CHUNK_SIZE - 1, 2).unwrap());
+    // A partial write fills its whole chunk.
+    f.write_at(b"x", CHUNK_SIZE + 7).unwrap();
+    assert!(!f.has_hole(0, 2 * CHUNK_SIZE).unwrap());
+    assert!(f.has_hole(0, 4 * CHUNK_SIZE).unwrap());
+    // Past the end, and a punched chunk.
+    assert!(f.has_hole(3 * CHUNK_SIZE, CHUNK_SIZE + 1).unwrap());
+    f.punch_hole(0, CHUNK_SIZE).unwrap();
+    assert!(f.has_hole(0, 1).unwrap());
+    assert!(!f.has_hole(0, 0).unwrap());
+}
+
 /// The tier engine uploads a blob to L2 in pieces (4 MiB chunks there; two
 /// encrypted chunks here), in any order, while the source keeps growing:
 /// it sets the length of the L2 blob to the current source length and then

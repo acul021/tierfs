@@ -181,6 +181,9 @@ pub const OVERHEAD: u64 = (NONCE_LEN + TAG_LEN) as u64;
 pub const SLOT_SIZE: u64 = CHUNK_SIZE + OVERHEAD;
 /// Size of the file header at offset 0.
 pub const HEADER_SIZE: u64 = 144;
+/// `has_hole` ignores this many bytes at both edges of a slot: the
+/// filesystem block they lie in may belong to the neighbouring slot too.
+const HOLE_MARGIN: u64 = 4096;
 
 const MAGIC: &[u8; 8] = b"TIERFSC\0";
 const VERSION: u32 = 2;
@@ -1113,6 +1116,35 @@ impl BlobFile for EncryptedFile {
         let start = slot_off(first)?;
         let stop = slot_off(last)?.saturating_add(SLOT_SIZE);
         self.inner.has_data(start, stop - start)
+    }
+
+    /// A chunk whose slot was never written or was punched is a hole: the
+    /// inner file has no data in the slot. Slots do not start on block
+    /// boundaries, so the edges of a slot may share a block with the
+    /// neighbouring slots; only the bytes `HOLE_MARGIN` away from both
+    /// edges are asked about. The range past the plaintext length is a
+    /// hole too, as in a sparse file.
+    fn has_hole(&self, offset: u64, len: u64) -> Result<bool> {
+        if len == 0 {
+            return Ok(false);
+        }
+        let (plain_len, inner_len) = self.with_state(|st| Ok((st.hdr.len, st.inner_len)))?;
+        let end = offset.saturating_add(len);
+        if end > plain_len {
+            return Ok(true);
+        }
+        for i in offset / CHUNK_SIZE..=(end - 1) / CHUNK_SIZE {
+            let off = slot_off(i)?;
+            let stop = off.saturating_add(SLOT_SIZE).min(inner_len);
+            if stop <= off {
+                return Ok(true);
+            }
+            let (a, b) = (off + HOLE_MARGIN, stop.saturating_sub(HOLE_MARGIN));
+            if a < b && !self.inner.has_data(a, b - a)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Punches the slots of the chunks that lie entirely inside the range
