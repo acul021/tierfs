@@ -24,6 +24,9 @@ fn n(s: &str) -> &OsStr {
 struct SlowStore {
     inner: LocalDirStore,
     slow: Arc<AtomicBool>,
+    /// `space` hangs while this is set, like a dead network mount.
+    hang_space: AtomicBool,
+    space_calls: AtomicU64,
 }
 
 struct SlowFile {
@@ -75,6 +78,10 @@ impl BlobStore for SlowStore {
         self.inner.exists(id)
     }
     fn space(&self) -> Result<Space> {
+        self.space_calls.fetch_add(1, Ordering::SeqCst);
+        while self.hang_space.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         self.inner.space()
     }
     fn list(&self) -> Result<Vec<BlobId>> {
@@ -203,6 +210,8 @@ fn env() -> Env {
     let l2 = Arc::new(SlowStore {
         inner: LocalDirStore::new(dir.path().join("l2")).unwrap(),
         slow: Arc::new(AtomicBool::new(false)),
+        hang_space: AtomicBool::new(false),
+        space_calls: AtomicU64::new(0),
     });
     let cfg = TierConfig {
         min_free: 0,
@@ -496,6 +505,32 @@ fn failed_reopen_racing_the_last_release_does_not_leak() {
     e.fs.wait_reaper();
     assert_eq!(errno_of(e.meta.getattr(f)), libc::ENOENT);
     assert_hidden_dir_empty(&e);
+}
+
+#[test]
+fn statfs_answers_while_l2_space_hangs() {
+    let e = env();
+    let before = e.fs.op_statfs().unwrap();
+    // `start` asked L2 once already.
+    assert_eq!(before.blocks, e.l2.inner.space().unwrap().total / 4096);
+    e.l2.hang_space.store(true, Ordering::SeqCst);
+    let calls = e.l2.space_calls.load(Ordering::SeqCst);
+    // Wait until the background refresh hangs in L2.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while e.l2.space_calls.load(Ordering::SeqCst) == calls {
+        assert!(Instant::now() < deadline, "no refresh of the L2 space");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let t0 = Instant::now();
+    let s = e.fs.op_statfs().unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        t0.elapsed()
+    );
+    // The last known L2 space.
+    assert_eq!(s.blocks, before.blocks);
+    e.l2.hang_space.store(false, Ordering::SeqCst);
 }
 
 #[test]

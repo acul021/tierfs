@@ -1103,9 +1103,10 @@ fn shutdown_joins_threads() {
     c.evict_interval = Duration::from_secs(3600);
     let e = env_with(c, true, 1 << 40);
     e.tier.start().expect("start");
-    assert_eq!(lock(&e.tier.workers).len(), 2 + 2 + 1);
-    // Each worker holds a reference to the engine.
-    assert_eq!(Arc::strong_count(&e.tier), 1 + 5);
+    assert_eq!(lock(&e.tier.workers).len(), 2 + 2 + 1 + 1);
+    // Each joined worker holds a reference to the engine. The L2 space
+    // thread holds only a weak one while it sleeps.
+    assert_eq!(Arc::strong_count(&e.tier), 1 + 6);
 
     let t0 = Instant::now();
     e.tier.shutdown();
@@ -2237,6 +2238,8 @@ fn layer_spaces_with_l2() {
     // The pinned blob (100 allocated) reserves 400: 300 outstanding.
     e.meta.set_reservation(BlobId(0x100), 400).unwrap();
     e.tier.invalidate_outstanding();
+    e.tier.refresh_spaces();
+    e.tier.refresh_l2_space();
     let v = e.tier.layer_spaces().expect("spaces");
     assert_eq!(v.len(), 2);
     assert_eq!(
@@ -2251,25 +2254,47 @@ fn layer_spaces_with_l2() {
         }
     );
     let l2 = e.l2.space().unwrap();
-    assert_eq!(v[1].role, LayerRole::Storage);
-    assert_eq!((v[1].total, v[1].free), (l2.total, l2.free));
+    assert_eq!(
+        v[1],
+        LayerSpace {
+            role: LayerRole::Storage,
+            total: l2.total,
+            free: l2.free,
+            evictable: 0,
+            min_free: 0,
+            pending: 0,
+        }
+    );
     let s = tierfs_core::fs_space(&v);
     assert_eq!((s.total, s.free), (l2.total, l2.free));
     // 400 + 500 - 300 - 50.
     assert_eq!(s.avail, 550);
 
-    // A writer keeps its blob in L1. The count is reused within SPACE_TTL
-    // and changes once the cache expires.
+    // A writer keeps its blob in L1. `layer_spaces` reads the cache; the
+    // next refresh sees the writer.
     let h = e.tier.open(ids[0], true).expect("open");
     assert_eq!(e.tier.layer_spaces().unwrap()[0].evictable, 500);
-    lock(&e.tier.space_cache).evictable = None;
+    e.tier.refresh_spaces();
     assert_eq!(e.tier.layer_spaces().unwrap()[0].evictable, 400);
     drop(h);
     // Readers do not keep a blob in L1.
     let r = e.tier.open(ids[1], false).expect("open");
-    lock(&e.tier.space_cache).evictable = None;
+    e.tier.refresh_spaces();
     assert_eq!(e.tier.layer_spaces().unwrap()[0].evictable, 500);
     drop(r);
+}
+
+#[test]
+fn layer_spaces_count_dirty_bytes_as_l2_pending() {
+    let e = env();
+    e.l1.put(A, &[1u8; 300]);
+    e.meta.add_blob(A, 300, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    e.tier.refresh_spaces();
+    e.tier.refresh_l2_space();
+    let v = e.tier.layer_spaces().expect("spaces");
+    assert_eq!(v[1].pending, 300);
+    assert_eq!(tierfs_core::fs_space(&v).free, v[1].free - 300);
 }
 
 #[test]
@@ -2299,17 +2324,52 @@ fn layer_spaces_without_l2_is_l1_storage() {
 }
 
 #[test]
-fn layer_spaces_use_last_known_l2_space_on_error() {
+fn layer_spaces_keep_last_known_l2_space_on_error() {
     let e = env();
+    // L2 never answered: L1 alone, as storage.
+    let v = e.tier.layer_spaces().expect("spaces");
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].role, LayerRole::Storage);
+    e.tier.refresh_l2_space();
     let first = e.tier.layer_spaces().expect("spaces")[1];
     e.l2.s.fail_space.store(true, Ordering::SeqCst);
-    lock(&e.tier.space_cache).l2_at = None;
+    e.tier.refresh_l2_space();
+    assert!(lock(&e.tier.space_cache).l2_failing);
     assert_eq!(e.tier.layer_spaces().expect("last known")[1], first);
-    // Without a last known space the error goes through.
-    *lock(&e.tier.space_cache) = SpaceCache::default();
-    assert!(e.tier.layer_spaces().is_err());
     e.l2.s.fail_space.store(false, Ordering::SeqCst);
-    assert!(e.tier.layer_spaces().is_ok());
+    e.tier.refresh_l2_space();
+    assert!(!lock(&e.tier.space_cache).l2_failing);
+}
+
+#[test]
+fn layer_spaces_do_not_wait_for_a_hanging_l2() {
+    let e = env();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    *lock(&e.l2.s.on_space) = Some(Arc::new(move || {
+        c.fetch_add(1, Ordering::SeqCst);
+        // Blocks until the test releases it (or drops the sender).
+        let _ = lock(&release_rx).recv();
+    }));
+    let t0 = Instant::now();
+    e.tier.start().expect("start");
+    // `start` waits for the first answer at most SPACE_SEED_WAIT.
+    assert!(t0.elapsed() < SPACE_SEED_WAIT + Duration::from_secs(2));
+    wait_until("L2 space call", || calls.load(Ordering::SeqCst) == 1);
+    // L2 hangs: statfs answers at once and reports L1 alone.
+    let t1 = Instant::now();
+    let v = e.tier.layer_spaces().expect("spaces");
+    assert!(t1.elapsed() < Duration::from_millis(500));
+    assert_eq!(v.len(), 1);
+    // Once L2 answers, L2 is the storage.
+    *lock(&e.l2.s.on_space) = None;
+    release_tx.send(()).unwrap();
+    wait_until("L2 space known", || {
+        e.tier.layer_spaces().is_ok_and(|v| v.len() == 2)
+    });
+    e.tier.shutdown();
 }
 
 #[test]

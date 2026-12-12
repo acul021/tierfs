@@ -189,7 +189,10 @@ only adds an entry:
 - `f_blocks` and `f_bfree` are the size and free space of the storage
   layers, summed if there are several, minus their pending bytes. Every
   layer is dedicated to tierfs, so Used in `df` (`f_blocks - f_bfree`) is
-  what tierfs stores. Data written but not uploaded yet is not in it.
+  what tierfs stores, plus the dirty data that still waits for upload.
+  Summing assumes that the storage layers hold disjoint data. A layer that
+  holds copies of colder data (an L2 in front of an L3, say) is a cache
+  layer in this model.
 - `f_bavail` is the minimum over the layers a write passes: the headroom of
   every cache layer, and the summed headroom of the storage layers. The
   headroom is `free + evictable - pending - min_free`, never below 0.
@@ -198,15 +201,25 @@ only adds an entry:
 For L1, evictable bytes are the clean blobs in L2 that are not pinned and
 have no writer (readers do not block eviction). Pending bytes are the
 outstanding reservations plus what fetches and copies on write still bring
-into L1, the same numbers `reserve` and `make_room` check. So `f_bavail` is
-what a write can use now, and an application that checks free space before
-it writes gets a number bound by L1.
+into L1, the same numbers `reserve` and `make_room` check. For L2, pending
+bytes are the dirty blobs that wait for upload, so Avail does not promise
+L2 space that uploads still need. A dirty blob that replaces an older L2
+copy counts in full, and the overhead of encryption is ignored. So
+`f_bavail` is what a write can use now, and an application that checks
+free space before it writes gets a number bound by L1.
 
 `f_bavail` can be below `f_bfree`, so Size in `df` is not Used plus Avail,
-as with the reserved blocks of ext4. `statfs` runs often: the evictable
-byte count needs a metadata query and the space of L2 may need a network
-round trip, so the engine reuses both for up to 2 seconds. If L2 cannot
-report its space, its last known space is used.
+as with the reserved blocks of ext4. Without L2, `f_bfree` is the L1 free
+space minus the pending bytes, and `f_bavail` also subtracts `min_free`.
+
+`statfs` runs on the FUSE threads and never waits for L2 or runs a
+metadata query over all blobs. A background thread recounts the evictable
+and dirty bytes every 2 seconds. A second thread asks L2 for its space at
+the same interval. `shutdown` does not join it, so a hanging network mount
+blocks only that thread. `statfs` uses the last known L2 space; until L2
+has answered once, it reports L1 alone as the storage. `start` waits up to
+1 second for that first answer. A failing L2 is logged when it starts and
+stops failing.
 
 ## Encryption
 

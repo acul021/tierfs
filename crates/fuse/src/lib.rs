@@ -1292,13 +1292,16 @@ impl<E: Engine> TierFs<E> {
     }
 
     /// Combines the space of the layers ([`Engine::layer_spaces`]) with
-    /// `tierfs_core::fs_space`. With L2, `f_blocks` and `f_bfree` are the
-    /// size and free space of L2, and `f_bavail` is the smaller of the L2
-    /// free space and what a write can still put into L1 (free plus
-    /// evictable, minus `min_free`, outstanding reservations and running
-    /// copies). Without L2 all three come from L1. `f_bavail` can be below
-    /// `f_bfree`, so Size is not Used plus Avail in `df`, as with the
-    /// reserved blocks of ext4.
+    /// `tierfs_core::fs_space`. With L2, `f_blocks` is the size of L2,
+    /// `f_bfree` its free space minus the dirty bytes waiting for upload,
+    /// and `f_bavail` the smaller of that and what a write can still put
+    /// into L1 (free plus evictable, minus `min_free`, outstanding
+    /// reservations and running copies). Without L2, `f_blocks` is the size
+    /// of L1, `f_bfree` its free space minus reservations and running
+    /// copies, and `f_bavail` also subtracts `min_free`. `f_bavail` can be
+    /// below `f_bfree`, so Size is not Used plus Avail in `df`, as with the
+    /// reserved blocks of ext4. Never waits for L2 (see
+    /// `Tier::layer_spaces`).
     pub fn op_statfs(&self) -> Result<StatFs> {
         let space = fs_space(&self.tier.layer_spaces()?);
         Ok(StatFs {

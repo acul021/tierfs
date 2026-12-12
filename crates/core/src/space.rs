@@ -13,7 +13,10 @@
 //! - Total and free come from the storage layers only, summed if there are
 //!   several. Free is the free space of each storage layer minus its
 //!   `pending` bytes. So `df` shows the size of the storage and, as Used,
-//!   what tierfs keeps there (every layer is dedicated to tierfs).
+//!   what tierfs keeps there (every layer is dedicated to tierfs). Summing
+//!   assumes that the storage layers hold disjoint data. A layer that holds
+//!   copies of colder data (an L2 in front of an L3) is a cache layer in
+//!   this model.
 //! - Available is the minimum over every layer a write passes: the headroom
 //!   of each cache layer, and the summed headroom of the storage layers.
 //!   The headroom of a layer is `free + evictable - pending - min_free`,
@@ -44,7 +47,8 @@ pub struct LayerSpace {
     /// Free space the layer keeps in reserve.
     pub min_free: u64,
     /// Bytes promised but not visible in `free` yet: outstanding `fallocate`
-    /// reservations, and data that copies in progress still bring in.
+    /// reservations and data that copies in progress still bring in (L1),
+    /// or dirty data that still waits for upload (L2).
     pub pending: u64,
 }
 

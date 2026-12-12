@@ -42,11 +42,14 @@ database. So:
   random blob names and ciphertext.
 
 `statfs` (`df`) reports the size and free space of L2, so Used is what
-tierfs stores. Avail is what a write can use now: the free space of L2, but
-at most what fits into L1 (free plus evictable space, minus `min_free`,
-`fallocate` reservations and running fetches). So Size is not Used plus
-Avail, as with the reserved blocks of ext4. Without L2, all values come
-from L1, minus the reservations.
+tierfs stores. Avail is what a write can use now: the free space of L2
+minus the bytes still waiting for upload, but at most what fits into L1
+(free plus evictable space, minus `min_free`, `fallocate` reservations and
+running fetches). So Size is not Used plus Avail, as with the reserved
+blocks of ext4. Without L2, Size is the size of the L1 filesystem, Free its
+free space minus the reservations, and Avail is Free minus `min_free`.
+`statfs` never waits for L2: a background thread asks L2 for its space
+every 2 seconds, and until L2 has answered once, `df` shows L1 alone.
 
 ## Building
 
@@ -239,8 +242,8 @@ that nothing else writes to. tierfs relies on this in these places:
   when `free - outstanding - request` would drop below `min_free` after
   evicting everything evictable, even if the disk physically has room. This
   also applies without L2, where nothing can be evicted.
-- `statfs` reports the available space minus the outstanding reservations
-  (reserved bytes the file has not allocated yet).
+- `statfs` subtracts the outstanding reservations (reserved bytes the file
+  has not allocated yet) from Avail, and without L2 also from Free.
 - The evictor counts outstanding reservations as used space.
 - `statfs` takes the size and free space of the filesystem as tierfs's
   own: with L2, `df` shows the size of the L2 filesystem and as Used

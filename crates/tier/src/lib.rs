@@ -292,9 +292,11 @@ const RESERVATION_TTL: Duration = Duration::from_secs(2);
 /// How many blobs `update_gauges` and the evictable-bytes check of
 /// `reserve` look at most.
 const GAUGE_DIRTY_LIMIT: usize = 100_000;
-/// How long `layer_spaces` reuses the evictable byte count and the space of
-/// L2. `statfs` calls it often, and both cost more than a local `statvfs`.
-const SPACE_TTL: Duration = Duration::from_secs(2);
+/// How often the background threads refresh what `layer_spaces` reads from
+/// the cache: the evictable and dirty bytes, and the space of L2.
+const SPACE_REFRESH: Duration = Duration::from_secs(2);
+/// How long `start` waits for the first answer of L2 to its space.
+const SPACE_SEED_WAIT: Duration = Duration::from_secs(1);
 /// Most blobs whose read episodes the engine remembers (see `admission`).
 /// An entry costs about 100 bytes.
 const EPISODE_CAPACITY: usize = 100_000;
@@ -357,15 +359,17 @@ struct Outstanding {
     gen: u64,
 }
 
-/// What `layer_spaces` reuses for up to `SPACE_TTL`.
+/// What `layer_spaces` reads. Background threads refresh it.
 #[derive(Default)]
 struct SpaceCache {
-    /// Evictable bytes of L1 and when they were counted.
-    evictable: Option<(Instant, u64)>,
-    /// Last known space of L2.
+    /// Evictable bytes of L1.
+    evictable: u64,
+    /// Bytes of dirty blobs that wait for upload.
+    dirty: u64,
+    /// Last known space of L2. `None` until L2 has answered once.
     l2: Option<Space>,
-    /// When L2 was last asked, successfully or not.
-    l2_at: Option<Instant>,
+    /// The last attempt to get the space of L2 failed.
+    l2_failing: bool,
 }
 
 #[derive(Default)]
@@ -523,6 +527,9 @@ pub struct Tier {
     metrics: Option<Arc<Metrics>>,
     outstanding: Mutex<Outstanding>,
     space_cache: Mutex<SpaceCache>,
+    /// Bumped by every `start`, so the L2 space thread of an earlier start
+    /// ends after a restart.
+    space_gen: AtomicU64,
     /// Threads waiting for `reserving` (tests only).
     #[cfg(test)]
     reserving_waiters: AtomicUsize,
@@ -1111,6 +1118,7 @@ impl Tier {
             metrics,
             outstanding: Mutex::new(Outstanding::default()),
             space_cache: Mutex::new(SpaceCache::default()),
+            space_gen: AtomicU64::new(0),
             cow_inflight: AtomicU64::new(0),
             #[cfg(test)]
             reserving_waiters: AtomicUsize::new(0),
@@ -1149,8 +1157,12 @@ impl Tier {
             spawn(format!("tier-fetch-{i}"), Tier::fetch_loop)?;
         }
         spawn("tier-evict".into(), Tier::evict_loop)?;
+        self.refresh_spaces();
+        spawn("tier-space".into(), Tier::space_loop)?;
+        drop(workers);
+        self.start_l2_space_thread()?;
         info!(
-            "tier: started {} upload, {} fetch and 1 eviction thread",
+            "tier: started {} upload, {} fetch, 1 eviction and 2 space threads",
             self.cfg.upload_workers, self.cfg.fetch_workers
         );
         Ok(())
@@ -1583,9 +1595,15 @@ impl Tier {
     /// (`tierfs_core::fs_space`). With L2, L1 is a cache and L2 the storage;
     /// without, L1 is the storage. L1 counts as pending the outstanding
     /// reservations and the bytes that fetches and copies on write still
-    /// bring in, as `reserve` and `make_room` do. The evictable bytes and
-    /// the space of L2 are reused for up to `SPACE_TTL`; if L2 cannot tell
-    /// its space, its last known space is used.
+    /// bring in, as `reserve` and `make_room` do. L2 counts as pending the
+    /// dirty bytes that still wait for upload.
+    ///
+    /// Never touches L2 and runs no eviction-candidate query: the evictable
+    /// bytes, the dirty bytes and the space of L2 come from the cache that
+    /// the background threads refresh every `SPACE_REFRESH`
+    /// ([`Tier::refresh_spaces`], [`Tier::refresh_l2_space`]). So a hanging
+    /// L2 cannot block `statfs`. Until L2 has answered once, L1 is reported
+    /// alone, as storage.
     pub fn layer_spaces(&self) -> Result<Vec<LayerSpace>> {
         let s1 = self.l1.space()?;
         let pending = self
@@ -1599,12 +1617,15 @@ impl Tier {
             min_free: self.cfg.min_free,
             pending,
         };
-        let Some(l2) = &self.l2 else {
+        if self.l2.is_none() {
+            return Ok(vec![l1]);
+        }
+        let c = lock(&self.space_cache);
+        let Some(s2) = c.l2 else {
             return Ok(vec![l1]);
         };
         l1.role = LayerRole::Cache;
-        l1.evictable = self.evictable_cached()?;
-        let s2 = self.l2_space_cached(l2.as_ref())?;
+        l1.evictable = c.evictable;
         Ok(vec![
             l1,
             LayerSpace {
@@ -1613,49 +1634,53 @@ impl Tier {
                 free: s2.free,
                 evictable: 0,
                 min_free: 0,
-                pending: 0,
+                pending: c.dirty,
             },
         ])
     }
 
-    /// `evictable_bytes`, reused for up to `SPACE_TTL`.
-    fn evictable_cached(&self) -> Result<u64> {
-        if let Some((at, v)) = lock(&self.space_cache).evictable {
-            if at.elapsed() < SPACE_TTL {
-                return Ok(v);
-            }
+    /// Recounts the evictable L1 bytes and the dirty bytes for
+    /// `layer_spaces`. Local only (metadata queries), never touches L2.
+    pub fn refresh_spaces(&self) {
+        if self.l2.is_none() {
+            return;
         }
-        let v = self.evictable_bytes()?;
-        lock(&self.space_cache).evictable = Some((Instant::now(), v));
-        Ok(v)
+        match self.evictable_bytes() {
+            Ok(v) => lock(&self.space_cache).evictable = v,
+            Err(e) => warn!("tier: counting evictable bytes failed: {e}"),
+        }
+        // Every dirty blob that waits for upload, however recent.
+        let all = SystemTime::now() + Duration::from_secs(100 * 365 * 24 * 3600);
+        match self.meta.upload_candidates(all, GAUGE_DIRTY_LIMIT) {
+            Ok(v) => lock(&self.space_cache).dirty = v.iter().map(|b| b.size).sum(),
+            Err(e) => warn!("tier: counting dirty bytes failed: {e}"),
+        }
     }
 
-    /// The space of L2, asked at most every `SPACE_TTL`. On an error the
-    /// last known space is used; without one the error is returned.
-    fn l2_space_cached(&self, l2: &dyn BlobStore) -> Result<Space> {
-        {
-            let c = lock(&self.space_cache);
-            if let (Some(s), Some(at)) = (c.l2, c.l2_at) {
-                if at.elapsed() < SPACE_TTL {
-                    return Ok(s);
-                }
-            }
-        }
+    /// Asks L2 for its space and stores it for `layer_spaces`. On an error
+    /// the last known space stays. Logs only when L2 starts or stops
+    /// failing. Can block as long as L2 does, so only the thread
+    /// `tier-l2-space` and `start` call it.
+    pub fn refresh_l2_space(&self) {
+        let Some(l2) = &self.l2 else {
+            return;
+        };
         let r = l2.space();
         let mut c = lock(&self.space_cache);
-        c.l2_at = Some(Instant::now());
         match r {
             Ok(s) => {
                 c.l2 = Some(s);
-                Ok(s)
-            }
-            Err(e) => match c.l2 {
-                Some(s) => {
-                    warn!("tier: space of L2 unknown, using the last known: {e}");
-                    Ok(s)
+                if c.l2_failing {
+                    c.l2_failing = false;
+                    info!("tier: space of L2 known again");
                 }
-                None => Err(e),
-            },
+            }
+            Err(e) => {
+                if !c.l2_failing {
+                    c.l2_failing = true;
+                    warn!("tier: space of L2 unknown, statfs uses the last known: {e}");
+                }
+            }
         }
     }
 
@@ -2813,6 +2838,49 @@ impl Tier {
             }
             self.sleep_for(poll);
         }
+    }
+
+    /// Refreshes the evictable and dirty bytes for `layer_spaces`.
+    fn space_loop(&self) {
+        while !self.stopping() {
+            self.sleep_for(SPACE_REFRESH);
+            self.refresh_spaces();
+        }
+    }
+
+    /// Starts the thread that asks L2 for its space every `SPACE_REFRESH`
+    /// and waits up to `SPACE_SEED_WAIT` for its first answer. The thread is
+    /// not joined by `shutdown`: a call into a hanging L2 must not block
+    /// anything else. It holds only a weak reference while it sleeps and
+    /// ends within `SPACE_REFRESH` once the engine stops, restarts or is
+    /// dropped.
+    fn start_l2_space_thread(self: &Arc<Self>) -> Result<()> {
+        let weak = Arc::downgrade(self);
+        let gen = self.space_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        std::thread::Builder::new()
+            .name("tier-l2-space".into())
+            .spawn(move || {
+                let mut first = Some(tx);
+                loop {
+                    let Some(tier) = weak.upgrade() else {
+                        return;
+                    };
+                    if tier.stopping() || tier.space_gen.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
+                    tier.refresh_l2_space();
+                    drop(tier);
+                    if let Some(tx) = first.take() {
+                        let _ = tx.send(());
+                    }
+                    std::thread::sleep(SPACE_REFRESH);
+                }
+            })?;
+        if rx.recv_timeout(SPACE_SEED_WAIT).is_err() {
+            warn!("tier: L2 did not report its space within {SPACE_SEED_WAIT:?}, statfs shows L1 alone until it does");
+        }
+        Ok(())
     }
 
     fn evict_loop(&self) {
