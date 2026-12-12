@@ -40,7 +40,27 @@
 //! reference, and its id is returned in [`Released::orphaned`].
 //!
 //! All access goes through one `Mutex<Connection>`. Every trait method is one
-//! transaction. `record_access` is the exception: it buffers timestamps in
+//! transaction.
+//!
+//! Durability. The database runs in WAL mode with `synchronous = NORMAL`: a
+//! commit is atomic and survives a crash of the process, but the last
+//! commits before a power failure may be lost. That is fine for most
+//! changes (a lost access time, a lost write record of a file that is
+//! dirty anyway). It is not for the chunk transitions that the stores act
+//! on right after the commit: a chunk that becomes dirty (the data write
+//! into L1 follows), a chunk that becomes clean (it may be punched or
+//! evicted next, and its digest describes the new L2 bytes), and a chunk
+//! that leaves L1 (the hole punch or the delete of the L1 file follows).
+//! A write of the chunk bits with such a transition (`durable_change`)
+//! commits with `synchronous = FULL`, so it is on disk before the call
+//! returns. Writes that only grow the file, touch times or bring chunks back
+//! into L1 keep the cheap commit. A transition happens at most three times
+//! per chunk and upload cycle (dirty, clean, punched), not per write. Each
+//! costs one sync of the WAL file: on an NVMe SSD with ext4 a commit of the
+//! bits took about 1 ms with FULL against 0.1 ms with NORMAL, so a file
+//! written at 100 MB/s spends about 25 ms per second of writing on the
+//! dirty marks (one per 4 MiB chunk), and the upload workers and the
+//! evictor about as much each on theirs. `record_access` is the exception: it buffers timestamps in
 //! memory and writes them at most every [`ACCESS_FLUSH_INTERVAL`], before the
 //! eviction query, on [`SqliteMeta::flush`], and on drop. A crash loses at
 //! most that interval of access times, which only affects LRU order.
@@ -605,6 +625,15 @@ fn store_map(c: &Connection, id: BlobId, map: &ChunkMap) -> R<usize> {
     Ok(n)
 }
 
+/// True if storing `new` over `old` makes a chunk dirty, clean, or leave
+/// L1: a change that must be on disk before the stores act on it (see the
+/// module docs on durability). Chunks that only one of the maps has do not
+/// count: new chunks of a growth are holes nobody has read from L2.
+fn durable_change(old: &ChunkMap, new: &ChunkMap) -> bool {
+    (0..old.count().min(new.count()))
+        .any(|i| old.dirty.get(i) != new.dirty.get(i) || (old.l1.get(i) && !new.l1.get(i)))
+}
+
 /// Checks a chunk map from the tier engine before it is stored.
 fn check_map(id: BlobId, map: &ChunkMap) -> Result<()> {
     if map.size > MAX_FILE_SIZE {
@@ -844,6 +873,9 @@ pub struct SqliteMeta {
     /// Schema version of the database: `SCHEMA_VERSION`, or 1 for a
     /// database that `open_read_only` opened before its migration.
     version: i64,
+    /// Commits made with `synchronous = FULL` (tests only).
+    #[cfg(test)]
+    durable_commits: std::sync::atomic::AtomicU64,
 }
 
 impl SqliteMeta {
@@ -888,6 +920,8 @@ impl SqliteMeta {
                 last_flush: Instant::now(),
             }),
             version,
+            #[cfg(test)]
+            durable_commits: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -906,6 +940,8 @@ impl SqliteMeta {
                 last_flush: Instant::now(),
             }),
             version: SCHEMA_VERSION,
+            #[cfg(test)]
+            durable_commits: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -991,6 +1027,54 @@ impl SqliteMeta {
         let v = f(&tx)?;
         tx.commit().map_err(Fail::from)?;
         Ok(v)
+    }
+
+    /// Like `write` for a change of the chunk bits of `id`: `new` computes
+    /// the new map from the stored one, and the commit is durable
+    /// (`synchronous = FULL`) if the change is a `durable_change`. `extra`
+    /// runs in the same transaction after the map is stored. Takes the
+    /// connection lock before it reads the stored map, so nothing changes
+    /// it in between.
+    fn write_map<T>(
+        &self,
+        id: BlobId,
+        new: impl FnOnce(&ChunkMap) -> Result<ChunkMap>,
+        extra: impl FnOnce(&Connection, &ChunkMap) -> R<T>,
+    ) -> Result<T> {
+        let mut c = self.conn()?;
+        let old = load_map(&c, id)?;
+        let map = new(&old)?;
+        let full = durable_change(&old, &map);
+        if full {
+            c.execute_batch("PRAGMA synchronous = FULL")
+                .map_err(Fail::from)?;
+        }
+        let r = (|| {
+            let tx = c
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(Fail::from)?;
+            if store_map(&tx, id, &map)? == 0 {
+                return Err(Error::NotFound);
+            }
+            let v = extra(&tx, &map)?;
+            tx.commit().map_err(Fail::from)?;
+            #[cfg(test)]
+            if full {
+                let sync: i64 = c
+                    .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                    .map_err(Fail::from)?;
+                assert_eq!(sync, 2, "a durable commit runs with synchronous = FULL");
+                self.durable_commits
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(v)
+        })();
+        if full {
+            // The commit is done either way; a connection left at FULL is
+            // only slower.
+            let _ = c.execute_batch("PRAGMA synchronous = NORMAL");
+        }
+        r
     }
 
     /// Runs `f` in an immediate write transaction and commits if it succeeds.
@@ -1469,12 +1553,15 @@ impl MetaStore for SqliteMeta {
     }
 
     fn update_layers(&self, id: BlobId, update: LayerUpdate) -> Result<()> {
-        self.write(|c| {
-            let mut map = load_map(c, id)?;
-            map.apply(update);
-            store_map(c, id, &map)?;
-            Ok(())
-        })
+        self.write_map(
+            id,
+            |old| {
+                let mut map = old.clone();
+                map.apply(update);
+                Ok(map)
+            },
+            |_, _| Ok(()),
+        )
     }
 
     fn record_write(&self, id: BlobId, size: u64, now: SystemTime) -> Result<()> {
@@ -1571,30 +1658,38 @@ impl MetaStore for SqliteMeta {
 
     fn write_chunks(&self, id: BlobId, map: &ChunkMap, write: Option<SystemTime>) -> Result<()> {
         check_map(id, map)?;
-        self.write(|c| {
-            if store_map(c, id, map)? == 0 {
-                return fail(Error::NotFound);
-            }
-            if let Some(now) = write {
-                let now = to_ns(now);
-                c.prepare_cached("UPDATE blobs SET last_write = ?2 WHERE id = ?1")?
-                    .execute(params![&id_bytes(id)[..], now])?;
-                c.prepare_cached(
-                    "UPDATE inodes SET size = ?2, mtime = ?3, ctime = ?3 WHERE blob = ?1",
-                )?
-                .execute(params![&id_bytes(id)[..], size_i64(map.size)?, now])?;
-            }
-            Ok(())
-        })
+        self.write_map(
+            id,
+            |_| Ok(map.clone()),
+            |c, map| {
+                if let Some(now) = write {
+                    let now = to_ns(now);
+                    c.prepare_cached("UPDATE blobs SET last_write = ?2 WHERE id = ?1")?
+                        .execute(params![&id_bytes(id)[..], now])?;
+                    c.prepare_cached(
+                        "UPDATE inodes SET size = ?2, mtime = ?3, ctime = ?3 WHERE blob = ?1",
+                    )?
+                    .execute(params![
+                        &id_bytes(id)[..],
+                        size_i64(map.size)?,
+                        now
+                    ])?;
+                }
+                Ok(())
+            },
+        )
     }
 
     fn restore_l1(&self, id: BlobId, l1: &Bits) -> Result<()> {
-        self.write(|c| {
-            let mut map = load_map(c, id)?;
-            map.restore_l1(l1);
-            store_map(c, id, &map)?;
-            Ok(())
-        })
+        self.write_map(
+            id,
+            |old| {
+                let mut map = old.clone();
+                map.restore_l1(l1);
+                Ok(map)
+            },
+            |_, _| Ok(()),
+        )
     }
 
     fn write_chunks_hashed(
@@ -1609,18 +1704,19 @@ impl MetaStore for SqliteMeta {
                 "chunk digest of blob {id} past its last chunk"
             )));
         }
-        self.write(|c| {
-            if store_map(c, id, map)? == 0 {
-                return fail(Error::NotFound);
-            }
-            let mut st = c.prepare_cached(
-                "INSERT OR REPLACE INTO chunk_hashes (blob, idx, hash) VALUES (?1, ?2, ?3)",
-            )?;
-            for (i, h) in hashes {
-                st.execute(params![&id_bytes(id)[..], size_i64(*i)?, &h[..]])?;
-            }
-            Ok(())
-        })
+        self.write_map(
+            id,
+            |_| Ok(map.clone()),
+            |c, _| {
+                let mut st = c.prepare_cached(
+                    "INSERT OR REPLACE INTO chunk_hashes (blob, idx, hash) VALUES (?1, ?2, ?3)",
+                )?;
+                for (i, h) in hashes {
+                    st.execute(params![&id_bytes(id)[..], size_i64(*i)?, &h[..]])?;
+                }
+                Ok(())
+            },
+        )
     }
 
     fn set_chunk_hashes(&self, id: BlobId, hashes: &[(u64, ChunkHash)]) -> Result<()> {

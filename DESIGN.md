@@ -187,7 +187,19 @@ again when it ends, so such a change cannot leave a written chunk clean.
 Writes. A write first brings the chunks it touches back from L2 if they
 are not in L1. Then it marks them dirty. If that changed a bit, the bits
 are persisted before the data reaches L1, so a crash cannot leave a clean
-chunk whose L1 copy differs from L2. After the data write the write bumps
+chunk whose L1 copy differs from L2. The metadata database commits with
+`synchronous = NORMAL`, which survives a crash of the process but may lose
+the last commits on a power failure. So the commits that the stores act
+on right after them are made durable (`synchronous = FULL`): a chunk that
+becomes dirty (before its data write), a chunk that becomes clean with
+its new digest (it may be punched next, and its digest must describe the
+L2 bytes), and a chunk or blob that leaves L1 (before the hole punch or the
+delete). Without that, a lost dirty mark could leave a chunk clean with
+its old digest while L2 already holds newer bytes from an in-place upload,
+and every later read of it from L2 would fail the digest check. Each such
+commit syncs the WAL file once: about 1 ms against 0.1 ms on an NVMe SSD,
+at most three times per chunk and upload cycle. Growing a file, write
+times and chunks coming back into L1 keep the cheap commit. After the data write the write bumps
 the generation of each chunk it touched and persists the new length. A
 length change also marks the chunk that holds the end of the shorter
 length, and new chunks are dirty holes in L1. If persisting the bits
@@ -272,8 +284,9 @@ blob the chunk uploaded first. It only punches blobs that a file with
 `upload_early` uses, and skips those that a pinned file without the option
 uses; it checks this again before every chunk, so a rename to such a path
 stops it. For each chunk it clears the `l1` bit in the metadata
-first and then punches the range (`fallocate` with `FALLOC_FL_PUNCH_HOLE`),
-so after a crash in between the chunk is read from L2, which has it. The
+first, durably, and then punches the range (`fallocate` with
+`FALLOC_FL_PUNCH_HOLE`), so after a crash or power failure in between the
+chunk is read from L2, which has it. The
 evictor holds the blob's claim and an exclusive lock that every read of the
 blob's L1 file holds shared, so no read sees a chunk vanish between its
 choice of L1 and its read. A blob that is being read is skipped for that

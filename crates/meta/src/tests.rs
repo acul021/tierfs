@@ -1460,3 +1460,65 @@ fn restore_l1_sets_only_the_saved_bits() {
         Err(Error::NotFound)
     ));
 }
+
+#[test]
+fn chunk_transitions_commit_durably_and_growth_does_not() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let m = SqliteMeta::open(&dir.path().join("meta.db"), Policy::Tiered).unwrap();
+    let durable = || m.durable_commits.load(Ordering::SeqCst);
+    let f = mkfile(&m, ROOT_INO, "f", Policy::Tiered);
+    let id = m.blob_of(f).unwrap();
+    let mut map = m.chunks(id).unwrap();
+    // Growth of a dirty file: new dirty holes only.
+    map.resize(2 * MB4 + 1);
+    m.write_chunks(id, &map, Some(t(1))).unwrap();
+    assert_eq!(durable(), 0);
+    // A chunk upload marks a chunk clean with its digest.
+    map.l2.set(0, true);
+    map.dirty.set(0, false);
+    m.write_chunks_hashed(id, &map, &[(0, [1; 16])]).unwrap();
+    assert_eq!(durable(), 1);
+    // A chunk leaves L1 (punch).
+    map.l1.set(0, false);
+    m.write_chunks(id, &map, None).unwrap();
+    assert_eq!(durable(), 2);
+    // It comes back: not durable.
+    map.l1.set(0, true);
+    m.write_chunks(id, &map, None).unwrap();
+    assert_eq!(durable(), 2);
+    // A write marks it dirty before its data reaches L1.
+    map.dirty.set(0, true);
+    m.write_chunks(id, &map, None).unwrap();
+    assert_eq!(durable(), 3);
+    // Whole-blob changes: an upload's flip to clean, an eviction.
+    m.update_layers(
+        id,
+        LayerUpdate {
+            in_l2: Some(true),
+            dirty: Some(false),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(durable(), 4);
+    m.update_layers(
+        id,
+        LayerUpdate {
+            in_l1: Some(false),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(durable(), 5);
+    // A write time alone is not.
+    m.touch_write(id, t(2)).unwrap();
+    assert_eq!(durable(), 5);
+    // The connection is back at NORMAL for the cheap commits.
+    let sync: i64 = m
+        .conn()
+        .unwrap()
+        .query_row("PRAGMA synchronous", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sync, 1);
+}
