@@ -1497,3 +1497,39 @@ fn an_in_place_upload_waits_for_reads_of_the_chunk_from_l2() {
     assert_eq!(read_range(&r, C, 3), b"NEW".to_vec());
     assert!(!e.meta.map(E).dirty.any());
 }
+
+#[test]
+fn a_chunk_upload_that_raced_a_write_counts_its_bytes() {
+    let (e, m) = metrics_env();
+    let w = early_file(&e, &pattern(CU, 10));
+    // A write lands while the chunk goes to L2.
+    let once = AtomicBool::new(false);
+    let w2 = Arc::clone(&w);
+    *lock(&e.l2.s.on_write) = Some(Box::new(move |_| {
+        if !once.swap(true, Ordering::SeqCst) {
+            w2.write_at(b"z", 3).expect("write");
+        }
+    }));
+    assert_eq!(e.tier.upload_pass().expect("upload"), 0);
+    *lock(&e.l2.s.on_write) = None;
+    assert!(e.meta.map(E).dirty.get(0));
+    assert!(has_line(
+        &m,
+        "tierfs_upload_raced_total{rule=\"default\"} 1"
+    ));
+    let up = format!("tierfs_upload_bytes_total{{rule=\"default\"}} {C}");
+    assert!(has_line(&m, &up), "{}", m.encode().unwrap());
+}
+
+#[test]
+fn the_eviction_of_a_partly_punched_blob_counts_its_l1_part() {
+    let (e, m) = metrics_env();
+    let data = pattern(3 * CU + 1000, 11);
+    punched_tiered_file(&e, &data);
+    assert_eq!(e.tier.evict_to(u64::MAX, u64::MAX, 0).unwrap(), 1);
+    assert!(
+        has_line(&m, "tierfs_evict_bytes_total{rule=\"default\"} 1000"),
+        "{}",
+        m.encode().unwrap()
+    );
+}

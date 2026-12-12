@@ -979,6 +979,8 @@ impl Tier {
             let dirty = cell.lock().map.is_dirty();
             if !dirty && !early {
                 if let Some(m) = &self.metrics {
+                    // The blob is uploaded. Its bytes counted with each
+                    // chunk (`chunk_uploaded`), so none here.
                     m.upload(id, 0, started.elapsed(), false);
                 }
             }
@@ -1003,6 +1005,7 @@ impl Tier {
         k: u64,
     ) -> Result<ChunkUpload> {
         let id = cell.id;
+        let started = Instant::now();
         let (gen, size, fresh, in_l2, (a, b)) = {
             let st = cell.lock();
             if k >= st.map.count() || !st.map.dirty.get(k) || !st.map.l1.get(k) {
@@ -1102,7 +1105,9 @@ impl Tier {
         if !unchanged {
             debug!("tier: chunk {k} of blob {id} was written during its upload, stays dirty");
             if let Some(m) = &self.metrics {
-                m.upload(id, 0, Duration::ZERO, true);
+                // Like a whole-blob upload that raced a write: the bytes
+                // reached L2 and count, and the chunk stays dirty.
+                m.upload(id, if write { b - a } else { 0 }, started.elapsed(), true);
             }
             return Ok(ChunkUpload::Skipped);
         }

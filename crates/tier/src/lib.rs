@@ -3799,7 +3799,8 @@ impl Tier {
             if readers > 0 {
                 m.evict_open(id);
             }
-            m.evict(id, st.size, idle);
+            // A partly punched blob frees only its chunks in L1.
+            m.evict(id, map.l1_bytes(), idle);
         }
         if readers > 0 {
             self.drop_l1_files(id);
