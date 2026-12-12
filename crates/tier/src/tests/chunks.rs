@@ -2225,3 +2225,35 @@ fn a_failed_persist_after_a_copy_from_l2_leaves_the_chunk_out_of_l1() {
     e.tier.ensure_l1(E).expect("ensure_l1");
     assert!(cell.lock().map.l1.all());
 }
+
+#[test]
+fn chunk_regrown_during_its_upload_stays_dirty() {
+    // A truncation to 0 and a rewrite during the upload of chunk 1 drop the
+    // chunk and create it again. Its generation must not come back to the
+    // value the upload saw, or the old bytes would count as uploaded.
+    let e = env();
+    let data = pattern(3 * CU + 5, 4);
+    let w = early_file(&e, &data);
+    let newd = pattern(3 * CU + 5, 99);
+    let n = Arc::new(AtomicUsize::new(0));
+    {
+        let (w, n, newd) = (Arc::clone(&w), Arc::clone(&n), newd.clone());
+        *lock(&e.l2.s.on_write) = Some(Box::new(move |id| {
+            // The 5th L2 write is the first piece of chunk 1.
+            if id == E && n.fetch_add(1, Ordering::SeqCst) == 4 {
+                w.set_len(0).expect("truncate");
+                w.write_at(&newd, 0).expect("rewrite");
+            }
+        }));
+    }
+    e.tier.upload_pass().expect("upload");
+    *lock(&e.l2.s.on_write) = None;
+    assert!(e.meta.map(E).dirty.get(1), "chunk 1 changed during its upload");
+    assert_eq!(read_range(&w, C, 16), newd[CU..CU + 16].to_vec());
+    e.tier.punch_pass(u64::MAX, 0).expect("punch");
+    assert_eq!(read_range(&w, C, 16), newd[CU..CU + 16].to_vec());
+    // Uploaded again, the punched chunks read the new bytes from L2.
+    while e.tier.upload_pass().expect("upload") > 0 {}
+    e.tier.punch_pass(u64::MAX, 0).expect("punch");
+    assert_eq!(read_range(&w, 0, newd.len()), newd);
+}

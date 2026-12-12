@@ -251,7 +251,9 @@ opens the current L2 blob, sets its length to the blob's length, writes the
 chunk in place and syncs. One worker at a time uploads the chunks of a
 blob. Only then does it mark the chunk clean and in L2, and only if
 the chunk's generation did not change and no write is in progress, so a
-write during or after the upload leaves the chunk dirty. A delete cancels
+write during or after the upload leaves the chunk dirty. Generations come
+from one counter per blob and never repeat, so a chunk that a truncation
+removed and a growth created again during the upload does not match. A delete cancels
 the upload at its next 1 MiB piece. A tiered blob that has chunks in L2
 already uploads only its dirty chunks the same way (after `upload_delay`,
 without open writers). A blob with no chunk in L2 and no `upload_early`

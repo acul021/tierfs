@@ -26,9 +26,12 @@ const CELL_PRUNE_AT: usize = 1024;
 /// What only memory knows about a chunk.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ChunkMem {
-    /// Bumped after every write that touched the chunk, and on a resize
-    /// that touched it. An upload marks the chunk clean only if the value
-    /// is the one it saw before it read the chunk.
+    /// Set to a new value of the cell's counter (`ChunkState::next_gen`)
+    /// after every write that touched the chunk, on a resize that touched
+    /// it, and when the chunk is created. An upload marks the chunk clean
+    /// only if the value is the one it saw before it read the chunk. The
+    /// values never repeat within a cell, also not for a chunk that a
+    /// shrink removed and a growth created again.
     pub(crate) gen: u64,
     /// Writes between their marking and their end (`WriteMark`).
     pub(crate) writing: u32,
@@ -45,6 +48,8 @@ pub(crate) struct ChunkMem {
 pub(crate) struct ChunkState {
     pub(crate) map: ChunkMap,
     pub(crate) mem: Vec<ChunkMem>,
+    /// The last generation handed out to a chunk of this cell.
+    pub(crate) next_gen: u64,
     /// L2 has a committed blob of this id that chunk uploads write into in
     /// place. Set when a chunk upload created one, and whenever a chunk has
     /// its `l2` bit. It does not follow the `l2` bits alone: a chunk upload
@@ -73,9 +78,24 @@ pub(crate) struct ChunkState {
 }
 
 impl ChunkState {
+    /// Fits `mem` to the chunks of `map`. New chunks get a fresh
+    /// generation.
     fn fit_mem(&mut self) {
         let n = self.map.count() as usize;
+        let old = self.mem.len();
         self.mem.resize(n, ChunkMem::default());
+        for i in old..n {
+            self.bump_gen(i as u64);
+        }
+    }
+
+    /// Gives chunk `i` a generation that no chunk of the cell had before.
+    fn bump_gen(&mut self, i: u64) {
+        self.next_gen += 1;
+        let g = self.next_gen;
+        if let Some(m) = self.mem.get_mut(i as usize) {
+            m.gen = g;
+        }
     }
 }
 
@@ -442,8 +462,8 @@ impl WriteMark<'_> {
             }
         }
         for i in bump {
+            st.bump_gen(i);
             if let Some(m) = st.mem.get_mut(i as usize) {
-                m.gen += 1;
                 m.last_write = Some(now);
             }
         }
@@ -479,9 +499,9 @@ impl Drop for WriteMark<'_> {
         }
         let mut st = self.cell.lock();
         for &i in &self.touched {
+            st.bump_gen(i);
             if let Some(m) = st.mem.get_mut(i as usize) {
                 m.writing = m.writing.saturating_sub(1);
-                m.gen += 1;
             }
         }
     }
@@ -555,6 +575,7 @@ impl Tier {
             }
             let st = ChunkState {
                 mem: vec![ChunkMem::default(); map.count() as usize],
+                next_gen: 0,
                 l2_blob: map.l2.any(),
                 map,
                 fills: 0,
