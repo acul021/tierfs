@@ -466,8 +466,9 @@ pub trait MetaStore: Send + Sync {
     }
     /// Replaces the chunk bits and the size of blob `id` with `map` and
     /// derives `in_l1`, `in_l2` and `dirty` from them, in one transaction.
+    /// Every inode that uses the blob gets its size, also without `write`.
     /// With `write`, it also records a write at that time: `last_write` of
-    /// the blob, and size, mtime and ctime of every inode that uses it.
+    /// the blob, and mtime and ctime of every inode that uses it.
     /// The default maps this onto `record_write` and `update_layers`.
     fn write_chunks(&self, id: BlobId, map: &ChunkMap, write: Option<SystemTime>) -> Result<()> {
         if let Some(now) = write {
