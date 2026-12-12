@@ -216,13 +216,20 @@ impl BlobFile for MemFile {
             return Err(Error::Other("injected write failure".into()));
         }
         let mut d = lock(&self.data);
+        let old = d.len() as u64;
         let end = offset as usize + buf.len();
         if d.len() < end {
             d.resize(end, 0);
         }
         d[offset as usize..end].copy_from_slice(buf);
         drop(d);
-        if let Some(m) = lock(&self.s.punched).get_mut(&(Arc::as_ptr(&self.data) as usize)) {
+        let mut punched = lock(&self.s.punched);
+        let key = Arc::as_ptr(&self.data) as usize;
+        if offset > old && self.s.sparse.load(Ordering::SeqCst) {
+            // A write past the end leaves a hole up to it.
+            punched.entry(key).or_default().insert(old, offset);
+        }
+        if let Some(m) = punched.get_mut(&key) {
             carve(m, offset, end as u64);
         }
         Ok(())
@@ -269,6 +276,20 @@ impl BlobFile for MemFile {
             }
         }
         Ok(pos < b)
+    }
+    /// A hole of `punched`, or the range past the end.
+    fn has_hole(&self, offset: u64, len: u64) -> Result<bool> {
+        if len == 0 {
+            return Ok(false);
+        }
+        let end = offset.saturating_add(len);
+        if end > lock(&self.data).len() as u64 {
+            return Ok(true);
+        }
+        let punched = lock(&self.s.punched);
+        Ok(punched
+            .get(&(Arc::as_ptr(&self.data) as usize))
+            .is_some_and(|m| m.iter().any(|(&s, &e)| s < end && e > offset)))
     }
     fn len(&self) -> Result<u64> {
         Ok(lock(&self.data).len() as u64)
@@ -789,15 +810,20 @@ impl MetaStore for FakeMeta {
         h.retain(|i, _| *i < n);
         Ok(h)
     }
-    fn early_upload_candidates(&self, limit: usize) -> Result<Vec<BlobState>> {
+    fn early_upload_candidates(
+        &self,
+        after: Option<(SystemTime, BlobId)>,
+        limit: usize,
+    ) -> Result<Vec<BlobState>> {
         let s = lock(&self.s);
         let mut v: Vec<_> = s
             .blobs
             .values()
             .filter(|b| b.dirty && s.early_blob(b.id))
+            .filter(|b| after.is_none_or(|a| (b.last_write, b.id) > a))
             .cloned()
             .collect();
-        v.sort_by_key(|b| b.last_write);
+        v.sort_by_key(|b| (b.last_write, b.id));
         v.truncate(limit);
         Ok(v)
     }
@@ -976,6 +1002,9 @@ fn cfg() -> TierConfig {
         admit_bytes: 0,
         max_fetch_fraction: 1.0,
         chunk_quiet: Duration::ZERO,
+        // Early uploads take chunks with holes at once, as before
+        // `chunk_hole_wait`. Its tests set their own.
+        chunk_hole_wait: Duration::ZERO,
         write_wait_timeout: Duration::from_secs(5),
     }
 }
@@ -4696,6 +4725,7 @@ fn failed_l2_reopen_fails_the_read_instead_of_serving_old_bytes() {
 }
 
 mod chunks;
+mod holes;
 mod noop;
 
 #[test]

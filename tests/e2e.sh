@@ -16,7 +16,9 @@
 #   4. random writes into a pinned file, compared with a reference copy,
 #      and fallocate (mode 0 and keep-size) if fallocate(1) is installed
 #   4b. a file in a pinned dir with upload_early is uploaded chunk by chunk
-#      while it is still open for writing
+#      while it is still open for writing; the chunk that holds the end of
+#      the file waits (the file may still grow into it), and so does a
+#      chunk with a hole in a file written out of order
 #   5. remount with a min_free larger than the disk to force eviction, read
 #      the tiered file back from L2 and compare checksums; the fetch is
 #      denied for lack of space, so nothing lands in L1. The uploaded
@@ -297,10 +299,26 @@ SUM_E=$(sha256sum <"$WORK/e.ref" | cut -d' ' -f1)
 exec 5<>"$MNT/inbox/e"
 dd if="$WORK/e.ref" bs=1M status=none >&5
 early_up() { metric tierfs_chunks_uploaded_early_total 'rule="inbox"'; }
-wait_for '[ "$(early_up)" -ge 3 ] 2>/dev/null'
-echo "3 chunks uploaded while the file is open"
+deferred() { metric tierfs_chunks_deferred_holes_total 'rule="inbox"'; }
+wait_for '[ "$(early_up)" -ge 2 ] && [ "$(deferred)" -ge 1 ] 2>/dev/null'
+echo "2 chunks uploaded while the file is open, the last one waits"
 exec 5>&-
 cmp -s "$MNT/inbox/e" "$WORK/e.ref" || fail "early file differs"
+# Out of order: the second half of chunk 0 first. The chunk has a hole and
+# waits; once the first half arrives it is uploaded.
+head -c $((4 << 20)) /dev/urandom >"$WORK/h.ref"
+exec 6<>"$MNT/inbox/h"
+dd if="$WORK/h.ref" bs=1M skip=2 seek=2 status=none conv=notrunc >&6
+up_before=$(early_up)
+wait_for '[ "$(deferred)" -ge 2 ] 2>/dev/null'
+sleep 2
+[ "$(early_up)" -eq "$up_before" ] || fail "a chunk with a hole was uploaded early"
+# A second writer: fd 6 stands at the end of the file now.
+dd if="$WORK/h.ref" of="$MNT/inbox/h" bs=1M count=2 status=none conv=notrunc
+wait_for '[ "$(early_up)" -gt "$up_before" ] 2>/dev/null'
+exec 6>&-
+cmp -s "$MNT/inbox/h" "$WORK/h.ref" || fail "out-of-order file differs"
+echo "a chunk with a hole waited until it was filled"
 
 stop
 

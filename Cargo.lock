@@ -1030,8 +1030,11 @@ dependencies = [
  "log",
  "parking_lot",
  "sha2",
+ "tempfile",
  "tierfs-core",
+ "tierfs-crypt",
  "tierfs-metrics",
+ "tierfs-store",
 ]
 
 [[package]]

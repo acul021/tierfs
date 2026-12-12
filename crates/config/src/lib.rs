@@ -21,13 +21,14 @@
 //!   `fetch_workers = 2`, `evict_interval = "30s"`, `episode_gap = "60s"`,
 //!   `admit_window = "30m"`, `admit_bytes = "64M"`,
 //!   `max_fetch_fraction = 0.25`, `chunk_quiet = "45s"`,
-//!   `write_wait_timeout = "3m"`. `episode_gap`, `admit_window`,
+//!   `chunk_hole_wait = "30m"`, `write_wait_timeout = "3m"`. `episode_gap`, `admit_window`,
 //!   `admit_bytes` and `max_fetch_fraction` steer when a read of a blob that
 //!   is not in L1 fetches the whole blob (see [`TieringConfig`]).
 //!   `episode_gap` must be greater than 0, `admit_window` at least
 //!   `episode_gap`, and `max_fetch_fraction` in (0, 1]. `chunk_quiet`
-//!   must be greater than 0. `write_wait_timeout` must be greater than 0
-//!   and at most 15 minutes.
+//!   must be greater than 0. `chunk_hole_wait = "0s"` uploads quiet chunks
+//!   early even while they have holes. `write_wait_timeout` must be
+//!   greater than 0 and at most 15 minutes.
 //! - `[[rule]] upload_early`: `false`. With `true`, files under the rule
 //!   are uploaded chunk by chunk while they are still being written (each
 //!   chunk once it was not written for `chunk_quiet`), also under a pinned
@@ -129,6 +130,10 @@ pub struct TieringConfig {
     /// A chunk of a file under an `upload_early` rule is uploaded once it
     /// was not written for this long.
     pub chunk_quiet: Duration,
+    /// Such a chunk that still has holes in L1 (the file is written out of
+    /// order) waits until it was not written for this long, unless L1
+    /// runs short of space. 0: it does not wait for its holes.
+    pub chunk_hole_wait: Duration,
     /// How long a write waits for L1 space before it fails.
     pub write_wait_timeout: Duration,
 }
@@ -145,6 +150,7 @@ impl Default for TieringConfig {
             admit_bytes: 64 << 20,
             max_fetch_fraction: 0.25,
             chunk_quiet: Duration::from_secs(45),
+            chunk_hole_wait: Duration::from_secs(30 * 60),
             write_wait_timeout: Duration::from_secs(180),
         }
     }
@@ -384,6 +390,7 @@ struct RawTiering {
     admit_bytes: Option<RawSize>,
     max_fetch_fraction: Option<RawNumber>,
     chunk_quiet: Option<String>,
+    chunk_hole_wait: Option<String>,
     write_wait_timeout: Option<String>,
 }
 
@@ -588,6 +595,11 @@ impl RawConfig {
                     // that is still at work, and again after every write.
                     return Err(invalid("tiering.chunk_quiet must be greater than 0"));
                 }
+                let chunk_hole_wait = match raw.chunk_hole_wait {
+                    Some(s) => parse_duration(&s)
+                        .map_err(|m| invalid(format!("tiering.chunk_hole_wait: {m}")))?,
+                    None => defaults.chunk_hole_wait,
+                };
                 let write_wait_timeout = match raw.write_wait_timeout {
                     Some(s) => parse_duration(&s)
                         .map_err(|m| invalid(format!("tiering.write_wait_timeout: {m}")))?,
@@ -611,6 +623,7 @@ impl RawConfig {
                     admit_bytes,
                     max_fetch_fraction,
                     chunk_quiet,
+                    chunk_hole_wait,
                     write_wait_timeout,
                 }
             }
@@ -995,6 +1008,17 @@ path = "/srv/tierfs/l1"
         .unwrap();
         assert_eq!(c.tiering.chunk_quiet, Duration::from_secs(5));
         assert_eq!(c.tiering.write_wait_timeout, Duration::from_secs(10));
+        assert_eq!(c.tiering.chunk_hole_wait, Duration::from_secs(30 * 60));
+        let c = parse(&example_with(
+            "max_fetch_fraction = 0.25",
+            "max_fetch_fraction = 0.25\nchunk_hole_wait = \"0s\"",
+        ))
+        .unwrap();
+        assert_eq!(c.tiering.chunk_hole_wait, Duration::ZERO);
+        assert_invalid(
+            &example_with("max_fetch_fraction = 0.25", "chunk_hole_wait = \"soon\""),
+            "chunk_hole_wait",
+        );
         assert_invalid(
             &example_with("max_fetch_fraction = 0.25", "chunk_quiet = \"x\""),
             "chunk_quiet",
@@ -1074,6 +1098,7 @@ path = "/srv/tierfs/l1"
                 admit_bytes: 64 << 20,
                 max_fetch_fraction: 0.25,
                 chunk_quiet: Duration::from_secs(45),
+                chunk_hole_wait: Duration::from_secs(30 * 60),
                 write_wait_timeout: Duration::from_secs(180),
             }
         );

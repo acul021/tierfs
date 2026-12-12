@@ -339,7 +339,11 @@
 //! Uploads of single chunks (`upload_chunks`). Files under an
 //! `upload_early` rule are uploaded chunk by chunk, each chunk once it was
 //! not written for `chunk_quiet` (at once while a write waits for space),
-//! also while writers are open and also for pinned files. A tiered blob
+//! also while writers are open and also for pinned files. A chunk that
+//! still has holes in L1 waits for them to be filled, at most
+//! `chunk_hole_wait` (`skip_holes`). An upload pass walks through all
+//! dirty early blobs in batches; while there are any, the other blobs
+//! leave one upload worker to them (`NormalSlot`). A tiered blob
 //! that has chunks in L2 already uploads only its dirty chunks, in place
 //! (after `upload_delay`, without writers, as before); a blob without any
 //! chunk in L2 and without the option is uploaded whole into a temporary
@@ -590,8 +594,38 @@ pub struct TierConfig {
     /// A chunk of a blob under an `upload_early` rule is uploaded once it
     /// was not written for this long.
     pub chunk_quiet: Duration,
+    /// An early upload skips a quiet chunk that still has holes in L1
+    /// until it was not written for this long. 0 skips none.
+    pub chunk_hole_wait: Duration,
     /// How long a write waits for L1 space before it fails.
     pub write_wait_timeout: Duration,
+}
+
+/// An upload worker in the part of an upload pass for the blobs that are
+/// not under an `upload_early` rule. While early blobs are dirty, at most
+/// `upload_workers - 1` workers are there at a time, so one worker always
+/// comes back to the early blobs soon. Dropped after each blob.
+struct NormalSlot<'a>(&'a AtomicUsize);
+
+impl<'a> NormalSlot<'a> {
+    fn try_new(tier: &'a Tier, early_waiting: bool) -> Option<Self> {
+        let max = match tier.cfg.upload_workers {
+            n if early_waiting && n > 1 => n - 1,
+            _ => usize::MAX,
+        };
+        let n = &tier.normal_uploads;
+        if n.fetch_add(1, Ordering::SeqCst) >= max {
+            n.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(NormalSlot(n))
+    }
+}
+
+impl Drop for NormalSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Number of open handles of one blob.
@@ -862,6 +896,9 @@ pub struct Tier {
     /// The effective free space of L1 was below `min_free` at the start of
     /// the last upload pass: early uploads ignore `chunk_quiet` then.
     low_space: AtomicBool,
+    /// Upload workers in the second part of an upload pass, the blobs
+    /// that are not under an `upload_early` rule (`NormalSlot`).
+    normal_uploads: AtomicUsize,
     stop: AtomicBool,
     sleep: Mutex<()>,
     sleep_cv: Condvar,
@@ -1498,6 +1535,7 @@ impl Tier {
             last_kick: Mutex::new(None),
             upload_failing: AtomicBool::new(false),
             low_space: AtomicBool::new(false),
+            normal_uploads: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
             sleep: Mutex::new(()),
             sleep_cv: Condvar::new(),
@@ -3677,19 +3715,42 @@ impl Tier {
         self.low_space.store(low, Ordering::SeqCst);
         let mut done = 0;
         // Blobs under an `upload_early` rule: their quiet chunks, while
-        // writers may still be at work.
-        let early = self.meta.early_upload_candidates(UPLOAD_BATCH)?;
-        let early_ids: HashSet<BlobId> = early.iter().map(|c| c.id).collect();
-        for c in &early {
-            if self.stopping() {
+        // writers may still be at work. All of them, in batches: a blob
+        // without a chunk to upload now (written right now, or with
+        // holes, see `skip_holes`) must not keep the ones behind it from
+        // their turn. A blob that another worker uploads is skipped
+        // (`Uploading`), so the workers spread over the blobs.
+        let mut early_ids: HashSet<BlobId> = HashSet::new();
+        let mut after = None;
+        'early: loop {
+            let batch = self.meta.early_upload_candidates(after, UPLOAD_BATCH)?;
+            let Some(last) = batch.last() else {
+                break;
+            };
+            after = Some((last.last_write, last.id));
+            let more = batch.len() == UPLOAD_BATCH;
+            for c in &batch {
+                if self.stopping() {
+                    break 'early;
+                }
+                early_ids.insert(c.id);
+                match self.upload_chunks(&**l2, c.id, true) {
+                    Ok(n) => done += usize::from(n > 0),
+                    Err(Error::NotFound) => {}
+                    Err(e) => self.upload_failed(c.id, &e),
+                }
+            }
+            if !more {
                 break;
             }
-            match self.upload_chunks(&**l2, c.id, true) {
-                Ok(n) => done += usize::from(n > 0),
-                Err(Error::NotFound) => {}
-                Err(e) => self.upload_failed(c.id, &e),
-            }
         }
+        // The other blobs. A whole-blob upload can take minutes; while
+        // early blobs wait, it must not keep every worker away from them:
+        // the early blobs keep one worker of their own (`NormalSlot`), and
+        // a worker goes back to them after `chunk_quiet` here.
+        let early_waiting = !early_ids.is_empty();
+        let normal_start = Instant::now();
+        let mut handled = false;
         let quiet = SystemTime::now()
             .checked_sub(self.cfg.upload_delay)
             .unwrap_or(UNIX_EPOCH);
@@ -3704,6 +3765,15 @@ impl Tier {
                 debug!("tier: upload of {} skipped, open for writing", c.id);
                 continue;
             }
+            if early_waiting && handled && normal_start.elapsed() >= self.cfg.chunk_quiet {
+                debug!("tier: upload pass ends early, early uploads wait");
+                break;
+            }
+            let Some(_slot) = NormalSlot::try_new(self, early_waiting) else {
+                debug!("tier: upload pass ends early, the other workers upload whole blobs");
+                break;
+            };
+            handled = true;
             // A blob with chunks in L2 already uploads only its dirty
             // chunks, in place.
             let in_place = match self.chunk_cell(c.id) {

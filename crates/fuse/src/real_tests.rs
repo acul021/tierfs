@@ -206,8 +206,12 @@ impl MetaStore for HookMeta {
     fn dirty_not_in_l1(&self) -> Result<Vec<BlobId>> {
         self.inner.dirty_not_in_l1()
     }
-    fn early_upload_candidates(&self, limit: usize) -> Result<Vec<BlobState>> {
-        self.inner.early_upload_candidates(limit)
+    fn early_upload_candidates(
+        &self,
+        after: Option<(std::time::SystemTime, BlobId)>,
+        limit: usize,
+    ) -> Result<Vec<BlobState>> {
+        self.inner.early_upload_candidates(after, limit)
     }
     fn punch_candidates(&self, limit: usize) -> Result<Vec<(BlobState, u64)>> {
         self.inner.punch_candidates(limit)
@@ -250,6 +254,9 @@ fn env() -> Env {
         admit_bytes: 0,
         max_fetch_fraction: 1.0,
         chunk_quiet: Duration::ZERO,
+        // Chunks with holes are uploaded early at once, as before
+        // `chunk_hole_wait` (the tier tests cover it).
+        chunk_hole_wait: Duration::ZERO,
         write_wait_timeout: Duration::from_secs(5),
     };
     let tier = Tier::new(meta.clone(), l1.clone(), Some(l2.clone()), cfg);
@@ -705,6 +712,9 @@ fn many_open_files_do_not_fill_a_small_l1() {
         admit_bytes: 64 * MIB,
         max_fetch_fraction: 0.25,
         chunk_quiet: Duration::ZERO,
+        // Chunks with holes are uploaded early at once, as before
+        // `chunk_hole_wait` (the tier tests cover it).
+        chunk_hole_wait: Duration::ZERO,
         write_wait_timeout: Duration::from_secs(5),
     };
     let metrics = Arc::new(tierfs_metrics::Metrics::new());
@@ -846,6 +856,9 @@ fn early_upload_while_open_then_move_to_a_tiered_path() {
         admit_bytes: 64 << 20,
         max_fetch_fraction: 1.0,
         chunk_quiet: Duration::ZERO,
+        // Chunks with holes are uploaded early at once, as before
+        // `chunk_hole_wait` (the tier tests cover it).
+        chunk_hole_wait: Duration::ZERO,
         write_wait_timeout: Duration::from_secs(5),
     };
     let tier = Tier::new(meta.clone(), l1.clone(), Some(l2.clone()), cfg);
@@ -890,7 +903,7 @@ fn early_upload_while_open_then_move_to_a_tiered_path() {
     fs.op_rename(inbox, n("f"), arch, n("f"), 0).unwrap();
     let st = meta.blob(id).unwrap();
     assert!(st.in_l2 && !st.dirty && st.pinned_refs == 0, "{st:?}");
-    assert!(meta.early_upload_candidates(10).unwrap().is_empty());
+    assert!(meta.early_upload_candidates(None, 10).unwrap().is_empty());
     assert_eq!(
         meta.eviction_candidates(10)
             .unwrap()

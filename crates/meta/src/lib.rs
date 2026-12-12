@@ -2136,15 +2136,27 @@ impl MetaStore for SqliteMeta {
         })
     }
 
-    fn early_upload_candidates(&self, limit: usize) -> Result<Vec<BlobState>> {
+    fn early_upload_candidates(
+        &self,
+        after: Option<(SystemTime, BlobId)>,
+        limit: usize,
+    ) -> Result<Vec<BlobState>> {
+        // Without `after`, a cursor before every blob: no time is below
+        // i64::MIN, and the all-zero id is the smallest.
+        let (t, id) = match after {
+            Some((t, id)) => (to_ns(t), id_bytes(id)),
+            None => (i64::MIN, [0u8; 16]),
+        };
+        let strict = after.is_some();
         self.read(|c| {
             let rows = c
                 .prepare_cached(&format!(
                     "{BLOB_SELECT}
                      WHERE b.id IN (SELECT blob FROM inodes WHERE early = 1) AND b.dirty = 1
+                       AND (b.last_write > ?2 OR (b.last_write = ?2 AND (b.id > ?3 OR NOT ?4)))
                      ORDER BY b.last_write, b.id LIMIT ?1"
                 ))?
-                .query_map([limit_i64(limit)], blob_from_row)?
+                .query_map(params![limit_i64(limit), t, id, strict], blob_from_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows.into_iter().map(blob_state).collect())
         })

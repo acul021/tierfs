@@ -555,7 +555,7 @@ pub trait MetaStore: Send + Sync {
         let mut ids: Vec<BlobId> = self
             .upload_candidates(all, limit)?
             .into_iter()
-            .chain(self.early_upload_candidates(limit)?)
+            .chain(self.early_upload_candidates(None, limit)?)
             .map(|b| b.id)
             .collect();
         ids.sort_unstable();
@@ -567,10 +567,17 @@ pub trait MetaStore: Send + Sync {
             .collect())
     }
     /// Dirty blobs that an inode with the `upload_early` option uses,
-    /// oldest write first. Their chunks are uploaded while the blob is
-    /// still written. The default has none.
-    fn early_upload_candidates(&self, limit: usize) -> Result<Vec<BlobState>> {
-        let _ = limit;
+    /// oldest write first (by `last_write`, then by id). Their chunks are
+    /// uploaded while the blob is still written. With `after` (the
+    /// `last_write` and id of the last blob of the previous batch), only
+    /// the blobs that come after it in that order, so a caller can walk
+    /// through all of them in batches. The default has none.
+    fn early_upload_candidates(
+        &self,
+        after: Option<(SystemTime, BlobId)>,
+        limit: usize,
+    ) -> Result<Vec<BlobState>> {
+        let _ = (after, limit);
         Ok(Vec::new())
     }
     /// Blobs with chunks that may be punched out of L1 (in L1 and L2, not

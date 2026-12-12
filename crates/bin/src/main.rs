@@ -632,6 +632,7 @@ fn run_mount(config: &Path) -> Result<()> {
         admit_bytes: cfg.tiering.admit_bytes,
         max_fetch_fraction: cfg.tiering.max_fetch_fraction,
         chunk_quiet: cfg.tiering.chunk_quiet,
+        chunk_hole_wait: cfg.tiering.chunk_hole_wait,
         write_wait_timeout: cfg.tiering.write_wait_timeout,
     };
     let tier = Tier::with_metrics(

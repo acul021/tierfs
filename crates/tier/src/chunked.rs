@@ -18,6 +18,7 @@ use tierfs_core::{
 };
 
 use crate::{lock, read_full, Claim, Tier, COPY_BUF};
+use tierfs_metrics::HoleForce;
 use tierfs_metrics::Refill;
 
 /// Most chunk cells kept without a user before the table is pruned.
@@ -43,6 +44,10 @@ pub(crate) struct ChunkMem {
     /// Upload sequence number, for the order of the second eviction stage
     /// (oldest upload first). 0: uploaded before the cell was loaded.
     pub(crate) uploaded: u64,
+    /// An early upload skipped the chunk because it had holes in L1, and
+    /// it was not uploaded since. Counts the chunk in
+    /// `chunks_deferred_holes_total` once.
+    pub(crate) hole_deferred: bool,
 }
 
 pub(crate) struct ChunkState {
@@ -372,6 +377,9 @@ impl BlobFile for MixedFile {
     fn has_data(&self, offset: u64, len: u64) -> Result<bool> {
         self.l1.has_data(offset, len)
     }
+    fn has_hole(&self, offset: u64, len: u64) -> Result<bool> {
+        self.l1.has_hole(offset, len)
+    }
 }
 
 /// The L2 file of a blob that a handle reads directly (the blob was not in
@@ -407,6 +415,9 @@ impl BlobFile for L2File {
     }
     fn has_data(&self, offset: u64, len: u64) -> Result<bool> {
         self.file.has_data(offset, len)
+    }
+    fn has_hole(&self, offset: u64, len: u64) -> Result<bool> {
+        self.file.has_hole(offset, len)
     }
 }
 
@@ -1271,8 +1282,9 @@ impl Tier {
     /// Uploads the dirty chunks of blob `id` into its L2 blob in place, one
     /// claim per chunk. With `early`, only chunks not written for
     /// `chunk_quiet` (all of them while a write waits for space, or while
-    /// L1 is below `min_free`). Returns the number of chunks it made
-    /// clean.
+    /// L1 is below `min_free`), and of those only the ones without holes
+    /// in L1 until they were not written for `chunk_hole_wait` (see
+    /// `skip_holes`). Returns the number of chunks it made clean.
     pub(crate) fn upload_chunks(&self, l2: &dyn BlobStore, id: BlobId, early: bool) -> Result<u64> {
         let started = Instant::now();
         let cell = self.chunk_cell(id)?;
@@ -1292,9 +1304,9 @@ impl Tier {
             .duration_since(cell.loaded_last_write)
             .unwrap_or_default();
         let now = Instant::now();
-        let todo: Vec<u64> = {
+        let todo: Vec<(u64, Duration)> = {
             let st = cell.lock();
-            let mut v: Vec<(Instant, u64)> = (0..st.map.count())
+            let mut v: Vec<(Instant, u64, Duration)> = (0..st.map.count())
                 .filter(|&i| st.map.dirty.get(i) && st.map.l1.get(i))
                 .filter_map(|i| {
                     let m = st.mem[i as usize];
@@ -1302,13 +1314,19 @@ impl Tier {
                         Some(t) => now.duration_since(t),
                         None => since_load,
                     };
-                    (age >= quiet && m.writing == 0).then(|| (m.last_write.unwrap_or(now), i))
+                    (age >= quiet && m.writing == 0).then(|| (m.last_write.unwrap_or(now), i, age))
                 })
                 .collect();
             // Oldest write first, so a waiting writer gets space soonest.
             v.sort();
-            v.into_iter().map(|(_, i)| i).collect()
+            v.into_iter().map(|(_, i, age)| (i, age)).collect()
         };
+        let todo: Vec<(u64, Option<HoleForce>)> =
+            if early && !todo.is_empty() && !self.cfg.chunk_hole_wait.is_zero() {
+                self.skip_holes(&cell, todo, pressed)?
+            } else {
+                todo.into_iter().map(|(i, _)| (i, None)).collect()
+            };
         if todo.is_empty() {
             return Ok(0);
         }
@@ -1316,7 +1334,7 @@ impl Tier {
             m.relabel(id, || self.rule_of(m, id));
         }
         let mut cleaned = 0u64;
-        for k in todo {
+        for (k, forced) in todo {
             if self.stopping() {
                 break;
             }
@@ -1335,6 +1353,9 @@ impl Tier {
                         .store(false, std::sync::atomic::Ordering::SeqCst);
                     if let Some(m) = &self.metrics {
                         m.chunk_uploaded(id, bytes, early);
+                        if let Some(why) = forced {
+                            m.chunk_holes_forced(id, why);
+                        }
                     }
                     // Uploaded chunks may be punched now.
                     if self.space_waiters.load(Ordering::SeqCst) > 0 {
@@ -1363,6 +1384,102 @@ impl Tier {
             debug!("tier: uploaded {cleaned} chunks of blob {id}");
         }
         Ok(cleaned)
+    }
+
+    /// The chunks of `todo` (index, time since its last write) that an
+    /// early upload takes now. A chunk that still has holes in L1 (a
+    /// writer fills the file out of order, and one piece of the chunk has
+    /// not arrived yet), or that holds the end of the blob before the end
+    /// of the chunk (a writer that grows the file fills the rest), is
+    /// skipped: uploaded now, it would be dirty again
+    /// when the rest arrives, and uploaded twice. It is taken anyway under
+    /// pressure (`pressed`: a write waits for space, or L1 is below
+    /// `min_free`), or once it was not written for `chunk_hole_wait`, and
+    /// marked with the reason for the metrics. A chunk that is a hole as a
+    /// whole is taken as before (`upload_chunk` uploads it as a hole).
+    ///
+    /// `BlobFile::has_hole` is only a hint: a hole it misses uploads the
+    /// chunk early as before, a hole it reports wrongly delays the upload
+    /// until `chunk_hole_wait`, the pressure or the end of the early rule.
+    /// Skipping an upload is always safe. The L1 file is opened under the
+    /// blob's claim, which is given back before the uploads; without the
+    /// claim, or without an L1 file, every chunk is taken.
+    fn skip_holes(
+        &self,
+        cell: &ChunkCell,
+        todo: Vec<(u64, Duration)>,
+        pressed: bool,
+    ) -> Result<Vec<(u64, Option<HoleForce>)>> {
+        let id = cell.id;
+        let take_all =
+            |todo: Vec<(u64, Duration)>| todo.into_iter().map(|(i, _)| (i, None)).collect();
+        let Some(claim) = self.try_claim(id) else {
+            return Ok(take_all(todo));
+        };
+        let l1 = match self.l1.open(id, false) {
+            Ok(f) => f,
+            Err(Error::NotFound) => return Ok(take_all(todo)),
+            Err(e) => return Err(e),
+        };
+        // The range of each chunk inside the blob, and whether the blob
+        // ends inside the chunk: then the rest of the chunk, past the end,
+        // counts as a hole too, since a writer that grows the file
+        // fills it.
+        let ranges: Vec<(u64, u64, bool)> = {
+            let st = cell.lock();
+            todo.iter()
+                .map(|&(i, _)| {
+                    let (a, b) = st.map.chunk_range(i);
+                    (a, b, b < st.map.geometry.range(i).1)
+                })
+                .collect()
+        };
+        let mut take = Vec::with_capacity(todo.len());
+        let mut deferred = Vec::new();
+        for (&(i, age), &(a, b, short)) in todo.iter().zip(&ranges) {
+            let holey = b > a
+                && l1.has_data(a, b - a).unwrap_or(true)
+                && (short
+                    || l1.has_hole(a, b - a).unwrap_or_else(|e| {
+                        debug!("tier: holes of chunk {i} of blob {id} unknown: {e}");
+                        false
+                    }));
+            if !holey {
+                take.push((i, None));
+            } else if pressed {
+                take.push((i, Some(HoleForce::Pressure)));
+            } else if age >= self.cfg.chunk_hole_wait {
+                take.push((i, Some(HoleForce::HoleWait)));
+            } else {
+                deferred.push(i);
+            }
+        }
+        drop(l1);
+        drop(claim);
+        if !deferred.is_empty() {
+            debug!(
+                "tier: {} chunks of blob {id} wait for their holes to be filled",
+                deferred.len()
+            );
+            let mut st = cell.lock();
+            let mut new = 0;
+            for i in deferred {
+                if let Some(m) = st.mem.get_mut(i as usize) {
+                    if !m.hole_deferred {
+                        m.hole_deferred = true;
+                        new += 1;
+                    }
+                }
+            }
+            drop(st);
+            if new > 0 {
+                if let Some(m) = &self.metrics {
+                    m.relabel(id, || self.rule_of(m, id));
+                    m.chunks_deferred_holes(id, new);
+                }
+            }
+        }
+        Ok(take)
     }
 
     /// The `rewrite` lock of `cell`, exclusively. Waits for the reads from
@@ -1548,6 +1665,7 @@ impl Tier {
         st.map.dirty.set(k, false);
         let seq = self.upload_seq.fetch_add(1, Ordering::SeqCst) + 1;
         st.mem[k as usize].uploaded = seq;
+        st.mem[k as usize].hole_deferred = false;
         if let Err(e) = self.meta.write_chunks_hashed(id, &st.map, &[(k, digest)]) {
             // Unknown whether it was written. L2 has the data, so a clean
             // chunk in the metadata is right for now; but a later write

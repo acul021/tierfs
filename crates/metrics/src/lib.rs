@@ -142,6 +142,16 @@
 //!   earlier upload had put into the same L2 blob already (written again
 //!   after their upload). With `chunks_uploaded_early_total` it shows how
 //!   often writes hit chunks after `chunk_quiet`.
+//! - `chunks_deferred_holes_total{rule}`: chunks that an early upload
+//!   skipped because they still had holes in L1 (the writer fills the file
+//!   out of order and part of the chunk has not arrived yet). A chunk
+//!   counts once until it is uploaded, not once per upload pass. Next to
+//!   `chunks_uploaded_early_total` it shows how many early chunks waited.
+//! - `chunks_holes_forced_total{reason, rule}`: chunks with holes that an
+//!   early upload took anyway: `reason="pressure"` while a write waited
+//!   for space or L1 was below `min_free`, `reason="hole_wait"` once the
+//!   chunk was not written for `chunk_hole_wait`. These may be uploaded
+//!   again when the rest of the chunk arrives.
 //! - `chunks_refilled_total{cause, rule}`: punched chunks brought back from
 //!   L2 into L1, because a write touched them (`cause="write"`) or because
 //!   the whole blob was brought back (`cause="fill"`: `ensure_l1` or an
@@ -379,6 +389,27 @@ impl Refill {
         match self {
             Refill::Write => "write",
             Refill::Fill => "fill",
+        }
+    }
+}
+
+/// Why an early upload took a chunk that still had holes in L1: the values
+/// of the `reason` label of `chunks_holes_forced_total`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HoleForce {
+    /// A write waited for L1 space, or L1 was below `min_free`.
+    Pressure,
+    /// The chunk was not written for `chunk_hole_wait`.
+    HoleWait,
+}
+
+impl HoleForce {
+    pub const ALL: [HoleForce; 2] = [HoleForce::Pressure, HoleForce::HoleWait];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HoleForce::Pressure => "pressure",
+            HoleForce::HoleWait => "hole_wait",
         }
     }
 }
@@ -674,6 +705,8 @@ pub struct Metrics {
     chunk_hash_mismatches: Family<RuleLabels, Counter>,
     chunks_reuploaded: Family<RuleLabels, Counter>,
     chunks_refilled: Family<CauseRuleLabels, Counter>,
+    chunks_deferred_holes: Family<RuleLabels, Counter>,
+    chunks_holes_forced: Family<ReasonRuleLabels, Counter>,
     write_wait_seconds: HistogramFamily<RuleLabels>,
     write_wait_timeouts: Family<RuleLabels, Counter>,
     dirty_blobs: U64Gauge,
@@ -795,6 +828,8 @@ impl Metrics {
             chunk_hash_mismatches: Family::default(),
             chunks_reuploaded: Family::default(),
             chunks_refilled: Family::default(),
+            chunks_deferred_holes: Family::default(),
+            chunks_holes_forced: Family::default(),
             write_wait_seconds: Family::new_with_constructor(wait_histogram),
             write_wait_timeouts: Family::default(),
             dirty_blobs: U64Gauge::default(),
@@ -879,6 +914,7 @@ impl Metrics {
                 &self.chunks_punched,
                 &self.chunk_hash_mismatches,
                 &self.chunks_reuploaded,
+                &self.chunks_deferred_holes,
                 &self.write_wait_timeouts,
             ] {
                 let _ = f.get_or_create(&l);
@@ -899,6 +935,12 @@ impl Metrics {
             for c in Refill::ALL {
                 let _ = self.chunks_refilled.get_or_create(&CauseRuleLabels {
                     cause: c.as_str(),
+                    rule: l.rule.clone(),
+                });
+            }
+            for h in HoleForce::ALL {
+                let _ = self.chunks_holes_forced.get_or_create(&ReasonRuleLabels {
+                    reason: h.as_str(),
                     rule: l.rule.clone(),
                 });
             }
@@ -1105,6 +1147,16 @@ impl Metrics {
             "chunks_refilled",
             "Punched chunks brought back from L2 into L1, by cause (write: a write touched them; fill: the blob was brought back into L1) and rule",
             self.chunks_refilled.clone(),
+        );
+        r.register(
+            "chunks_deferred_holes",
+            "Chunks an early upload skipped because they still had holes in L1, each counted once until its upload, by rule",
+            self.chunks_deferred_holes.clone(),
+        );
+        r.register(
+            "chunks_holes_forced",
+            "Chunks with holes in L1 that an early upload took anyway, by reason (pressure: a write waited for space or L1 was below min_free; hole_wait: not written for chunk_hole_wait) and rule",
+            self.chunks_holes_forced.clone(),
         );
         r.register(
             "chunk_hash_mismatches",
@@ -1392,6 +1444,24 @@ impl Metrics {
     pub fn chunk_reuploaded(&self, id: BlobId) {
         let l = self.rule_labels(self.coverage.rule_of(id).unwrap_or(RuleLabel::UNTRACKED));
         self.chunks_reuploaded.get_or_create(&l).inc();
+    }
+
+    /// `n` chunks of blob `id` were skipped by an early upload for the
+    /// first time because they had holes in L1.
+    pub fn chunks_deferred_holes(&self, id: BlobId, n: u64) {
+        let l = self.rule_labels(self.coverage.rule_of(id).unwrap_or(RuleLabel::UNTRACKED));
+        self.chunks_deferred_holes.get_or_create(&l).inc_by(n);
+    }
+
+    /// A chunk of blob `id` with holes in L1 was uploaded early anyway.
+    pub fn chunk_holes_forced(&self, id: BlobId, why: HoleForce) {
+        let l = self.rule_labels(self.coverage.rule_of(id).unwrap_or(RuleLabel::UNTRACKED));
+        self.chunks_holes_forced
+            .get_or_create(&ReasonRuleLabels {
+                reason: why.as_str(),
+                rule: l.rule,
+            })
+            .inc();
     }
 
     /// `n` punched chunks of blob `id` were brought back into L1.

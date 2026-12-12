@@ -1067,6 +1067,36 @@ fn whole_blob_updates_set_every_chunk() {
 }
 
 #[test]
+fn early_candidates_come_in_batches_after_a_cursor() {
+    let m = meta();
+    let inbox = mkdir(&m, ROOT_INO, "in");
+    let mut want = Vec::new();
+    for k in 0..5u64 {
+        let f = mkfile(&m, inbox, &format!("f{k}"), Policy::Pinned);
+        m.retag(f, &EarlyRules).unwrap();
+        let id = m.blob_of(f).unwrap();
+        // Two blobs share each write time: the id decides between them.
+        m.record_write(id, 10, t(100 + k / 2)).unwrap();
+        want.push((t(100 + k / 2), id));
+    }
+    want.sort();
+    let mut got = Vec::new();
+    let mut after = None;
+    loop {
+        let batch = m.early_upload_candidates(after, 2).unwrap();
+        let Some(last) = batch.last() else { break };
+        after = Some((last.last_write, last.id));
+        got.extend(batch.iter().map(|b| (b.last_write, b.id)));
+    }
+    assert_eq!(got, want);
+    let ids = |v: Vec<BlobState>| v.into_iter().map(|b| b.id).collect::<Vec<_>>();
+    assert_eq!(
+        ids(m.early_upload_candidates(Some(want[1]), 10).unwrap()),
+        want[2..].iter().map(|w| w.1).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn early_flag_and_candidates() {
     let m = meta();
     let r = EarlyRules;
@@ -1084,7 +1114,7 @@ fn early_flag_and_candidates() {
     );
     let ids = |v: Vec<BlobState>| v.into_iter().map(|b| b.id).collect::<Vec<_>>();
     // Only the blob of the early path; pinned or not.
-    assert_eq!(ids(m.early_upload_candidates(10).unwrap()), vec![aid]);
+    assert_eq!(ids(m.early_upload_candidates(None, 10).unwrap()), vec![aid]);
 
     // Make chunk 0 of each blob punchable: two chunks, chunk 0 clean in L2.
     for id in [aid, hid, tid] {
@@ -1115,20 +1145,20 @@ fn early_flag_and_candidates() {
     // Moving the early file under a plain pinned path ends both.
     m.rename(inbox, os("a"), hold, os("a")).unwrap();
     m.retag(a, &r).unwrap();
-    assert!(m.early_upload_candidates(10).unwrap().is_empty());
+    assert!(m.early_upload_candidates(None, 10).unwrap().is_empty());
     assert!(m.punch_candidates(10).unwrap().is_empty());
     assert!(!m.punch_allowed(aid).unwrap());
     // A hard link into the early path does not bring it back: the plain
     // pinned path keeps the file whole.
     m.link(a, inbox, os("a2")).unwrap();
     m.retag(a, &r).unwrap();
-    assert!(m.early_upload_candidates(10).unwrap().is_empty());
+    assert!(m.early_upload_candidates(None, 10).unwrap().is_empty());
     assert!(m.punch_candidates(10).unwrap().is_empty());
     assert!(!m.punch_allowed(aid).unwrap());
     // Without the plain pinned path it is early again.
     m.unlink(hold, os("a")).unwrap();
     m.retag(a, &r).unwrap();
-    assert_eq!(ids(m.early_upload_candidates(10).unwrap()), vec![aid]);
+    assert_eq!(ids(m.early_upload_candidates(None, 10).unwrap()), vec![aid]);
     assert!(m.punch_allowed(aid).unwrap());
 }
 

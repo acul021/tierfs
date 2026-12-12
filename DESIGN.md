@@ -360,6 +360,43 @@ holes (the default of `BlobFile::has_data`), every chunk counts as data.
 data as a hole. The upload reads such a chunk anyway (a hole costs no
 device I/O) and treats it as a hole only if it holds nothing but zeros.
 
+Chunks with holes. A writer that fills a file out of order (pieces in
+random order, without preallocation) leaves chunks that hold one piece and
+wait for the next. Pieces need not line up with the 4 MiB chunks, so a
+chunk often holds the end of one piece and the start of another that
+arrives minutes later. Uploaded once quiet, such a chunk would be dirty
+again when the second piece arrives, and uploaded twice. An early upload
+therefore skips a quiet chunk that still has a hole in L1: some range of
+the chunk inside the file that `BlobFile::has_hole` reports as a hole
+(`SEEK_HOLE` on a plain L1 file; on an encrypted one, a 64 KiB slot whose
+inside has no data), or a chunk that holds the end of the file before the
+end of the chunk, since a writer that grows the file fills the rest. A
+chunk that is a hole as a whole (no data at all, see above) is not
+skipped; it is uploaded without data. A skipped chunk is uploaded once it
+has no hole, while a write waits for space or L1 is below `min_free`, once
+it was not written for `chunk_hole_wait` (default 30 minutes, so a stalled
+writer does not keep the data in L1 only), or by the usual path once the
+file left its `upload_early` rule (moved away, then after `upload_delay`).
+`chunk_hole_wait = 0` turns the check off. The check is a hint for skipping,
+never for correctness: a hole it misses uploads the chunk early as before,
+a hole it reports wrongly delays the upload, and skipping an upload is
+always safe. Stores that cannot tell holes (the default of
+`BlobFile::has_hole`) report none, so every quiet chunk goes up as before.
+`tierfs_chunks_deferred_holes_total` counts the skipped chunks, each once
+until its upload, and `tierfs_chunks_holes_forced_total{reason}` those
+uploaded with holes because of pressure or `chunk_hole_wait`.
+
+Upload passes. Each upload worker runs passes: first the early blobs, then
+the others. It walks through all dirty early blobs in batches of 64, oldest
+write first, so a batch of blobs with no chunk to upload yet (all being
+written, or all with holes) cannot hide the blobs behind it. A blob whose
+chunks another worker is uploading is skipped. A whole-blob upload of the
+second part can take minutes; while early blobs are dirty, at most
+`upload_workers - 1` workers are in the second part at a time, and a worker
+there goes back to the early blobs after `chunk_quiet`, so the early
+uploads do not stall behind them. With one upload worker only the second
+rule applies.
+
 Writing an encrypted L2 blob chunk by chunk needs no format change. The
 blob keeps its salt from its creation on, and the associated data of every
 64 KiB chunk binds the chunk index, so chunks can be written in any order
