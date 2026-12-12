@@ -1289,7 +1289,7 @@ impl MetaStore for SqliteMeta {
     }
 
     fn setattr(&self, ino: Ino, set: &SetAttr) -> Result<Attr> {
-        self.write(|c| {
+        let attr = self.write(|c| {
             let node = load_inode(c, ino)?;
             let now = now_ns();
             let mut mtime = set.mtime.map(to_ns);
@@ -1299,7 +1299,9 @@ impl MetaStore for SqliteMeta {
                 // chunk at the new end changed, so it needs a new upload
                 // (`ChunkMap::resize`). The file system layer does not
                 // pass a size here: the engine records truncations itself,
-                // durably and in step with its chunk state.
+                // durably and in step with its chunk state. A size here is
+                // made durable after the commit, like a shrink of the
+                // engine (see the module docs on durability).
                 resize_blob(c, id, size, false)?;
                 let size = size_i64(size)?;
                 c.prepare_cached("UPDATE blobs SET last_write = ?2 WHERE id = ?1")?
@@ -1328,7 +1330,11 @@ impl MetaStore for SqliteMeta {
                 now
             ])?;
             getattr_c(c, ino)
-        })
+        })?;
+        if set.size.is_some() {
+            self.make_durable()?;
+        }
+        Ok(attr)
     }
 
     fn readdir(&self, dir: Ino, offset: u64) -> Result<Vec<DirEntry>> {

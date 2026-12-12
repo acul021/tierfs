@@ -1734,3 +1734,29 @@ fn make_durable_syncs_the_wal_next_to_the_target_of_a_symlinked_path() {
         )
     );
 }
+
+/// A size change through `setattr` is durable when it returns, like a
+/// shrink by the engine.
+#[test]
+fn setattr_with_a_size_makes_the_metadata_durable() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let m = SqliteMeta::open(&dir.path().join("meta.db"), Policy::Tiered).unwrap();
+    let f = mkfile(&m, ROOT_INO, "f", Policy::Tiered);
+    let id = m.blob_of(f).unwrap();
+    m.record_write(id, MB4 + 5, t(1)).unwrap();
+    m.make_durable().unwrap();
+    let base = m.wal_syncs.load(Ordering::SeqCst);
+    m.setattr(
+        f,
+        &SetAttr {
+            size: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(m.wal_syncs.load(Ordering::SeqCst), base + 1);
+    // Nothing is left to sync.
+    m.make_durable().unwrap();
+    assert_eq!(m.wal_syncs.load(Ordering::SeqCst), base + 1);
+}
