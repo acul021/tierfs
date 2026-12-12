@@ -254,6 +254,14 @@
 //! the end of a write marks its chunks dirty again, so a whole-blob flip to
 //! clean that overlaps a write cannot leave a written chunk clean.
 //!
+//! A failed persist never leaves memory more dirty than the metadata
+//! unnoticed: a write that fails to mark its chunks restores the bits it
+//! had; when memory has the truth (the end of a write, whose data may be in
+//! L1, or a chunk upload whose record may or may not have been written), the
+//! cell is flagged `unsaved`. Then the next persist writes the whole map,
+//! a reload merges the size and the dirty bits of memory into the metadata,
+//! every upload pass retries, and eviction skips the blob until it worked.
+//!
 //! Invariants: a dirty chunk is in L1, a chunk that is not dirty is in L2,
 //! and L2 is only read where `l2` is set.
 //!
@@ -3335,6 +3343,7 @@ impl Tier {
             return Ok(0);
         };
         self.repair_all();
+        self.save_unsaved();
         // Below `min_free`, early uploads do not wait for `chunk_quiet`
         // either: uploaded chunks can be punched.
         let low = match self.effective_free(0) {
@@ -3731,7 +3740,8 @@ impl Tier {
     /// open blobs.
     fn evict_one(&self, claim: &Claim<'_>) -> Result<bool> {
         let id = claim.id;
-        if self.open_count(id).writers > 0 || !self.repair_one(id) {
+        // Chunk bits that memory owes the metadata may make the blob dirty.
+        if self.open_count(id).writers > 0 || !self.repair_one(id) || !self.save_cell(id) {
             return Ok(false);
         }
         let st = self.meta.blob(id)?;

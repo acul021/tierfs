@@ -413,6 +413,9 @@ struct FakeMeta {
     after_blob_on: Mutex<Option<(BlobId, String, Hook)>>,
     /// `write_chunks` fails without a change while set.
     fail_write_chunks: AtomicBool,
+    /// `write_chunks` makes its change and then fails while set (a commit
+    /// whose outcome the caller cannot tell).
+    fail_after_write_chunks: AtomicBool,
     /// Runs once, at the end of the next `punch_candidates`.
     after_punch_candidates: Mutex<Option<Hook>>,
 }
@@ -691,6 +694,9 @@ impl MetaStore for FakeMeta {
         s.sync(id);
         if let Some(now) = write {
             s.blobs.get_mut(&id).ok_or(Error::NotFound)?.last_write = now;
+        }
+        if self.fail_after_write_chunks.load(Ordering::SeqCst) {
+            return Err(Error::Other("injected failure after write_chunks".into()));
         }
         Ok(())
     }

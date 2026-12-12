@@ -190,7 +190,12 @@ are persisted before the data reaches L1, so a crash cannot leave a clean
 chunk whose L1 copy differs from L2. After the data write the write bumps
 the generation of each chunk it touched and persists the new length. A
 length change also marks the chunk that holds the end of the shorter
-length, and new chunks are dirty holes in L1.
+length, and new chunks are dirty holes in L1. If persisting the bits
+fails, memory never stays more dirty than the metadata unnoticed: a write
+that could not mark its chunks restores the bits and fails; otherwise the
+blob is flagged, and its bits are written again with the next write, the
+next reload of the bits or the next upload pass, and eviction skips the
+blob until then.
 
 Early uploads. An upload worker uploads the dirty chunks of `upload_early`
 files that were not written for `chunk_quiet`, while writers are still at

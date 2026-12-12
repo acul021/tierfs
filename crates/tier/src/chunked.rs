@@ -80,6 +80,14 @@ pub(crate) struct ChunkCell {
     /// An upload worker runs `upload_chunks` for this blob. Others skip it,
     /// so the chunks of one blob are uploaded by one worker at a time.
     uploading: AtomicBool,
+    /// A persist of the bits failed while memory had the truth (the end of
+    /// a write, a failed upload, a reload that kept chunks dirty): the
+    /// metadata may lack dirty bits or the size that memory has. Changed
+    /// under `st`. While set, the next persist writes the whole map, a
+    /// reload merges the dirty bits and the size of memory into what it
+    /// reads, and the cell is not pruned. Memory is never more dirty than
+    /// the metadata without this flag.
+    pub(crate) unsaved: AtomicBool,
 }
 
 impl ChunkCell {
@@ -286,12 +294,18 @@ impl WriteMark<'_> {
         // Most writes land in chunks that are dirty already: then only the
         // times change, which is a much smaller update than the bitmaps.
         let wall = SystemTime::now();
-        let r = if st.map == before && !force {
+        let unsaved = self.cell.unsaved.load(Ordering::SeqCst);
+        let r = if st.map == before && !force && !unsaved {
             self.tier.meta.touch_write(self.cell.id, wall)
         } else {
-            self.tier
+            let r = self
+                .tier
                 .meta
-                .write_chunks(self.cell.id, &st.map, Some(wall))
+                .write_chunks(self.cell.id, &st.map, Some(wall));
+            // The data may be in L1: memory keeps the bits, and the
+            // metadata gets them with the next persist or reload.
+            self.cell.unsaved.store(r.is_err(), Ordering::SeqCst);
+            r
         };
         drop(st);
         if r.is_ok() {
@@ -387,9 +401,11 @@ impl Tier {
                 punch: RwLock::new(()),
                 loaded_last_write,
                 uploading: AtomicBool::new(false),
+                unsaved: AtomicBool::new(false),
             });
             if table.len() >= CELL_PRUNE_AT {
-                table.retain(|_, c| Arc::strong_count(c) > 1);
+                // A cell with unsaved bits stays until they are written.
+                table.retain(|_, c| Arc::strong_count(c) > 1 || c.unsaved.load(Ordering::SeqCst));
             }
             table.insert(id, Arc::clone(&cell));
             return Ok(cell);
@@ -405,10 +421,31 @@ impl Tier {
     /// persists that), so a flip to clean between a write's marking and its
     /// end cannot lose the write. `WriteMark::end` marks its chunks dirty
     /// again as well.
+    ///
+    /// If the cell has unsaved bits (`ChunkCell::unsaved`), the reload
+    /// takes the size and the dirty bits of memory into the map it read and
+    /// writes that back; the flag stays set until a write succeeds.
     pub(crate) fn refresh_cell(&self, cell: &ChunkCell) -> Result<()> {
         let mut st = cell.lock();
         let mut map = self.meta.chunks(cell.id)?;
+        let unsaved = cell.unsaved.load(Ordering::SeqCst);
         let mut kept = false;
+        let mut resized = false;
+        if unsaved {
+            if map.size != st.map.size {
+                map.resize(st.map.size);
+                resized = true;
+            }
+            // Only chunks in L1: one the metadata has out of L1 was
+            // evicted or punched while it was clean there, and its L1
+            // bytes are gone.
+            for i in 0..map.count().min(st.map.count()) {
+                if st.map.dirty.get(i) && map.l1.get(i) && !map.dirty.get(i) {
+                    map.dirty.set(i, true);
+                    kept = true;
+                }
+            }
+        }
         for (i, m) in st.mem.iter().enumerate() {
             let i = i as u64;
             if m.writing > 0 && i < map.count() && !map.dirty.get(i) {
@@ -416,8 +453,17 @@ impl Tier {
                 kept = true;
             }
         }
-        if kept {
-            self.meta.write_chunks(cell.id, &map, None)?;
+        if kept || resized || unsaved {
+            // A size change also goes to the inodes, which only a write
+            // record updates.
+            let when = resized.then(SystemTime::now);
+            if let Err(e) = self.meta.write_chunks(cell.id, &map, when) {
+                if kept || resized {
+                    cell.unsaved.store(true, Ordering::SeqCst);
+                }
+                return Err(e);
+            }
+            cell.unsaved.store(false, Ordering::SeqCst);
         }
         st.l2_blob |= map.l2.any();
         if map != st.map {
@@ -426,6 +472,35 @@ impl Tier {
             cell.set_holes(&st);
         }
         Ok(())
+    }
+
+    /// Writes the unsaved bits of every cell that has some (see
+    /// `ChunkCell::unsaved`). Runs with every upload pass.
+    pub(crate) fn save_unsaved(&self) {
+        let cells: Vec<Arc<ChunkCell>> = lock(&self.chunks)
+            .values()
+            .filter(|c| c.unsaved.load(Ordering::SeqCst))
+            .cloned()
+            .collect();
+        for cell in cells {
+            match self.refresh_cell(&cell) {
+                Ok(()) => {}
+                Err(Error::NotFound) => self.drop_cell(cell.id),
+                Err(e) => warn!("tier: writing the chunk state of {} failed: {e}", cell.id),
+            }
+        }
+    }
+
+    /// Writes the unsaved bits of `id`'s cell, if it has any. False if they
+    /// are still unsaved.
+    pub(crate) fn save_cell(&self, id: BlobId) -> bool {
+        let Some(cell) = lock(&self.chunks).get(&id).cloned() else {
+            return true;
+        };
+        if !cell.unsaved.load(Ordering::SeqCst) {
+            return true;
+        }
+        self.refresh_cell(&cell).is_ok()
     }
 
     /// Forgets the cell of a deleted blob.
@@ -544,8 +619,12 @@ impl Tier {
                 }
             }
             let count = st.map.count();
-            let changed =
-                !missing.is_empty() || touched.iter().any(|&i| i < count && !st.map.dirty.get(i));
+            let changed = !missing.is_empty()
+                || cell.unsaved.load(Ordering::SeqCst)
+                || touched.iter().any(|&i| i < count && !st.map.dirty.get(i));
+            // What the metadata has (or less dirty than that), for a
+            // failed persist below.
+            let prev = st.map.clone();
             for &i in &touched {
                 if i < count {
                     st.map.dirty.set(i, true);
@@ -562,10 +641,15 @@ impl Tier {
                 // A crash after the data write must not leave a clean chunk
                 // whose L1 copy differs from L2.
                 if let Err(e) = self.meta.write_chunks(cell.id, &st.map, None) {
+                    // The write does not happen: memory must not stay more
+                    // dirty than the metadata, or a later write into these
+                    // chunks would persist nothing.
+                    st.map = prev;
                     drop(st);
                     drop(mark);
                     return Err(e);
                 }
+                cell.unsaved.store(false, Ordering::SeqCst);
             }
             return Ok(mark);
         }
@@ -988,10 +1072,14 @@ impl Tier {
         let seq = self.upload_seq.fetch_add(1, Ordering::SeqCst) + 1;
         st.mem[k as usize].uploaded = seq;
         if let Err(e) = self.meta.write_chunks_hashed(id, &st.map, &[(k, digest)]) {
-            // Unknown whether it was written: dirty again in memory, so
-            // nothing punches the chunk on this run. L2 has the data, so
-            // a clean chunk in the metadata is right either way.
+            // Unknown whether it was written. L2 has the data, so a clean
+            // chunk in the metadata is right for now; but a later write
+            // must mark it dirty there again, which it only does for a
+            // chunk that is clean in memory, or for a cell with unsaved
+            // bits. Dirty again in memory, so nothing punches it on this
+            // run, and unsaved, so the metadata gets the dirty bit back.
             st.map.dirty.set(k, true);
+            cell.unsaved.store(true, Ordering::SeqCst);
             return Err(e);
         }
         drop(st);

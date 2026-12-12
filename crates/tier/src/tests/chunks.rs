@@ -1325,3 +1325,72 @@ fn the_second_stage_skips_a_blob_with_a_pending_repair() {
     assert!(e.meta.map(E).dirty.all());
     drop(w);
 }
+
+#[test]
+fn a_failed_persist_before_a_write_does_not_lose_the_next_write() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 4);
+    let w = early_file(&e, &data);
+    e.tier.upload_pass().expect("upload");
+    assert!(!e.meta.map(E).dirty.get(0));
+    // The metadata fails while the first write marks chunk 0 dirty.
+    e.meta.fail_write_chunks.store(true, Ordering::SeqCst);
+    assert!(w.write_at(b"FIRST", 10).is_err());
+    e.meta.fail_write_chunks.store(false, Ordering::SeqCst);
+    w.write_at(b"SECOND", 10).expect("write");
+    assert!(
+        e.meta.map(E).dirty.get(0),
+        "the retried write marks the chunk"
+    );
+    e.tier.punch_pass(u64::MAX, 0).expect("punch");
+    assert_eq!(read_range(&w, 10, 6), b"SECOND".to_vec());
+}
+
+#[test]
+fn a_failed_persist_at_the_end_of_a_write_is_written_later() {
+    let e = env();
+    let w = early_file(&e, &pattern(10, 4));
+    // The write grows the file into chunk 1; its record fails.
+    e.meta.fail_write_chunks.store(true, Ordering::SeqCst);
+    assert!(w.write_at(b"AAA", C + 10).is_err());
+    e.meta.fail_write_chunks.store(false, Ordering::SeqCst);
+    // A write that changes no bits in memory still writes the owed ones.
+    w.write_at(b"BBB", C + 10).expect("write");
+    assert_eq!(e.meta.state(E).size, C + 13);
+    assert!(e.meta.map(E).dirty.all());
+    e.tier.upload_pass().expect("upload");
+    let st = e.meta.state(E);
+    assert!(!st.dirty && st.in_l2);
+    assert_eq!(e.l2.get(E).expect("l2")[CU + 10..], *b"BBB");
+}
+
+#[test]
+fn unsaved_bits_are_written_by_the_next_upload_pass() {
+    let e = env();
+    let w = early_file(&e, &pattern(10, 4));
+    e.meta.fail_write_chunks.store(true, Ordering::SeqCst);
+    assert!(w.write_at(b"AAA", C + 10).is_err());
+    e.meta.fail_write_chunks.store(false, Ordering::SeqCst);
+    assert_eq!(e.meta.state(E).size, 10);
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(e.meta.state(E).size, C + 13);
+    assert_eq!(e.l2.get(E).expect("l2")[CU + 10..], *b"AAA");
+}
+
+#[test]
+fn an_upload_whose_record_may_have_failed_leaves_the_next_write_dirty() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 7);
+    let w = early_file(&e, &data);
+    // The first chunk's record is written, but the upload sees an error.
+    e.meta.fail_after_write_chunks.store(true, Ordering::SeqCst);
+    let _ = e.tier.upload_pass();
+    e.meta
+        .fail_after_write_chunks
+        .store(false, Ordering::SeqCst);
+    assert!(!e.meta.map(E).dirty.get(0), "the metadata has it clean");
+    w.write_at(b"NEW", 10).expect("write");
+    assert!(e.meta.map(E).dirty.get(0), "the write marks it dirty again");
+    e.tier.punch_pass(u64::MAX, 0).expect("punch");
+    assert_eq!(read_range(&w, 10, 3), b"NEW".to_vec());
+}
