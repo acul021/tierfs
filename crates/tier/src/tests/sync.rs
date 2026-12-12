@@ -190,6 +190,11 @@ fn a_failure_at_each_step_of_a_sync_point_leaves_the_chunks_dirty() {
         });
         *lock(&e.tier.sync_hook) = Some(hook);
         assert!(e.tier.sync_point(E, SyncReason::Fsync).is_err(), "{fail:?}");
+        if fail != SyncStep::Commit {
+            // The next round sets the length of the L2 blob again.
+            let cell = e.tier.chunk_cell(E).expect("cell");
+            assert_eq!(cell.lock().l2_len, None, "{fail:?}");
+        }
         assert_eq!(e.tier.punch_pass(u64::MAX, 0).expect("punch"), 0);
         assert_eq!(dirty(&e, E), vec![true; 3], "{fail:?}");
         assert_eq!(e.l1.punched(E), 0);

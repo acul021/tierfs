@@ -1896,10 +1896,14 @@ impl Tier {
     /// Sends the slots uploaded since the last sync point back to their
     /// upload after a failed sync: L2 or L1 may not have them on disk.
     /// Also for a blob found deleted, whose cell then waits for no sync
-    /// point (its slots are never uploaded again).
+    /// point (its slots are never uploaded again). The length of the L2
+    /// blob counts as unknown again (`l2_len`): the length change of the
+    /// failed round (with its rewrite of the encrypted tail) may not be on
+    /// disk either, and the next round sets it once more.
     fn requeue(&self, cell: &ChunkCell) {
         let mut st = cell.lock();
         let st = &mut *st;
+        st.l2_len = None;
         for s in 0..st.touched.len() {
             if st.touched.get(s) {
                 st.dirty_slots.set(s, true);
