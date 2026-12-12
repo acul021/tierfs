@@ -287,7 +287,8 @@ L1 come from the L1 file, the others from L2. While a read takes chunks
 from L2, no chunk upload of the same blob rewrites a chunk that L2 already
 holds, in place or through the encrypted tail that a length change
 rewrites (the upload waits for the read, and gives up the wait if the file
-is deleted meanwhile), so the read
+is deleted meanwhile; reads that start while it waits wait for it, so a
+stream of reads cannot starve it), so the read
 sees either the old or the new bytes of a chunk that a writer brought back
 and changed meanwhile, never a mix. A handle that reads the file from L2
 (it was not in L1 when the handle opened it) holds the same lock for each

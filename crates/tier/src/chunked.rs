@@ -103,8 +103,9 @@ pub(crate) struct ChunkCell {
     /// and the new bytes: when it rewrites a chunk with the `l2` bit in
     /// place, or changes the length of the L2 blob and that rewrites the
     /// encrypted tail inside such a chunk. Reads of L1 alone and other
-    /// uploads do not take it.
-    pub(crate) rewrite: RwLock<()>,
+    /// uploads do not take it. New reads wait while an upload waits for
+    /// it, so a stream of reads cannot starve the upload.
+    pub(crate) rewrite: parking_lot::RwLock<()>,
     /// The blob's `last_write` when the cell was loaded, for chunks without
     /// a write since.
     pub(crate) loaded_last_write: SystemTime,
@@ -288,10 +289,7 @@ impl MixedFile {
             runs
         };
         // A chunk read from L2 must not be rewritten in place meanwhile.
-        let _rewrite = runs
-            .iter()
-            .any(|r| !r.2)
-            .then(|| self.cell.rewrite.read().unwrap_or_else(|e| e.into_inner()));
+        let _rewrite = runs.iter().any(|r| !r.2).then(|| self.cell.rewrite.read());
         let mut done = 0usize;
         let mut from_l2 = 0u64;
         for (s, e, from_l1) in runs {
@@ -367,7 +365,7 @@ pub(crate) struct L2File {
 
 impl BlobFile for L2File {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
-        let _rewrite = self.cell.rewrite.read().unwrap_or_else(|e| e.into_inner());
+        let _rewrite = self.cell.rewrite.read();
         self.file.read_at(buf, offset)
     }
     fn write_at(&self, buf: &[u8], offset: u64) -> Result<()> {
@@ -570,7 +568,7 @@ impl Tier {
                 st: Mutex::new(st),
                 cv: Condvar::new(),
                 punch: RwLock::new(()),
-                rewrite: RwLock::new(()),
+                rewrite: parking_lot::RwLock::new(()),
                 loaded_last_write,
                 uploading: AtomicBool::new(false),
                 unsaved: AtomicBool::new(false),
@@ -1252,24 +1250,21 @@ impl Tier {
     }
 
     /// The `rewrite` lock of `cell`, exclusively. Waits for the reads from
-    /// L2 in progress, without blocking: it gives up when the claim is
-    /// cancelled or the engine stops, so a slow read does not keep the
-    /// claim from a delete.
+    /// L2 in progress in steps of `FETCH_WAIT`, and gives up when the claim
+    /// is cancelled or the engine stops, so a slow read does not keep the
+    /// claim from a delete. While it waits, new reads wait behind it (the
+    /// lock prefers a waiting writer), so a stream of reads cannot starve
+    /// the upload.
     fn lock_rewrite<'c>(
         &self,
         claim: &Claim<'_>,
         cell: &'c ChunkCell,
-    ) -> Result<std::sync::RwLockWriteGuard<'c, ()>> {
-        let mut delay = Duration::from_millis(1);
+    ) -> Result<parking_lot::RwLockWriteGuard<'c, ()>> {
         loop {
-            match cell.rewrite.try_write() {
-                Ok(g) => return Ok(g),
-                Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
-                Err(std::sync::TryLockError::WouldBlock) => {}
+            if let Some(g) = cell.rewrite.try_write_for(crate::FETCH_WAIT) {
+                return Ok(g);
             }
             claim.check()?;
-            std::thread::sleep(delay);
-            delay = (delay * 2).min(Duration::from_millis(50));
         }
     }
 

@@ -2031,7 +2031,7 @@ fn a_growing_upload_of_a_new_chunk_does_not_wait_for_reads_from_l2() {
     assert_eq!(bits(&e.meta.map(E).dirty), vec![false, false, true]);
     let cell = e.tier.chunk_cell(E).expect("cell");
     // A reader of chunks in L2 holds the lock for its read.
-    let read = cell.rewrite.read().unwrap();
+    let read = cell.rewrite.read();
     let (tx, done) = mpsc::channel();
     let uploader = {
         let tier = Arc::clone(&e.tier);
@@ -2048,6 +2048,40 @@ fn a_growing_upload_of_a_new_chunk_does_not_wait_for_reads_from_l2() {
     assert!(!e.meta.map(E).dirty.any());
 }
 
+/// Waits until an upload waits for the `rewrite` lock of `cell`: new
+/// reads then wait behind it.
+fn await_rewrite_waiter(cell: &ChunkCell) {
+    let t0 = Instant::now();
+    while cell.rewrite.try_read().is_some() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "new reads do not wait for the upload"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// An upload that rewrites a chunk in L2 is not starved by reads from L2
+/// that keep coming: once it waits, new reads wait for it.
+#[test]
+fn reads_from_l2_that_keep_coming_do_not_starve_an_in_place_upload() {
+    let e = env();
+    let w = early_file(&e, &pattern(2 * CU, 14));
+    e.tier.upload_pass().expect("upload");
+    w.write_at(b"again", 10).expect("write");
+    let cell = e.tier.chunk_cell(E).expect("cell");
+    let read = cell.rewrite.read();
+    let uploader = {
+        let tier = Arc::clone(&e.tier);
+        std::thread::spawn(move || tier.upload_pass())
+    };
+    // New reads wait for the upload (`try_read` fails), not only those
+    // that come after the reads in progress end.
+    await_rewrite_waiter(&cell);
+    drop(read);
+    assert_eq!(uploader.join().unwrap().expect("upload pass"), 1);
+}
+
 /// An upload that rewrites a chunk in L2 waits for a read of L2 in
 /// progress, but gives up its wait once a delete cancels its claim.
 #[test]
@@ -2057,24 +2091,13 @@ fn an_upload_waiting_for_a_read_from_l2_observes_a_cancelled_claim() {
     e.tier.upload_pass().expect("upload");
     w.write_at(b"again", 10).expect("write");
     let cell = e.tier.chunk_cell(E).expect("cell");
-    let read = cell.rewrite.read().unwrap();
+    let read = cell.rewrite.read();
     let uploader = {
         let tier = Arc::clone(&e.tier);
         std::thread::spawn(move || tier.upload_pass())
     };
-    // The upload holds the claim and waits for the read. A writer that
-    // blocks in `RwLock::write` makes `try_read` fail (the std lock lets
-    // waiting writers go first); one that polls with `try_write` does not,
-    // so give that one some time to reach its wait.
-    let t0 = Instant::now();
-    while !e.tier.non_fetch_claim_held(E) {
-        assert!(t0.elapsed() < Duration::from_secs(10), "no upload started");
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    let t1 = Instant::now();
-    while cell.rewrite.try_read().is_ok() && t1.elapsed() < Duration::from_millis(300) {
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    // The upload holds the claim and waits for the read.
+    await_rewrite_waiter(&cell);
     let (tx, done) = mpsc::channel();
     let canceller = {
         let tier = Arc::clone(&e.tier);

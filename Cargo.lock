@@ -1027,6 +1027,7 @@ version = "0.1.2"
 dependencies = [
  "libc",
  "log",
+ "parking_lot",
  "sha2",
  "tierfs-core",
  "tierfs-metrics",
