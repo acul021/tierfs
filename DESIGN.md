@@ -376,11 +376,13 @@ blob the chunk uploaded first. It only punches blobs that a file with
 uses. For each chunk it clears the `l1` bit in the metadata first,
 durably, then checks this again, and only then punches the range (`fallocate` with
 `FALLOC_FL_PUNCH_HOLE`), so after a crash or power failure in between the
-chunk is read from L2, which has it. A rename or link to a pinned path
-without the option that commits before the check stops the stage, and the
-chunk goes back into L1 in the metadata, unpunched. One that commits after
-the check finds the blob no longer wholly in L1, so the pin thread it
-queues brings the chunk back (it waits for the evictor's claim). The
+chunk is read from L2, which has it. The check reads the policy and the
+`upload_early` flag, which a rename or link does not change itself: the
+retag after it writes them. A retag for a pinned path without the option
+that commits before the check stops the stage, and the chunk goes back
+into L1 in the metadata, unpunched. One that commits after the check
+finds the blob no longer wholly in L1, so the pin thread, queued after the
+retag, brings the chunk back (it waits for the evictor's claim). The
 evictor holds the blob's claim and an exclusive lock that every read of the
 blob's L1 file holds shared, so no read sees a chunk vanish between its
 choice of L1 and its read. A blob that is being read is skipped for that
