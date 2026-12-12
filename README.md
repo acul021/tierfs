@@ -175,8 +175,9 @@ tierfs.
 
 `tierfs fsck` lists blobs present in a store but unknown to the metadata,
 blobs the metadata places in a layer that does not have them (a blob counts
-as in a layer if any of its chunks is), and blobs with a chunk that is in
-neither layer. It also lists blobs a store holds that the metadata
+as in a layer if any of its chunks is), blobs with a chunk that is in
+neither layer, and blobs with a dirty chunk (written and not uploaded since)
+that is not in L1. It also lists blobs a store holds that the metadata
 does not mark in that layer (wasted space, not lost data). It exits with 0
 if everything matches, 1 if it found problems, and 2 on errors (for example
 a missing database). It opens the database read-only and needs no key, so it

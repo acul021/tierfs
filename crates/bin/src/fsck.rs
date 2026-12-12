@@ -17,10 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use tierfs_core::{
-    BlobId, BlobState, BlobStore, ChunkMap, Error, FileKind, Geometry, Ino, MetaStore, Result,
-    ROOT_INO,
-};
+use tierfs_core::{BlobId, BlobStore, ChunkMap, Error, FileKind, Ino, MetaStore, Result, ROOT_INO};
 
 /// What fsck found. Every list is sorted.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -41,6 +38,10 @@ pub struct Report {
     /// Non-empty blobs with a chunk that the metadata places in neither
     /// layer.
     pub no_copy: Vec<BlobId>,
+    /// Blobs with a dirty chunk that the metadata does not place in L1: the
+    /// only current copy of the chunk is gone. (While mounted, an eviction
+    /// that a write is about to undo shows like this for a moment.)
+    pub dirty_lost: Vec<BlobId>,
     /// In the L1 store and known, but the metadata does not mark them as in
     /// L1 (for example an L1 delete after eviction that failed). Wasted
     /// space, not lost data.
@@ -58,6 +59,7 @@ impl Report {
             && self.l1_missing.is_empty()
             && self.l2_missing.is_empty()
             && self.no_copy.is_empty()
+            && self.dirty_lost.is_empty()
             && self.l1_unmarked.is_empty()
             && self.l2_unmarked.is_empty()
     }
@@ -71,6 +73,7 @@ impl Report {
             ("marked in L1 but missing from L1", &self.l1_missing),
             ("marked in L2 but missing from L2", &self.l2_missing),
             ("in neither layer", &self.no_copy),
+            ("with a dirty chunk that is not in L1", &self.dirty_lost),
             (
                 "in L1 but not marked in L1 (wasted space)",
                 &self.l1_unmarked,
@@ -97,8 +100,8 @@ impl Report {
 }
 
 /// Collects the blob of every file reachable from the root, with its chunk
-/// state. A database of schema version 1 has no chunk state: the bits are
-/// derived from the blob's flags then.
+/// state. A database of schema version 1 has no chunk state: the metadata
+/// derives the bits from the blob's flags then. Any error ends fsck.
 fn known_blobs(meta: &dyn MetaStore) -> Result<BTreeMap<BlobId, ChunkMap>> {
     let mut blobs = BTreeMap::new();
     let mut seen: HashSet<Ino> = HashSet::new();
@@ -113,8 +116,7 @@ fn known_blobs(meta: &dyn MetaStore) -> Result<BTreeMap<BlobId, ChunkMap>> {
                 FileKind::File => {
                     let id = meta.blob_of(e.ino)?;
                     if let std::collections::btree_map::Entry::Vacant(v) = blobs.entry(id) {
-                        let st = meta.blob(id)?;
-                        v.insert(meta.chunks(id).unwrap_or_else(|_| uniform(&st)));
+                        v.insert(meta.chunks(id)?);
                     }
                 }
                 FileKind::Symlink => {}
@@ -122,10 +124,6 @@ fn known_blobs(meta: &dyn MetaStore) -> Result<BTreeMap<BlobId, ChunkMap>> {
         }
     }
     Ok(blobs)
-}
-
-fn uniform(st: &BlobState) -> ChunkMap {
-    ChunkMap::uniform(st.size, Geometry::DEFAULT, st.in_l1, st.in_l2, st.dirty)
 }
 
 fn listed(store: &dyn BlobStore) -> Result<BTreeSet<BlobId>> {
@@ -168,6 +166,9 @@ pub fn fsck(
         }
         if map.size > 0 && (0..map.count()).any(|i| !map.l1.get(i) && !map.l2.get(i)) {
             r.no_copy.push(*id);
+        }
+        if (0..map.count()).any(|i| map.dirty.get(i) && !map.l1.get(i)) {
+            r.dirty_lost.push(*id);
         }
         if !l1_any && in_l1.contains(id) {
             r.l1_unmarked.push(*id);
@@ -302,6 +303,8 @@ mod tests {
         assert_eq!(r.l1_missing, vec![lost_id]);
         assert_eq!(r.l2_missing, vec![lost_id]);
         assert_eq!(r.no_copy, vec![gone_id]);
+        // Written and never uploaded, and no longer in L1.
+        assert_eq!(r.dirty_lost, vec![gone_id]);
         assert!(!r.is_clean());
         let mut out = Vec::new();
         r.print(&mut out).unwrap();
@@ -350,6 +353,138 @@ mod tests {
         let r = fsck(&m, &l1, Some(&l2)).unwrap();
         assert_eq!(r.no_copy, vec![gid]);
         assert_eq!(r.l2_unmarked, vec![gid]);
+    }
+
+    #[test]
+    fn a_dirty_chunk_out_of_l1_is_lost_data() {
+        let d1 = tempfile::tempdir().unwrap();
+        let d2 = tempfile::tempdir().unwrap();
+        let l1 = LocalDirStore::new(d1.path()).unwrap();
+        let l2 = LocalDirStore::new(d2.path()).unwrap();
+        let m = SqliteMeta::open_in_memory(Policy::Tiered).unwrap();
+        let chunk = tierfs_core::CHUNK_SIZE;
+        let f = file(&m, ROOT_INO, "f");
+        let id = m.blob_of(f).unwrap();
+        m.record_write(id, 2 * chunk, std::time::SystemTime::now())
+            .unwrap();
+        // Chunk 0 has a copy in L2 but is dirty and out of L1: its current
+        // bytes are gone, although some layer has the chunk.
+        let mut map = m.chunks(id).unwrap();
+        map.l2.fill(true);
+        map.dirty.set(1, false);
+        map.l1.set(0, false);
+        m.write_chunks(id, &map, None).unwrap();
+        put(&l1, id, b"sparse");
+        put(&l2, id, b"full");
+        let r = fsck(&m, &l1, Some(&l2)).unwrap();
+        assert!(r.no_copy.is_empty());
+        assert_eq!(r.dirty_lost, vec![id]);
+        assert!(!r.is_clean());
+    }
+
+    /// Fails `chunks` of one blob, delegates the rest that fsck uses.
+    struct FailingChunks(SqliteMeta, BlobId);
+
+    impl MetaStore for FailingChunks {
+        fn readdir(&self, dir: Ino, offset: u64) -> Result<Vec<tierfs_core::DirEntry>> {
+            self.0.readdir(dir, offset)
+        }
+        fn blob_of(&self, ino: Ino) -> Result<BlobId> {
+            self.0.blob_of(ino)
+        }
+        fn blob(&self, id: BlobId) -> Result<tierfs_core::BlobState> {
+            self.0.blob(id)
+        }
+        fn chunks(&self, id: BlobId) -> Result<ChunkMap> {
+            if id == self.1 {
+                return Err(Error::Other("injected".into()));
+            }
+            self.0.chunks(id)
+        }
+        fn lookup(&self, _: Ino, _: &OsStr) -> Result<tierfs_core::Attr> {
+            unimplemented!()
+        }
+        fn getattr(&self, _: Ino) -> Result<tierfs_core::Attr> {
+            unimplemented!()
+        }
+        fn setattr(&self, _: Ino, _: &tierfs_core::SetAttr) -> Result<tierfs_core::Attr> {
+            unimplemented!()
+        }
+        fn create(&self, _: Ino, _: &OsStr, _: &NewNode, _: Policy) -> Result<tierfs_core::Attr> {
+            unimplemented!()
+        }
+        fn unlink(&self, _: Ino, _: &OsStr) -> Result<tierfs_core::Released> {
+            unimplemented!()
+        }
+        fn rmdir(&self, _: Ino, _: &OsStr) -> Result<()> {
+            unimplemented!()
+        }
+        fn rename(&self, _: Ino, _: &OsStr, _: Ino, _: &OsStr) -> Result<tierfs_core::Released> {
+            unimplemented!()
+        }
+        fn link(&self, _: Ino, _: Ino, _: &OsStr) -> Result<tierfs_core::Attr> {
+            unimplemented!()
+        }
+        fn readlink(&self, _: Ino) -> Result<std::path::PathBuf> {
+            unimplemented!()
+        }
+        fn paths(&self, _: Ino) -> Result<Vec<std::path::PathBuf>> {
+            unimplemented!()
+        }
+        fn retag(&self, _: Ino, _: &dyn tierfs_core::PolicyResolver) -> Result<()> {
+            unimplemented!()
+        }
+        fn share_blob(&self, _: Ino, _: Ino) -> Result<tierfs_core::Released> {
+            unimplemented!()
+        }
+        fn replace_blob(&self, _: Ino, _: BlobId, _: u64) -> Result<tierfs_core::Released> {
+            unimplemented!()
+        }
+        fn update_layers(&self, _: BlobId, _: LayerUpdate) -> Result<()> {
+            unimplemented!()
+        }
+        fn record_write(&self, _: BlobId, _: u64, _: std::time::SystemTime) -> Result<()> {
+            unimplemented!()
+        }
+        fn record_access(&self, _: BlobId, _: std::time::SystemTime) -> Result<()> {
+            unimplemented!()
+        }
+        fn upload_candidates(
+            &self,
+            _: std::time::SystemTime,
+            _: usize,
+        ) -> Result<Vec<tierfs_core::BlobState>> {
+            unimplemented!()
+        }
+        fn eviction_candidates(&self, _: usize) -> Result<Vec<tierfs_core::BlobState>> {
+            unimplemented!()
+        }
+        fn l1_bytes(&self) -> Result<u64> {
+            unimplemented!()
+        }
+        fn set_reservation(&self, _: BlobId, _: u64) -> Result<()> {
+            unimplemented!()
+        }
+        fn set_reservation_if(&self, _: BlobId, _: u64, _: u64) -> Result<bool> {
+            unimplemented!()
+        }
+        fn reservation(&self, _: BlobId) -> Result<u64> {
+            unimplemented!()
+        }
+        fn reservations(&self) -> Result<Vec<(BlobId, u64)>> {
+            unimplemented!()
+        }
+    }
+
+    #[test]
+    fn an_error_reading_the_chunk_state_ends_fsck() {
+        let d1 = tempfile::tempdir().unwrap();
+        let l1 = LocalDirStore::new(d1.path()).unwrap();
+        let m = SqliteMeta::open_in_memory(Policy::Tiered).unwrap();
+        let f = file(&m, ROOT_INO, "f");
+        let id = m.blob_of(f).unwrap();
+        let r = fsck(&FailingChunks(m, id), &l1, None);
+        assert!(matches!(r, Err(Error::Other(_))), "{r:?}");
     }
 
     #[test]

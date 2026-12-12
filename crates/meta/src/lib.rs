@@ -841,6 +841,9 @@ struct AccessLog {
 pub struct SqliteMeta {
     conn: Mutex<Connection>,
     access: Mutex<AccessLog>,
+    /// Schema version of the database: `SCHEMA_VERSION`, or 1 for a
+    /// database that `open_read_only` opened before its migration.
+    version: i64,
 }
 
 impl SqliteMeta {
@@ -884,6 +887,7 @@ impl SqliteMeta {
                 pending: HashMap::new(),
                 last_flush: Instant::now(),
             }),
+            version,
         })
     }
 
@@ -901,6 +905,7 @@ impl SqliteMeta {
                 pending: HashMap::new(),
                 last_flush: Instant::now(),
             }),
+            version: SCHEMA_VERSION,
         })
     }
 
@@ -1549,6 +1554,18 @@ impl MetaStore for SqliteMeta {
     }
 
     fn chunks(&self, id: BlobId) -> Result<ChunkMap> {
+        if self.version == 1 {
+            // Not migrated yet (a read-only open for fsck): no chunk
+            // columns, every chunk has the bits of the blob's flags.
+            let b = self.blob(id)?;
+            return Ok(ChunkMap::uniform(
+                b.size,
+                Geometry::DEFAULT,
+                b.in_l1,
+                b.in_l2,
+                b.dirty,
+            ));
+        }
         self.read(|c| load_map(c, id))
     }
 

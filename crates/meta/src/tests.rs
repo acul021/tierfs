@@ -1194,8 +1194,17 @@ fn migrates_a_version_1_database() {
         }
         c.execute_batch("PRAGMA user_version = 1").unwrap();
     }
-    // fsck reads a version 1 database without changing it.
-    drop(SqliteMeta::open_read_only(&path).unwrap());
+    // fsck reads a version 1 database without changing it; its chunk
+    // bits follow the flags.
+    {
+        let ro = SqliteMeta::open_read_only(&path).unwrap();
+        let map = ro.chunks(BlobId(100)).unwrap();
+        assert_eq!(
+            map,
+            ChunkMap::uniform(2 * MB4 + 1, Geometry::DEFAULT, true, false, true)
+        );
+        assert!(matches!(ro.chunks(BlobId(7)), Err(Error::NotFound)));
+    }
 
     let m = SqliteMeta::open(&path, Policy::Tiered).unwrap();
     {
