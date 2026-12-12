@@ -1571,9 +1571,10 @@ impl Tier {
             let Some(claim) = self.try_claim(c.id) else {
                 continue;
             };
-            match self.punch_blob(&claim, target, extra, &mut free) {
-                Ok(n) => punched += n,
-                Err(e) => warn!("tier: punching chunks of {} failed: {e}", c.id),
+            // An error ends the blob, not the pass; the chunks punched
+            // before it are counted.
+            if let Err(e) = self.punch_blob(&claim, target, extra, &mut free, &mut punched) {
+                warn!("tier: punching chunks of {} failed: {e}", c.id);
             }
         }
         if punched > 0 {
@@ -1583,25 +1584,29 @@ impl Tier {
         Ok(punched)
     }
 
+    /// Punches chunks of the claimed blob until `free` reaches `target`,
+    /// adding each punched chunk to `punched`, also when an error ends it
+    /// early.
     fn punch_blob(
         &self,
         claim: &Claim<'_>,
         target: i128,
         extra: u64,
         free: &mut i128,
-    ) -> Result<u64> {
+        punched: &mut u64,
+    ) -> Result<()> {
         let id = claim.id;
         // A pending undo of an eviction or an upload may still change the
         // bits: the metadata says nothing reliable until it is written.
         if !self.repair_one(id) {
-            return Ok(0);
+            return Ok(());
         }
         let cell = self.chunk_cell(id)?;
         self.persist_unsaved(&cell)?;
         // Readers in the middle of a read keep the blob for this pass.
         let Ok(_excl) = cell.punch.try_write() else {
             debug!("tier: chunks of {id} not punched, reads in progress");
-            return Ok(0);
+            return Ok(());
         };
         let order: Vec<u64> = {
             let st = cell.lock();
@@ -1613,95 +1618,105 @@ impl Tier {
             v.into_iter().map(|(_, i)| i).collect()
         };
         if order.is_empty() || !self.meta.punch_allowed(id)? {
-            return Ok(0);
+            return Ok(());
         }
         let file = self.l1.open(id, true)?;
         if let Some(m) = &self.metrics {
             m.relabel(id, || self.rule_of(m, id));
         }
-        let mut n = 0u64;
-        let mut freed: Vec<(u64, u64)> = Vec::new();
-        for k in order {
-            if *free >= target || self.stopping() {
-                break;
-            }
-            claim.check()?;
-            let mut st = cell.lock();
-            let m = st.mem[k as usize];
-            if !st.map.punchable(k) || m.writing > 0 || m.filling {
-                continue;
-            }
-            let (a, b) = st.map.chunk_range(k);
-            // A hole in L1 (never written) frees nothing; punched, it would
-            // only cost a copy of zeros from L2 at its next write, and the
-            // space it never took would come off the blob's reservation.
-            if !file.has_data(a, b - a)? {
-                continue;
-            }
-            // Out of L1 in the metadata first: after a crash between the
-            // two steps the chunk is read from L2, which has it.
-            st.map.l1.set(k, false);
-            if let Err(e) = self.meta.write_chunks(id, &st.map, None) {
-                st.map.l1.set(k, true);
-                return Err(e);
-            }
-            // Checked again for every chunk, after the chunk left L1 in the
-            // metadata: a rename or link since the candidate query may have
-            // put the blob under a pinned path without `upload_early`. One
-            // that commits before this check keeps the chunk in L1 (it is
-            // not punched yet). One that commits after it is followed by the
-            // pin thread, which then sees the blob not wholly in L1 and runs
-            // `ensure_l1`; that waits for this claim and brings the punched
-            // chunks back. Checked before the write, a rename committing in
-            // between would leave the pin thread looking at `in_l1` still
-            // set. A failed check counts as a refusal.
-            let allowed = self.meta.punch_allowed(id);
-            if !matches!(allowed, Ok(true)) {
-                debug!("tier: chunks of {id} may not be punched any more");
-                st.map.l1.set(k, true);
-                if let Err(e) = self.meta.write_chunks(id, &st.map, None) {
-                    // Memory never has more than the metadata: the chunk
-                    // counts as out of L1 (L2 has it) until a fill.
-                    st.map.l1.set(k, false);
-                    cell.set_holes(&st);
-                    return Err(e);
-                }
-                allowed?;
-                break;
-            }
-            cell.set_holes(&st);
-            if let Err(e) = file.punch_hole(a, b - a) {
-                if matches!(e, Error::Unsupported) {
-                    // Nothing was punched: the chunk is still in L1, and
-                    // no other chunk of this L1 can be punched either.
-                    st.map.l1.set(k, true);
-                    if self.meta.write_chunks(id, &st.map, None).is_err() {
-                        st.map.l1.set(k, false);
-                    }
-                    cell.set_holes(&st);
-                    warn!("tier: L1 cannot punch holes, the second eviction stage is off");
-                    self.punch_unsupported.store(true, Ordering::SeqCst);
+        let mut freed = false;
+        let run = || -> Result<()> {
+            for k in order {
+                if *free >= target || self.stopping() {
                     break;
                 }
-                // The chunk stays out of L1 (L2 has it); its space is lost
-                // until the blob leaves L1.
-                warn!("tier: punching chunk {k} of {id} failed: {e}");
-                continue;
+                claim.check()?;
+                let mut st = cell.lock();
+                let m = st.mem[k as usize];
+                if !st.map.punchable(k) || m.writing > 0 || m.filling {
+                    continue;
+                }
+                let (a, b) = st.map.chunk_range(k);
+                // A hole in L1 (never written) frees nothing; punched, it would
+                // only cost a copy of zeros from L2 at its next write, and the
+                // space it never took would come off the blob's reservation.
+                if !file.has_data(a, b - a)? {
+                    continue;
+                }
+                // Out of L1 in the metadata first: after a crash between the
+                // two steps the chunk is read from L2, which has it.
+                st.map.l1.set(k, false);
+                if let Err(e) = self.meta.write_chunks(id, &st.map, None) {
+                    st.map.l1.set(k, true);
+                    return Err(e);
+                }
+                // Checked again for every chunk, after the chunk left L1 in
+                // the metadata: a rename or link since the candidate query
+                // may have put the blob under a pinned path without
+                // `upload_early`. The check reads the policy and the early
+                // flag, which the retag after the rename or link writes, not
+                // the rename itself. A retag that commits before this check
+                // keeps the chunk in L1 (it is not punched yet). One that
+                // commits after it is followed by the pin thread, queued
+                // after the retag, which then sees the blob not wholly in L1
+                // and runs `ensure_l1`; that waits for this claim and brings
+                // the punched chunks back. Checked before the write, a retag
+                // committing in between would leave the pin thread looking
+                // at `in_l1` still set. A failed check counts as a refusal.
+                let allowed = self.meta.punch_allowed(id);
+                if !matches!(allowed, Ok(true)) {
+                    // An error is logged by the caller.
+                    if allowed.is_ok() {
+                        debug!("tier: chunks of {id} may not be punched any more");
+                    }
+                    st.map.l1.set(k, true);
+                    if let Err(e) = self.meta.write_chunks(id, &st.map, None) {
+                        // Memory never has more than the metadata: the chunk
+                        // counts as out of L1 (L2 has it) until a fill.
+                        st.map.l1.set(k, false);
+                        cell.set_holes(&st);
+                        return Err(e);
+                    }
+                    allowed?;
+                    break;
+                }
+                cell.set_holes(&st);
+                if let Err(e) = file.punch_hole(a, b - a) {
+                    if matches!(e, Error::Unsupported) {
+                        // Nothing was punched: the chunk is still in L1, and
+                        // no other chunk of this L1 can be punched either.
+                        st.map.l1.set(k, true);
+                        if self.meta.write_chunks(id, &st.map, None).is_err() {
+                            st.map.l1.set(k, false);
+                        }
+                        cell.set_holes(&st);
+                        warn!("tier: L1 cannot punch holes, the second eviction stage is off");
+                        self.punch_unsupported.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    // The chunk stays out of L1 (L2 has it); its space is lost
+                    // until the blob leaves L1.
+                    warn!("tier: punching chunk {k} of {id} failed: {e}");
+                    continue;
+                }
+                drop(st);
+                freed = true;
+                *punched += 1;
+                if let Some(m) = &self.metrics {
+                    m.chunk_punched(id);
+                }
+                *free = self.free_after(extra)?;
             }
-            drop(st);
-            freed.push((a, b));
-            n += 1;
-            if let Some(m) = &self.metrics {
-                m.chunk_punched(id);
-            }
-            *free = self.free_after(extra)?;
-        }
-        if !freed.is_empty() {
+            Ok(())
+        };
+        // Also after an error: the chunks punched before it are gone.
+        let r = run();
+        if freed {
             // The punched bytes come off what the blob's reservation counts
             // as outstanding (see `outstanding_reservations`).
             self.invalidate_outstanding();
         }
-        Ok(n)
+        r
     }
 
     // -- backpressure ----------------------------------------------------------

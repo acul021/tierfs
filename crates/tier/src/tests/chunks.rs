@@ -911,6 +911,31 @@ fn a_pin_that_commits_while_a_chunk_is_punched_ends_with_the_blob_in_l1() {
     }
 }
 
+#[test]
+fn an_error_after_a_punched_chunk_still_counts_it() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 4);
+    let w = early_file(&e, &data);
+    e.tier.upload_pass().unwrap();
+    e.meta.punch_checks.store(0, Ordering::SeqCst);
+    // After the check of the first chunk (check 1 is the one before the
+    // loop), the chunk writes fail: the second chunk does not leave L1.
+    let meta = Arc::clone(&e.meta);
+    *lock(&e.meta.after_punch_allowed) = Some((
+        2,
+        Box::new(move || meta.fail_write_chunks.store(true, Ordering::SeqCst)),
+    ));
+    let gen = lock(&e.tier.outstanding).gen;
+    // The pass goes on after the error and counts the punched chunk.
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).unwrap(), 1);
+    e.meta.fail_write_chunks.store(false, Ordering::SeqCst);
+    assert_eq!(e.l1.punched(E), C);
+    assert_eq!(bits(&e.meta.map(E).l1), [false, true, true, true]);
+    // The punched bytes came off the outstanding reservations.
+    assert!(lock(&e.tier.outstanding).gen > gen);
+    drop(w);
+}
+
 /// A clean tiered `upload_early` file with its first three chunks punched
 /// and no open handle.
 fn punched_tiered_file(e: &Env, data: &[u8]) {
