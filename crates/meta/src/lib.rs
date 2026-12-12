@@ -19,8 +19,10 @@
 //!   table, so the frequent updates of the bits do not rewrite the digests.
 //!   The layer flags `in_l1`, `in_l2` and `dirty`, and the helper columns
 //!   `l1_part` (some but not all chunks in L1), `punchable` (bytes of
-//!   chunks that may be punched out of L1), `l1_size` (bytes of the chunks
-//!   in L1) and `dirty_chunks` (number of dirty chunks), are derived from
+//!   chunks that may be punched out of L1), `l1_size` (bytes the L1 file
+//!   holds: the chunks with the `l1` bit and the dirty ones, see
+//!   `ChunkMap::l1_bytes`) and `dirty_chunks` (number of dirty chunks), are
+//!   derived from
 //!   the bitmaps
 //!   whenever they change, so the queries stay plain column filters.
 //!
@@ -659,8 +661,11 @@ fn store_map(c: &Connection, id: BlobId, map: &ChunkMap) -> R<usize> {
 /// that must be on disk before the stores act on it (see the module docs
 /// on durability). Chunks that only one of the maps has do not count
 /// otherwise: new chunks of a growth are holes nobody has read from L2.
+/// A change of the geometry counts as durable: its chunk indices do not
+/// compare.
 fn durable_change(old: &ChunkMap, new: &ChunkMap) -> bool {
-    new.size < old.size
+    old.geometry != new.geometry
+        || new.size < old.size
         || (0..old.count().min(new.count())).any(|i| {
             old.dirty.get(i) != new.dirty.get(i)
                 || (old.l1.get(i) && !new.l1.get(i))

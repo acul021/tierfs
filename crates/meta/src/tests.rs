@@ -1760,3 +1760,17 @@ fn setattr_with_a_size_makes_the_metadata_durable() {
     m.make_durable().unwrap();
     assert_eq!(m.wal_syncs.load(Ordering::SeqCst), base + 1);
 }
+
+#[test]
+fn a_change_of_the_chunk_geometry_is_durable() {
+    let g4 = tierfs_core::Geometry::DEFAULT;
+    let g8 = tierfs_core::Geometry {
+        size: 2 * g4.size,
+        offset: 0,
+    };
+    let old = ChunkMap::uniform(4 * MB4, g4, true, true, false);
+    let same = ChunkMap::uniform(4 * MB4, g4, true, true, false);
+    let new = ChunkMap::uniform(4 * MB4, g8, true, true, false);
+    assert!(!durable_change(&old, &same));
+    assert!(durable_change(&old, &new));
+}

@@ -411,8 +411,9 @@ pub trait MetaStore: Send + Sync {
         Err(Error::Unsupported)
     }
     /// Recomputes the policy of `ino` and everything below it with
-    /// `resolver` (an inode is Pinned if any of its paths is) and updates the
-    /// pinned_refs of the affected blobs. It also recomputes whether each
+    /// `resolver` (an inode is Pinned if any of its paths is). The
+    /// `pinned_refs` of a blob are computed from the policies of its
+    /// inodes, so they follow. It also recomputes whether each
     /// inode uploads early: some path of it is under `upload_early`
     /// (`PolicyResolver::upload_early_for`), and none is pinned without
     /// it.
@@ -442,8 +443,11 @@ pub trait MetaStore: Send + Sync {
     /// whose uploaded chunks were punched counts), in L2, not dirty; least
     /// recently accessed first.
     fn eviction_candidates(&self, limit: usize) -> Result<Vec<BlobState>>;
-    /// Bytes of blobs in L1: the whole size of a blob in L1, the bytes of
-    /// the chunks still in L1 of a blob with punched chunks.
+    /// Bytes of blobs in L1: the whole size of a blob in L1, and for a blob
+    /// with punched chunks the bytes its L1 file still holds, which are the
+    /// chunks with the `l1` bit and the dirty ones
+    /// ([`ChunkMap::l1_bytes`]). A blob with no `l1` bit at all does not
+    /// count.
     fn l1_bytes(&self) -> Result<u64>;
 
     // -- chunks --
