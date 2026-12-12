@@ -1888,3 +1888,40 @@ fn an_in_place_chunk_upload_waits_for_a_read_of_the_l2_file() {
     assert!(!e.meta.map(E).dirty.get(0));
     assert_eq!(&e.l2.get(E).expect("l2")[..3], b"NEW");
 }
+
+/// A write that brings a punched chunk back and dirties it between the
+/// eviction's snapshot of the `l1` bits and its flip: the undo marks the
+/// dirty chunk in L1 again, so the next upload finds and cleans it.
+#[test]
+fn eviction_undo_keeps_a_chunk_written_in_the_window_in_l1() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 9);
+    punched_tiered_file(&e, &data);
+    assert_eq!(bits(&e.meta.map(E).l1), vec![false, false, false, true]);
+    let w: Arc<Mutex<Option<Handle>>> = Arc::new(Mutex::new(None));
+    let w2 = Arc::clone(&w);
+    let done = Arc::new(AtomicBool::new(false));
+    let done2 = Arc::clone(&done);
+    set_layers_hook(&e, move |tier, _id, u, phase| {
+        if phase == Phase::Before && u.in_l1 == Some(false) && !done2.swap(true, Ordering::SeqCst) {
+            let h = tier.open_ino(EINO, true).expect("open w");
+            h.write_at(b"NEWDATA", 10).expect("write");
+            *lock(&w2) = Some(h);
+        }
+        Ok(())
+    });
+    e.tier.punch_unsupported.store(true, Ordering::SeqCst);
+    assert_eq!(e.tier.evict_to(u64::MAX, u64::MAX, 0).expect("evict"), 0);
+    *lock(&e.meta.on_update_layers) = None;
+    assert!(done.load(Ordering::SeqCst), "the write ran in the window");
+    let map = e.meta.map(E);
+    assert_eq!(bits(&map.l1), vec![true, false, false, true]);
+    assert!(map.dirty.get(0));
+    drop(lock(&w).take());
+    e.tier.upload_pass().expect("upload");
+    let map = e.meta.map(E);
+    assert!(!map.dirty.any(), "chunk 0 uploaded");
+    let mut want = data.clone();
+    want[10..17].copy_from_slice(b"NEWDATA");
+    assert_eq!(e.l2.get(E).as_deref(), Some(&want[..]));
+}

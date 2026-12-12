@@ -437,7 +437,8 @@ const ACCESS_INTERVAL: Duration = Duration::from_secs(1);
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Repair {
     /// Chunks whose `l1` bit is set again, applied first: the chunks that
-    /// were in L1 before an eviction. Never a whole-blob `in_l1 = true`,
+    /// were in L1 before an eviction (dirty chunks get theirs as well, see
+    /// `ChunkMap::restore_l1`). Never a whole-blob `in_l1 = true`,
     /// which would also mark chunks in L1 that were punched before.
     l1: Option<Bits>,
     /// Whole-blob flags, applied after `l1`.
@@ -3868,8 +3869,10 @@ impl Tier {
         if !map.l1.any() || !st.in_l2 || st.dirty || st.is_pinned() {
             return Ok(false);
         }
-        // The undo brings back exactly the chunks that are in L1 now: the
-        // punched ones stay out (their L1 file has a hole there).
+        // The undo brings back the chunks that are in L1 now, and those
+        // dirty at the time of the undo (a write may bring a punched chunk
+        // back in the window): the other punched ones stay out (their L1
+        // file has a hole there).
         let back = Repair::l1_back(map.l1.clone());
         if let Err(e) = self.apply_layers(
             id,

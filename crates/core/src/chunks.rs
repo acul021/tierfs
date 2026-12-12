@@ -332,12 +332,14 @@ impl ChunkMap {
     }
 
     /// Sets the `l1` bit of every chunk whose bit is set in `l1` (the bits
-    /// of an earlier state; bits past the current chunks are ignored).
-    /// Undoes a whole-blob eviction without marking chunks in L1 that were
-    /// punched before it.
+    /// of an earlier state; bits past the current chunks are ignored), and
+    /// of every dirty chunk. Undoes a whole-blob eviction without marking
+    /// chunks in L1 that were punched before it. A dirty chunk is in L1
+    /// even if `l1` lacks it: a write may have brought a punched chunk back
+    /// and written it between the snapshot of `l1` and the eviction's flip.
     pub fn restore_l1(&mut self, l1: &Bits) {
-        for i in 0..self.count().min(l1.len()) {
-            if l1.get(i) {
+        for i in 0..self.count() {
+            if (i < l1.len() && l1.get(i)) || self.dirty.get(i) {
                 self.l1.set(i, true);
             }
         }
@@ -546,6 +548,19 @@ mod tests {
         let mut short = ChunkMap::uniform(M, Geometry::DEFAULT, false, true, false);
         short.restore_l1(&Bits::new(3, true));
         assert!(short.l1.all() && short.l1.len() == 1);
+    }
+
+    #[test]
+    fn restore_l1_also_marks_dirty_chunks_in_l1() {
+        let mut m = ChunkMap::uniform(3 * M, Geometry::DEFAULT, true, true, false);
+        m.l1.set(0, false);
+        let saved = m.l1.clone();
+        // A write brought chunk 0 back and dirtied it, then the flip.
+        m.l1.set(0, true);
+        m.dirty.set(0, true);
+        m.l1.fill(false);
+        m.restore_l1(&saved);
+        assert!(m.l1.get(0) && m.l1.get(1) && m.l1.get(2));
     }
 
     #[test]

@@ -468,7 +468,8 @@ pub trait MetaStore: Send + Sync {
         self.update_layers(id, map.layers())
     }
     /// Sets the `l1` bit of the chunks of blob `id` whose bit is set in
-    /// `l1` ([`ChunkMap::restore_l1`]) and derives the flags, in one
+    /// `l1`, and of its dirty chunks ([`ChunkMap::restore_l1`]), and
+    /// derives the flags, in one
     /// transaction: the undo of a whole-blob eviction, which must not mark
     /// chunks in L1 that were punched before it. The default reads the bits
     /// and writes them back with `write_chunks`.
