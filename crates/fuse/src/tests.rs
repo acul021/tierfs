@@ -1560,3 +1560,55 @@ fn create_on_an_early_path_retries_the_early_flag_or_fails_cleanly() {
     fs.op_mknod(ROOT_INO, n("c"), libc::S_IFREG | 0o644, 0, 0, 0)
         .unwrap();
 }
+
+/// Log records of all tests of this crate, from `capture_logs` on.
+static LOGS: std::sync::Mutex<Vec<(log::Level, String)>> = std::sync::Mutex::new(Vec::new());
+
+struct Capture;
+
+impl log::Log for Capture {
+    fn enabled(&self, m: &log::Metadata<'_>) -> bool {
+        m.level() <= log::Level::Warn
+    }
+    fn log(&self, r: &log::Record<'_>) {
+        if self.enabled(r.metadata()) {
+            LOGS.lock().unwrap().push((r.level(), r.args().to_string()));
+        }
+    }
+    fn flush(&self) {}
+}
+
+/// Sends the warnings and errors of every test to `LOGS`.
+fn capture_logs() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        log::set_logger(&Capture).expect("no other logger");
+        log::set_max_level(log::LevelFilter::Warn);
+    });
+}
+
+#[test]
+fn a_failed_cleanup_of_a_failed_create_is_logged_as_an_error_with_the_path() {
+    capture_logs();
+    let meta = Arc::new(MemMeta::new(Policy::Tiered));
+    let l1 = Arc::new(MemStore::default());
+    let tier = Arc::new(FakeTier::new(meta.clone(), l1.clone()));
+    let fs = TierFs::new(meta.clone(), tier.clone(), Arc::new(EarlyPrefixes));
+    let dir = fs
+        .op_mkdir(ROOT_INO, n("early"), 0o755, 0, 0, 0)
+        .unwrap()
+        .ino;
+    meta.fail_retags.store(100, Ordering::SeqCst);
+    meta.fail_unlinks.store(1, Ordering::SeqCst);
+    let name = "left-behind-by-a-failed-create";
+    assert!(fs
+        .op_mknod(dir, n(name), libc::S_IFREG | 0o644, 0, 0, 0)
+        .is_err());
+    meta.fail_retags.store(0, Ordering::SeqCst);
+    let logs = LOGS.lock().unwrap();
+    assert!(
+        logs.iter()
+            .any(|(l, m)| *l == log::Level::Error && m.contains(&format!("/early/{name}"))),
+        "{logs:?}"
+    );
+}

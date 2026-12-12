@@ -187,6 +187,8 @@ pub struct MemMeta {
     pub fail_retags: std::sync::atomic::AtomicU32,
     /// Inodes that `retag` marked for early upload.
     pub early: Mutex<std::collections::HashSet<Ino>>,
+    /// Test hook: the next this many `unlink` calls fail with `Error::Other`.
+    pub fail_unlinks: std::sync::atomic::AtomicU32,
 }
 
 impl MemMeta {
@@ -213,6 +215,7 @@ impl MemMeta {
             fail_rename_to: Mutex::new(None),
             fail_retags: std::sync::atomic::AtomicU32::new(0),
             early: Mutex::new(std::collections::HashSet::new()),
+            fail_unlinks: std::sync::atomic::AtomicU32::new(0),
             s: Mutex::new(State {
                 nodes,
                 dentries: BTreeMap::new(),
@@ -441,6 +444,17 @@ impl MetaStore for MemMeta {
     }
 
     fn unlink(&self, parent: Ino, name: &OsStr) -> Result<Released> {
+        if self
+            .fail_unlinks
+            .try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |n| n.checked_sub(1),
+            )
+            .is_ok()
+        {
+            return Err(Error::Other("injected unlink failure".into()));
+        }
         let mut s = self.s.lock().unwrap();
         let ino = s.get(parent, name)?;
         if s.node(ino)?.kind == FileKind::Dir {

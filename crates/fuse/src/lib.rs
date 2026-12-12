@@ -967,7 +967,13 @@ impl<E: Engine> TierFs<E> {
                     warn!("marking inode {} for early upload failed: {e}", attr.ino);
                     match self.meta.unlink(parent, name) {
                         Ok(rel) => self.release_orphans(rel.orphaned),
-                        Err(e2) => warn!("removing the new file {path:?} failed: {e2}"),
+                        // The file stays without the early flag until the
+                        // next startup retags it: tell the operator.
+                        Err(e2) => error!(
+                            "removing the new file {} after its failed create failed: {e2}; \
+                             remove it by hand or restart to retag it",
+                            path.display()
+                        ),
                     }
                     return Err(e);
                 }

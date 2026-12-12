@@ -2111,7 +2111,10 @@ fn upload_undo_failing_until_shutdown_is_repaired() {
     // The reload of the cell after the flip failed as well, so the cell
     // kept its dirty bits as unsaved, and the pass wrote them back: the
     // metadata is dirty again although the undo is still pending.
-    assert!(e.meta.state(A).dirty, "the unsaved cell made the blob dirty");
+    assert!(
+        e.meta.state(A).dirty,
+        "the unsaved cell made the blob dirty"
+    );
     assert_eq!(lock(&e.tier.repair).get(&A), Some(&DIRTY_AGAIN.into()));
     e.tier.stop.store(false, Ordering::SeqCst);
 
