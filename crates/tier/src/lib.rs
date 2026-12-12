@@ -3688,13 +3688,7 @@ impl Tier {
     fn apply_repair(&self, id: BlobId, fix: &Repair) -> Result<()> {
         if let Some(l1) = &fix.l1 {
             let r = self.meta.restore_l1(id, l1);
-            self.cells_gen.fetch_add(1, Ordering::SeqCst);
-            if let Some(cell) = lock(&self.chunks).get(&id).cloned() {
-                match self.refresh_cell(&cell) {
-                    Ok(()) | Err(Error::NotFound) => {}
-                    Err(e) => warn!("tier: reloading the chunk state of {id} failed: {e}"),
-                }
-            }
+            self.reload_after_change(id);
             r?;
         }
         if fix.update != LayerUpdate::default() {

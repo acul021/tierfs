@@ -102,7 +102,8 @@ pub(crate) struct ChunkCell {
     /// so the chunks of one blob are uploaded by one worker at a time.
     uploading: AtomicBool,
     /// A persist of the bits failed while memory had the truth (the end of
-    /// a write, a failed upload, a reload that kept chunks dirty): the
+    /// a write, a failed upload, a reload that kept chunks dirty), or the
+    /// reload after a whole-blob change failed (`reload_after_change`): the
     /// metadata may lack dirty bits or the size that memory has. Changed
     /// under `st`. While set, the next persist writes the whole map, a
     /// reload merges the dirty bits and the size of memory into what it
@@ -573,15 +574,28 @@ impl Tier {
     /// cell lock, so the reload loses nothing.
     pub(crate) fn apply_layers(&self, id: BlobId, update: LayerUpdate) -> Result<()> {
         let r = self.meta.update_layers(id, update);
+        self.reload_after_change(id);
+        r
+    }
+
+    /// Reloads the cell of `id`, if it has one, after a whole-blob change
+    /// of the metadata. If the reload fails, memory may be more dirty than
+    /// the metadata (a flip to clean): the cell is flagged `unsaved`, so the
+    /// next persist writes the dirty bits of memory back and eviction skips
+    /// the blob until then. Otherwise a write into such a chunk would find
+    /// it dirty in memory and persist nothing.
+    pub(crate) fn reload_after_change(&self, id: BlobId) {
         self.cells_gen.fetch_add(1, Ordering::SeqCst);
         let cell = lock(&self.chunks).get(&id).cloned();
         if let Some(cell) = cell {
             match self.refresh_cell(&cell) {
                 Ok(()) | Err(Error::NotFound) => {}
-                Err(e) => warn!("tier: reloading the chunk state of {id} failed: {e}"),
+                Err(e) => {
+                    warn!("tier: reloading the chunk state of {id} failed: {e}");
+                    cell.unsaved.store(true, Ordering::SeqCst);
+                }
             }
         }
-        r
     }
 
     /// The L1 file `file` of blob `id` wrapped with the blob's chunk state.

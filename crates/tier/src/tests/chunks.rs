@@ -1782,3 +1782,36 @@ fn sync_makes_the_metadata_durable_and_saves_unsaved_bits() {
     assert_eq!(e.meta.map(E).size, 2 * C + 4);
     assert_eq!(e.meta.durable.load(Ordering::SeqCst), before + 2);
 }
+
+#[test]
+fn a_failed_reload_after_a_flip_to_clean_leaves_the_cell_unsaved() {
+    let e = env();
+    let w = early_file(&e, &pattern(CU + 5, 11));
+    {
+        let meta = Arc::clone(&e.meta);
+        *lock(&e.meta.on_update_layers) = Some(Arc::new(move |_, _, phase| {
+            if phase == Phase::After {
+                meta.fail_blob.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        }));
+    }
+    // A whole-blob flip to clean whose reload of the cell fails: memory
+    // keeps the chunks dirty.
+    e.tier
+        .apply_layers(
+            E,
+            LayerUpdate {
+                in_l2: Some(true),
+                dirty: Some(false),
+                ..Default::default()
+            },
+        )
+        .expect("update");
+    *lock(&e.meta.on_update_layers) = None;
+    e.meta.fail_blob.store(false, Ordering::SeqCst);
+    assert!(!e.meta.map(E).dirty.any());
+    // A write into chunk 0 must reach the metadata as dirty.
+    w.write_at(b"x", 3).expect("write");
+    assert!(e.meta.map(E).dirty.get(0), "the write left chunk 0 clean");
+}
