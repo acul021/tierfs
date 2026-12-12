@@ -1675,23 +1675,39 @@ impl Tier {
     /// a blob whose claim is held (the evictor). Returns the number of
     /// blobs that are clean after it.
     pub(crate) fn sync_pending(&self, reason: SyncReason, wait: bool) -> usize {
-        let mut clean = 0;
-        for cell in self.sync_cells() {
-            let claim = if wait {
-                Some(self.claim_wait(cell.id))
+        self.sync_pending_with(reason, |id| {
+            if wait {
+                Some(self.claim_wait(id))
             } else {
-                self.try_claim(cell.id)
-            };
-            let Some(claim) = claim else {
+                self.try_claim(id)
+            }
+        })
+        .0
+    }
+
+    /// `sync_pending` with the claim of each blob from `claim`, which
+    /// skips the blob with `None`. Returns the number of blobs that are
+    /// clean after it and the number of chunks it made clean.
+    pub(crate) fn sync_pending_with<'a>(
+        &'a self,
+        reason: SyncReason,
+        mut claim: impl FnMut(BlobId) -> Option<Claim<'a>>,
+    ) -> (usize, u64) {
+        let (mut clean, mut chunks) = (0, 0);
+        for cell in self.sync_cells() {
+            let Some(claim) = claim(cell.id) else {
                 continue;
             };
             match self.sync_blob(&claim, &cell, reason) {
-                Ok(n) => clean += usize::from(n > 0 && !cell.lock().map.is_dirty()),
+                Ok(n) => {
+                    chunks += n;
+                    clean += usize::from(n > 0 && !cell.lock().map.is_dirty());
+                }
                 Err(Error::NotFound) => {}
                 Err(e) => warn!("tier: sync point of {} failed: {e}", cell.id),
             }
         }
-        clean
+        (clean, chunks)
     }
 
     /// A sync point of blob `id` for an application's `fsync`, if uploads

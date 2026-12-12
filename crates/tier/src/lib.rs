@@ -463,9 +463,11 @@
 //! the evictor and the upload workers only try it. No sync point runs
 //! under `reserving`: the eviction of `make_room` and `reserve` takes only
 //! what is clean and wakes the evictor, and a write-side caller that
-//! fails for space runs the sync points holding nothing and tries once
-//! more (`with_synced_room`). A truncation's hold comes before the state lock (or is
-//! taken under it without waiting for another hold); a fill holds no
+//! fails for space runs the sync points holding nothing (at most a
+//! truncation's hold), waiting for each blob's claim up to
+//! `write_wait_timeout`, and tries again (`with_synced_room`). A
+//! truncation's hold comes before the state lock (or is taken under it
+//! without waiting for another hold); a fill holds no
 //! state lock and waits for no claim while it runs, and a fill under a
 //! claim waits for no hold.
 //!
@@ -1938,7 +1940,8 @@ impl Tier {
     /// and fails with `Error::NoSpace` if the blob still does not fit.
     ///
     /// If L1 lacks the room because uploaded chunks wait for a sync point,
-    /// it runs those sync points (holding nothing) and tries once more
+    /// it runs those sync points (holding nothing), waiting for a blob's
+    /// claim if another thread holds it, and tries again
     /// (`with_synced_room`).
     pub fn ensure_l1(&self, id: BlobId) -> Result<()> {
         self.with_synced_room(|| self.ensure_l1_once(id))
@@ -2960,6 +2963,32 @@ impl Tier {
         self.new_claim(&mut busy, id)
     }
 
+    /// The claim of `id` for a sync point of `with_synced_room`: waits for
+    /// the holder until `deadline`, but not for a fetch (a fetch that no
+    /// thread runs yet may need a fetch worker, and a fetched blob has no
+    /// uploads that wait for a sync point). `None` if it gave up, on
+    /// shutdown too. `waited` tells whether the claim was held.
+    fn claim_until(&self, id: BlobId, deadline: Instant, waited: &mut bool) -> Option<Claim<'_>> {
+        let mut busy = lock(&self.busy);
+        loop {
+            match busy.get(&id) {
+                None => return Some(self.new_claim(&mut busy, id)),
+                Some(e) if e.fetch.is_some() || e.starting => return None,
+                Some(_) => {}
+            }
+            *waited = true;
+            let now = Instant::now();
+            if self.stopping() || now >= deadline {
+                return None;
+            }
+            busy = self
+                .busy_cv
+                .wait_timeout(busy, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
     /// Like `claim_wait`, but asks every holder met on the way to give up.
     /// A fetch that no thread runs is discarded right here, since nobody
     /// else would notice the cancel flag.
@@ -3178,18 +3207,41 @@ impl Tier {
 
     /// Runs `f`, a space check under `reserving` and what it guards. If it
     /// fails with `Error::NoSpace` while uploaded chunks wait for a sync
-    /// point, runs those sync points here, holding nothing, and runs `f`
-    /// once more: its eviction pass can then evict and punch the chunks
-    /// that became clean. So a write that needs a fetch, a fill or a copy
-    /// on write does not fail for space that only a sync point frees.
+    /// point, runs those sync points here and runs `f` once more: its
+    /// eviction pass can then evict and punch the chunks that became
+    /// clean. So a write that needs a fetch, a fill or a copy on write does
+    /// not fail for space that only a sync point frees.
+    ///
+    /// The sync points wait for the claim of their blob (`claim_until`):
+    /// another thread's sync point or upload of the blob may hold it and
+    /// make its chunks clean a moment later. The caller holds no state
+    /// lock and no claim, at most a truncation's resize hold, and no claim
+    /// holder waits for a resize hold (DESIGN.md, "Locks and waits"). It
+    /// repeats while a round made a chunk clean or waited for a claim and
+    /// sync work is left, until `write_wait_timeout`; a round that did
+    /// neither ends it, so it never spins.
     fn with_synced_room<T>(&self, f: impl Fn() -> Result<T>) -> Result<T> {
-        match f() {
-            Err(Error::NoSpace) if self.has_sync_work() => {
-                debug!("tier: L1 lacks room, running the pending sync points first");
-                self.sync_pending(tierfs_metrics::SyncReason::Evict, false);
-                f()
+        let mut deadline = None;
+        loop {
+            match f() {
+                Err(Error::NoSpace) if self.has_sync_work() => {
+                    let deadline = *deadline
+                        .get_or_insert_with(|| Instant::now() + self.cfg.write_wait_timeout);
+                    if Instant::now() >= deadline || self.stopping() {
+                        return Err(Error::NoSpace);
+                    }
+                    debug!("tier: L1 lacks room, running the pending sync points first");
+                    let mut waited = false;
+                    let (_, chunks) = self
+                        .sync_pending_with(tierfs_metrics::SyncReason::Evict, |id| {
+                            self.claim_until(id, deadline, &mut waited)
+                        });
+                    if chunks == 0 && !waited {
+                        return Err(Error::NoSpace);
+                    }
+                }
+                r => return r,
             }
-            r => r,
         }
     }
 

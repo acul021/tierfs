@@ -380,6 +380,56 @@ fn make_room_runs_no_sync_point_and_a_write_side_retry_does() {
     drop(w);
 }
 
+/// A write-side caller that fails for space while another thread's sync
+/// point holds the claim of the blob whose chunks it needs waits for that
+/// claim instead of failing with `NoSpace` at once, and gets the room once
+/// the other sync point made the chunks clean.
+#[test]
+fn a_write_side_retry_waits_for_another_threads_sync_point() {
+    let (e, m) = sparse_env(cfg(), 4 * C);
+    let data = pattern(3 * CU + 100, 20);
+    let w = early_empty(&e, E, EINO);
+    w.write_at(&data, 0).expect("write");
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(dirty(&e, E), vec![true; 4]);
+    // The fsync's sync point stops at its L2 step until released.
+    let (at_l2_tx, at_l2_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let gate = Mutex::new((Some(at_l2_tx), Some(go_rx)));
+    let hook: SyncHook = Arc::new(move |_: BlobId, step: SyncStep| {
+        if step == SyncStep::L2 {
+            let mut g = lock(&gate);
+            if let (Some(tx), Some(rx)) = (g.0.take(), g.1.take()) {
+                drop(g);
+                tx.send(()).expect("send");
+                rx.recv().expect("released");
+            }
+        }
+        Ok(())
+    });
+    *lock(&e.tier.sync_hook) = Some(hook);
+    std::thread::scope(|s| {
+        let fsync = s.spawn(|| e.tier.sync_point(E, SyncReason::Fsync));
+        at_l2_rx.recv().expect("sync point at L2");
+        let release = s.spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            go_tx.send(()).expect("release");
+        });
+        e.tier
+            .with_synced_room(|| {
+                let _serial = e.tier.lock_reserving();
+                e.tier.make_room(2 * C)
+            })
+            .expect("room after the other sync point");
+        release.join().expect("release thread");
+        fsync.join().expect("fsync thread").expect("fsync");
+    });
+    assert_eq!(syncs(&m, SyncReason::Fsync), 1);
+    assert_eq!(dirty(&e, E), vec![false; 4]);
+    assert!(e.l1.punched(E) > 0);
+    drop(w);
+}
+
 /// A write that waits for space while the uploaded chunks of a file with
 /// a writer wait for a sync point: the evictor runs the sync point in its
 /// own pass, outside `reserving`, punches the chunks, and the write goes

@@ -429,7 +429,8 @@ Sync points run on demand, not on a timer:
   and the evictor counts the bytes the waiting writes need, so its next
   pass runs the sync points and punches the chunks. A fetch, a fill or a
   copy on write for a write that fails for space while sync points wait
-  runs them itself, holding no lock, and checks once more;
+  runs them itself, holding no lock, waits for the claim of a blob that
+  another thread syncs or uploads, and checks again;
 - on shutdown;
 - as a bound: once the uploads of a blob since its last sync point wrote
   `sync_max_bytes` (default 1 GiB) or the first of them is `sync_max_age`
@@ -886,8 +887,16 @@ The waits, with what the waiting thread holds:
   eviction inside `make_room` or `reserve` runs none, so no admission or
   reservation waits under `reserving` for a sync of L2. A fetch, a fill
   or a copy on write for a write that failed for space runs the sync
-  points after it let go of `reserving` (`with_synced_room`), holding
-  nothing (at most a truncation's resize hold, above the claims).
+  points after it let go of `reserving` (`with_synced_room`). It holds
+  no state lock and no claim then, at most a truncation's resize hold,
+  which is above the claims, and no claim holder waits for a resize
+  hold. So it waits for the claim of each blob with sync work: another
+  thread's sync point or upload of the blob may hold it and make the
+  chunks clean a moment later. It does not wait for the claim of a fetch
+  (a fetch that no thread runs yet may need a fetch worker). It repeats
+  the sync points and the space check while a round made a chunk clean
+  or waited for a claim, up to `write_wait_timeout`, and fails with
+  `ENOSPC` after a round that did neither.
 - A fetch's runner and its readers wait for chunks that another of them
   copies, and the end of a fetch waits for the readers inside it; they
   hold no lock while they copy. `ensure_l1` waits for a fetch it joined.
