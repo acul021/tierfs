@@ -936,16 +936,30 @@ pub struct SqliteMeta {
     version: i64,
     /// The WAL file of a file-backed database, for `make_durable`.
     wal: Option<PathBuf>,
-    /// A commit with `synchronous = NORMAL` happened since the last durable
-    /// commit or WAL sync: what a power failure may lose. Changed under the
-    /// connection lock.
+    /// A commit with `synchronous = NORMAL` was attempted, or a commit
+    /// failed, since the last successful durable commit or WAL sync: what a
+    /// power failure may lose. Set before the commit, cleared only after a
+    /// durable commit or WAL sync succeeded. Changed under the connection
+    /// lock.
     undurable: AtomicBool,
+    /// `make_durable` synced the directory of the database since it was
+    /// opened. SQLite creates the WAL file on the first write after the
+    /// open; its directory entry is durable only after a sync of the
+    /// directory. Changed under the connection lock.
+    wal_dir_synced: AtomicBool,
     /// Commits made with `synchronous = FULL` (tests only).
     #[cfg(test)]
     durable_commits: std::sync::atomic::AtomicU64,
     /// WAL syncs by `make_durable` (tests only).
     #[cfg(test)]
     wal_syncs: std::sync::atomic::AtomicU64,
+    /// Syncs of the database directory by `make_durable` (tests only).
+    #[cfg(test)]
+    dir_syncs: std::sync::atomic::AtomicU64,
+    /// Every commit fails (after its changes, which are rolled back) while
+    /// set (tests only).
+    #[cfg(test)]
+    fail_commits: AtomicBool,
 }
 
 impl SqliteMeta {
@@ -994,10 +1008,15 @@ impl SqliteMeta {
             version,
             wal: None,
             undurable: AtomicBool::new(false),
+            wal_dir_synced: AtomicBool::new(false),
             #[cfg(test)]
             durable_commits: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             wal_syncs: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            dir_syncs: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            fail_commits: AtomicBool::new(false),
         })
     }
 
@@ -1019,10 +1038,15 @@ impl SqliteMeta {
             wal,
             // The setup's commit, and whatever an earlier run left.
             undurable: AtomicBool::new(true),
+            wal_dir_synced: AtomicBool::new(false),
             #[cfg(test)]
             durable_commits: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             wal_syncs: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            dir_syncs: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            fail_commits: AtomicBool::new(false),
         })
     }
 
@@ -1130,6 +1154,9 @@ impl SqliteMeta {
             c.execute_batch("PRAGMA synchronous = FULL")
                 .map_err(Fail::from)?;
         }
+        if !full {
+            self.undurable.store(true, Ordering::SeqCst);
+        }
         let r = (|| {
             let tx = c
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1138,9 +1165,11 @@ impl SqliteMeta {
                 return Err(Error::NotFound);
             }
             let v = extra(&tx, &map)?;
-            tx.commit().map_err(Fail::from)?;
+            self.commit(tx)?;
             // A durable commit syncs the WAL with every frame before it.
-            self.undurable.store(!full, Ordering::SeqCst);
+            if full {
+                self.undurable.store(false, Ordering::SeqCst);
+            }
             #[cfg(test)]
             if full {
                 let sync: i64 = c
@@ -1151,6 +1180,10 @@ impl SqliteMeta {
             }
             Ok(v)
         })();
+        if r.is_err() {
+            // It may have committed, or committed a part of the WAL.
+            self.undurable.store(true, Ordering::SeqCst);
+        }
         if full {
             // The commit is done either way; a connection left at FULL is
             // only slower.
@@ -1159,15 +1192,27 @@ impl SqliteMeta {
         r
     }
 
+    /// Commits `tx`. Tests can make it fail (`fail_commits`).
+    fn commit(&self, tx: rusqlite::Transaction<'_>) -> Result<()> {
+        #[cfg(test)]
+        if self.fail_commits.load(Ordering::SeqCst) {
+            drop(tx);
+            return Err(Error::Other("injected commit failure".into()));
+        }
+        tx.commit().map_err(Fail::from)?;
+        Ok(())
+    }
+
     /// Runs `f` in an immediate write transaction and commits if it succeeds.
     fn write<T>(&self, f: impl FnOnce(&Connection) -> R<T>) -> Result<T> {
         let mut c = self.conn()?;
+        // Before the commit: a failed one may have committed too.
+        self.undurable.store(true, Ordering::SeqCst);
         let tx = c
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(Fail::from)?;
         let v = f(&tx)?;
-        tx.commit().map_err(Fail::from)?;
-        self.undurable.store(true, Ordering::SeqCst);
+        self.commit(tx)?;
         Ok(v)
     }
 
@@ -1181,9 +1226,9 @@ impl SqliteMeta {
         if pending.is_empty() {
             return Ok(());
         }
-        let r = write_access_times(c, &pending);
-        // Even a failed one may have committed.
+        // Before the commit: even a failed one may have committed.
         self.undurable.store(true, Ordering::SeqCst);
+        let r = write_access_times(c, &pending);
         if let Err(e) = r {
             // Keep the times for the next attempt, merged with newer ones.
             let mut log = self.access_log()?;
@@ -1925,13 +1970,31 @@ impl MetaStore for SqliteMeta {
             // The WAL holds every commit since the last checkpoint, and a
             // checkpoint syncs the database file. A missing WAL has nothing
             // to sync.
-            match std::fs::File::open(wal) {
-                Ok(f) => f.sync_data().map_err(Error::Io)?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            let exists = match std::fs::File::open(wal) {
+                Ok(f) => {
+                    f.sync_data().map_err(Error::Io)?;
+                    true
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
                 Err(e) => return Err(Error::Io(e)),
-            }
+            };
             #[cfg(test)]
             self.wal_syncs.fetch_add(1, Ordering::SeqCst);
+            // The WAL file was created after the open: its directory entry
+            // needs a sync of the directory, once. SQLite keeps the file
+            // until the last connection closes.
+            if exists && !self.wal_dir_synced.load(Ordering::SeqCst) {
+                let dir = match wal.parent() {
+                    Some(d) if !d.as_os_str().is_empty() => d,
+                    _ => Path::new("."),
+                };
+                std::fs::File::open(dir)
+                    .and_then(|d| d.sync_all())
+                    .map_err(Error::Io)?;
+                self.wal_dir_synced.store(true, Ordering::SeqCst);
+                #[cfg(test)]
+                self.dir_syncs.fetch_add(1, Ordering::SeqCst);
+            }
         }
         self.undurable.store(false, Ordering::SeqCst);
         drop(c);

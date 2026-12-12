@@ -1652,3 +1652,55 @@ fn make_durable_syncs_the_wal_only_after_cheap_commits() {
     m.make_durable().unwrap();
     assert_eq!(syncs(), 4);
 }
+
+#[test]
+fn a_failed_commit_leaves_the_metadata_undurable() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let m = SqliteMeta::open(&dir.path().join("meta.db"), Policy::Tiered).unwrap();
+    let syncs = || m.wal_syncs.load(Ordering::SeqCst);
+    let f = mkfile(&m, ROOT_INO, "f", Policy::Tiered);
+    let id = m.blob_of(f).unwrap();
+    m.make_durable().unwrap();
+    let base = syncs();
+    // A plain write whose commit fails.
+    m.fail_commits.store(true, Ordering::SeqCst);
+    assert!(m.record_write(id, 10, t(1)).is_err());
+    m.fail_commits.store(false, Ordering::SeqCst);
+    m.make_durable().unwrap();
+    assert_eq!(syncs(), base + 1, "a failed commit counts as undurable");
+    // A cheap write of the chunk bits whose commit fails.
+    let mut map = m.chunks(id).unwrap();
+    map.resize(MB4 + 1);
+    m.write_chunks(id, &map, Some(t(1))).unwrap();
+    m.make_durable().unwrap();
+    let base = syncs();
+    map.resize(MB4 + 2);
+    m.fail_commits.store(true, Ordering::SeqCst);
+    assert!(m.write_chunks(id, &map, Some(t(2))).is_err());
+    m.fail_commits.store(false, Ordering::SeqCst);
+    m.make_durable().unwrap();
+    assert_eq!(
+        syncs(),
+        base + 1,
+        "a failed commit of the bits counts as undurable"
+    );
+}
+
+#[test]
+fn make_durable_syncs_the_directory_of_a_new_wal_once() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let m = SqliteMeta::open(&dir.path().join("meta.db"), Policy::Tiered).unwrap();
+    let dir_syncs = || m.dir_syncs.load(Ordering::SeqCst);
+    m.make_durable().unwrap();
+    assert_eq!(dir_syncs(), 1);
+    mkfile(&m, ROOT_INO, "f", Policy::Tiered);
+    m.make_durable().unwrap();
+    assert_eq!(dir_syncs(), 1);
+    drop(m);
+    // A new open may create the WAL file again.
+    let m = SqliteMeta::open(&dir.path().join("meta.db"), Policy::Tiered).unwrap();
+    m.make_durable().unwrap();
+    assert_eq!(m.dir_syncs.load(Ordering::SeqCst), 1);
+}
