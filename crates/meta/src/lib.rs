@@ -14,8 +14,9 @@
 //!   `dirty` (`chunk_l1`, `chunk_l2`, `chunk_dirty`, little-endian bytes).
 //!   The table `chunk_hashes` holds per chunk the digest of what its last
 //!   upload wrote to L2 ([`ChunkHash`], see
-//!   [`MetaStore::write_chunks_hashed`]); its rows go with the blob row, and
-//!   the rows of chunks a shrink removed go with the shrink. A separate
+//!   [`MetaStore::write_chunks_hashed`]); its rows go with the blob row,
+//!   the rows of chunks a shrink removed go with the shrink, and all rows of
+//!   the blob go with a change of its geometry. A separate
 //!   table, so the frequent updates of the bits do not rewrite the digests.
 //!   The layer flags `in_l1`, `in_l2` and `dirty`, and the helper columns
 //!   `l1_part` (some but not all chunks in L1), `punchable` (bytes of
@@ -640,6 +641,16 @@ fn load_map(c: &Connection, id: BlobId) -> R<ChunkMap> {
 /// them, and the size to every inode of the blob whose size differs.
 /// Returns the number of rows changed (0 if there is no such blob).
 fn store_map(c: &Connection, id: BlobId, map: &ChunkMap) -> R<usize> {
+    // The digests of a blob whose geometry changes describe other chunks.
+    c.prepare_cached(
+        "DELETE FROM chunk_hashes WHERE blob = ?1 AND EXISTS
+            (SELECT 1 FROM blobs WHERE id = ?1 AND (chunk_size != ?2 OR chunk_offset != ?3))",
+    )?
+    .execute(params![
+        &id_bytes(id)[..],
+        size_i64(map.geometry.size)?,
+        size_i64(map.geometry.offset)?,
+    ])?;
     let n = c
         .prepare_cached(
             "UPDATE blobs SET size = ?2, chunk_size = ?3, chunk_offset = ?4,

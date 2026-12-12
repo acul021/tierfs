@@ -1944,3 +1944,24 @@ fn a_bitmap_of_the_wrong_length_is_corrupt() {
     }
     assert_eq!(m.chunks(id).unwrap(), good);
 }
+
+#[test]
+fn a_change_of_the_geometry_drops_every_chunk_digest() {
+    let m = meta();
+    let f = mkfile(&m, ROOT_INO, "f", Policy::Tiered);
+    let id = m.blob_of(f).unwrap();
+    m.record_write(id, 4 * MB4, t(1)).unwrap();
+    let map = m.chunks(id).unwrap();
+    m.write_chunks_hashed(id, &map, &[(0, [1; 16]), (1, [2; 16])])
+        .unwrap();
+    // The same geometry keeps them.
+    m.write_chunks(id, &map, None).unwrap();
+    assert_eq!(m.chunk_hashes(id).unwrap().len(), 2);
+    let g8 = Geometry {
+        size: 2 * MB4,
+        offset: 0,
+    };
+    let wide = ChunkMap::uniform(4 * MB4, g8, true, false, true);
+    m.write_chunks(id, &wide, None).unwrap();
+    assert!(m.chunk_hashes(id).unwrap().is_empty());
+}
