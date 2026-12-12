@@ -2462,3 +2462,78 @@ fn a_reader_on_l2_moves_to_a_partly_punched_blob_without_waiting_for_its_claim()
     assert!(quick, "the read waited for the claim");
     assert_eq!(lock(&r.state.st).layer, Layer::L1);
 }
+
+#[test]
+fn a_partly_punched_blob_is_never_fetched_whole() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 10);
+    punched_tiered_file(&e, &data);
+    let started = e.tier.fetch_or_start(E, false).expect("start");
+    assert!(
+        matches!(started, Started::Partial),
+        "a fetch would replace the L1 file"
+    );
+    drop(started);
+    assert!(lock(&e.tier.busy).is_empty(), "claim released");
+    assert!(!lock(&e.l1.s.tmp).contains_key(&E), "no temporary blob");
+    // A writer fills the punched chunks instead.
+    e.tier.ensure_l1(E).expect("ensure_l1");
+    assert!(e.meta.state(E).in_l1);
+    assert_eq!(e.l1.get(E).as_deref(), Some(&data[..]));
+}
+
+#[test]
+fn a_fill_does_not_wait_for_the_claim_of_a_fetch_nobody_runs() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 11);
+    punched_tiered_file(&e, &data);
+    let cell = e.tier.chunk_cell(E).expect("cell");
+    // Evicted whole, then a reader's fetch waits for a fetch worker.
+    assert_eq!(e.tier.evict_to(u64::MAX, u64::MAX, 0).unwrap(), 1);
+    let Started::Fetch(f) = e.tier.fetch_or_start(E, false).expect("start") else {
+        panic!("no fetch");
+    };
+    // The fetch worker that would run it fills the blob first.
+    let (tx, done) = mpsc::channel();
+    let filler = {
+        let (tier, cell) = (Arc::clone(&e.tier), Arc::clone(&cell));
+        std::thread::spawn(move || {
+            let r = tier.fill_l1(&cell);
+            tx.send(()).ok();
+            r
+        })
+    };
+    let quick = done.recv_timeout(Duration::from_secs(2)).is_ok();
+    if f.take_run() {
+        e.tier.run_fetch(&f).expect("fetch");
+    }
+    let r = filler.join().unwrap();
+    assert!(quick, "the fill waited for the fetch's claim");
+    assert!(!r.expect("fill"), "the fetch brings the blob in");
+    assert_eq!(e.l1.get(E).as_deref(), Some(&data[..]));
+}
+
+#[test]
+fn a_fill_waiting_for_a_claim_gives_up_on_shutdown() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 12);
+    punched_tiered_file(&e, &data);
+    let cell = e.tier.chunk_cell(E).expect("cell");
+    let claim = e.tier.try_claim(E).expect("claim");
+    let (tx, done) = mpsc::channel();
+    let filler = {
+        let (tier, cell) = (Arc::clone(&e.tier), Arc::clone(&cell));
+        std::thread::spawn(move || {
+            let r = tier.fill_l1(&cell);
+            tx.send(()).ok();
+            r
+        })
+    };
+    std::thread::sleep(Duration::from_millis(50));
+    e.tier.stop.store(true, Ordering::SeqCst);
+    let quick = done.recv_timeout(Duration::from_secs(2)).is_ok();
+    drop(claim);
+    let r = filler.join().unwrap();
+    assert!(quick, "the fill kept waiting after the stop");
+    assert!(r.is_err());
+}

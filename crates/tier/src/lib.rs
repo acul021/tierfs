@@ -1363,6 +1363,10 @@ enum Started {
     InL1,
     /// Another job (not a fetch) holds the claim.
     Busy,
+    /// Some chunks of the blob are in L1: it is not fetched whole, which
+    /// would replace its L1 file (and dirty chunks) under open handles, but
+    /// filled (`fill_l1`). The claim is released.
+    Partial,
 }
 
 /// A claim on one blob in the `busy` map. Released when dropped.
@@ -1775,16 +1779,17 @@ impl Tier {
         if self.l2.is_none() {
             return Err(Error::NotFound);
         }
-        // Some chunks punched out of L1: bring those back in place. A
-        // whole fetch would replace the L1 file and its dirty chunks. If
-        // the blob left L1 whole meanwhile, fetch it.
-        if let Some(cell) = self.partial_cell(id)? {
-            if self.fill_l1(&cell)? {
-                return Ok(());
-            }
-        }
         let mut retried = false;
         loop {
+            // Some chunks punched out of L1: bring those back in place. A
+            // whole fetch would replace the L1 file and its dirty chunks. If
+            // the blob left L1 whole meanwhile, or a fetch holds it, fetch
+            // it or join the fetch.
+            if let Some(cell) = self.partial_cell(id)? {
+                if self.fill_l1(&cell)? {
+                    return Ok(());
+                }
+            }
             let (r, joined) = match self.start_for_write(id)? {
                 // Ours, but a reader's failure counts as someone else's.
                 Started::Fetch(f) if f.take_run() => {
@@ -1793,6 +1798,8 @@ impl Tier {
                 }
                 Started::Fetch(f) => (f.wait_done(), true),
                 Started::InL1 => (Ok(()), false),
+                // Chunks came back into L1 since the check above: fill.
+                Started::Partial => continue,
                 Started::Busy => (Err(Error::Other(format!("blob {id} stayed busy"))), false),
             };
             match r {
@@ -2660,6 +2667,30 @@ impl Tier {
         Some(self.new_claim(&mut busy, id))
     }
 
+    /// The claim of `id` for a fill (`fill_l1`): waits for the holder
+    /// unless it is a fetch, which brings the blob into L1 whole (`None`).
+    /// A fetch that no thread runs yet may need the fetch worker that
+    /// waits here, so a fill never waits for one. Gives up on shutdown.
+    fn claim_for_fill(&self, id: BlobId) -> Result<Option<Claim<'_>>> {
+        let mut busy = lock(&self.busy);
+        loop {
+            if self.stopping() {
+                return Err(Error::Other("interrupted by shutdown".into()));
+            }
+            match busy.get(&id) {
+                None => return Ok(Some(self.new_claim(&mut busy, id))),
+                Some(e) if e.fetch.is_some() => return Ok(None),
+                Some(_) => {
+                    busy = self
+                        .busy_cv
+                        .wait_timeout(busy, FETCH_WAIT)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+            }
+        }
+    }
+
     fn claim_wait(&self, id: BlobId) -> Claim<'_> {
         let mut busy = lock(&self.busy);
         while busy.contains_key(&id) {
@@ -2954,6 +2985,15 @@ impl Tier {
                 Admit::Fetch(f)
             }
             Ok(Started::InL1) => Admit::InL1,
+            Ok(Started::Partial) => {
+                // A blob with chunks in L1 (punched since this handle saw
+                // it): fill the others instead, like `admit_partial`.
+                debug!("tier: fill of blob {id} admitted instead of a fetch");
+                lock(&self.episodes).admitted(id);
+                lock(&self.fills).insert(id);
+                self.queue_fetch(id);
+                Admit::No(rule_out)
+            }
             // Not started: hold back like a denial, so the next reads do
             // not try again at once.
             Ok(Started::Busy) => {
@@ -3074,6 +3114,13 @@ impl Tier {
         let bs = self.meta.blob(id)?;
         if bs.in_l1 {
             return Ok(Started::InL1);
+        }
+        // The cell has the bits (it is their only writer). A chunk in L1
+        // (the others were punched) may be dirty, and the L1 file may be
+        // open: the blob is filled, never fetched whole.
+        if self.chunk_cell(id)?.lock().map.l1.any() {
+            debug!("tier: blob {id} is partly in L1, filling instead of fetching");
+            return Ok(Started::Partial);
         }
         if bs.dirty {
             // A dirty chunk is in L1 (see `end_fetch`): never copy L2 over

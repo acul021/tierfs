@@ -1159,8 +1159,10 @@ impl Tier {
     /// Holds the blob's claim while it copies, so no eviction deletes the
     /// L1 file under it (a reader that started the fill keeps no writer
     /// registered). Returns false, doing nothing, if no chunk of the blob
-    /// is in L1 any more once it has the claim (it was evicted whole): the
-    /// caller fetches the whole blob then. If a length change of another
+    /// is in L1 any more once it has the claim (it was evicted whole), or
+    /// if a fetch holds the claim: the caller fetches the whole blob then,
+    /// or joins the fetch. It never waits for a fetch's claim
+    /// (`claim_for_fill`), and gives up on shutdown. If a length change of another
     /// thread holds the cell or waits for it, it lets go of the claim,
     /// waits for the length change without it, and starts over.
     pub(crate) fn fill_l1(&self, cell: &Arc<ChunkCell>) -> Result<bool> {
@@ -1181,7 +1183,10 @@ impl Tier {
                     // the missing chunks of a fetch.
                     crate::CowInflight::new(self, missing)
                 };
-                let claim = self.claim_wait(id);
+                let Some(claim) = self.claim_for_fill(id)? else {
+                    // A fetch brings the blob into L1 whole.
+                    return Ok(false);
+                };
                 if !cell.lock().map.l1.any() {
                     return Ok(false);
                 }
