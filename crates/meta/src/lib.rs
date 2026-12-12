@@ -1290,8 +1290,9 @@ impl MetaStore for SqliteMeta {
                 let id = node.file_blob()?;
                 // The blob and every inode sharing it change size. The
                 // chunk at the new end changed, so it needs a new upload
-                // (`ChunkMap::resize`). The engine resized the blob through
-                // a handle before, so usually the size is the same here.
+                // (`ChunkMap::resize`). The file system layer does not
+                // pass a size here: the engine records truncations itself,
+                // durably and in step with its chunk state.
                 resize_blob(c, id, size, false)?;
                 let size = size_i64(size)?;
                 c.prepare_cached("UPDATE blobs SET last_write = ?2 WHERE id = ?1")?

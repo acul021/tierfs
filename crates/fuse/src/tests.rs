@@ -1621,3 +1621,38 @@ fn fsyncdir_makes_the_metadata_durable() {
     assert_eq!(e.meta.durable.load(Ordering::SeqCst), 1);
     assert_eq!(errno_of(e.fs.op_fsyncdir(9999)), libc::ENOENT);
 }
+
+/// The engine records the size of a truncation. `setattr` and `O_TRUNC`
+/// must not set it in the metadata once more: a write that grew the file
+/// in between would be cut off there.
+#[test]
+fn truncation_leaves_the_size_to_the_engine() {
+    let e = env();
+    let f = e.file(ROOT_INO, "f", b"0123456789");
+    let id = e.meta.blob_of(f).unwrap();
+    // A write that grows the file to 50 bytes lands between the engine's
+    // truncation and the metadata update.
+    *e.meta.on_setattr.lock().unwrap() = Some(Box::new(move |m: &MemMeta| {
+        m.record_write(id, 50, std::time::SystemTime::now())
+            .unwrap();
+    }));
+    let set = SetAttr {
+        size: Some(4),
+        perm: Some(0o640),
+        ..SetAttr::default()
+    };
+    let a = e.fs.op_setattr(f, &set, None).unwrap();
+    assert_eq!((a.size, a.perm), (50, 0o640));
+    assert_eq!(e.meta.getattr(f).unwrap().size, 50);
+    // O_TRUNC goes through the engine alone.
+    let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let c2 = Arc::clone(&called);
+    *e.meta.on_setattr.lock().unwrap() = Some(Box::new(move |_: &MemMeta| {
+        c2.store(true, Ordering::SeqCst);
+    }));
+    let fh = e.fs.op_open(f, RW | libc::O_TRUNC).unwrap();
+    e.fs.op_release(fh).unwrap();
+    *e.meta.on_setattr.lock().unwrap() = None;
+    assert!(!called.load(Ordering::SeqCst), "O_TRUNC set the size again");
+    assert_eq!(e.meta.getattr(f).unwrap().size, 0);
+}

@@ -287,7 +287,9 @@ pub struct Attr {
 }
 
 /// Fields to change in `setattr`; `None` leaves a field alone.
-/// A size change only updates metadata: the caller resizes the blob.
+/// A size change only updates metadata: the caller resizes the blob. The
+/// tier engine records the size of its truncations itself (a handle's
+/// `set_len`), so callers that truncate through it pass no size.
 #[derive(Clone, Debug, Default)]
 pub struct SetAttr {
     pub size: Option<u64>,

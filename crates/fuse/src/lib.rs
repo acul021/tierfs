@@ -914,6 +914,16 @@ impl<E: Engine> TierFs<E> {
                     resized?;
                 }
             }
+            // The engine recorded the size, in the blob, its chunk bits and
+            // every inode that uses it, and the write time. A size here
+            // would resize the blob and its bits once more outside the
+            // engine, and undo a write that grew the file in between.
+            let rest = SetAttr {
+                size: None,
+                mtime: set.mtime.or_else(|| Some(SystemTime::now())),
+                ..set.clone()
+            };
+            return self.meta.setattr(ino, &rest).map(|a| self.fix_attr(a));
         }
         self.meta.setattr(ino, set).map(|a| self.fix_attr(a))
     }
@@ -1171,14 +1181,9 @@ impl<E: Engine> TierFs<E> {
             }
         };
         if write && flags & libc::O_TRUNC != 0 && attr.size != 0 {
-            let truncated = self.handle(fh).and_then(|(_, _, handle)| {
-                handle.set_len(0)?;
-                let size0 = SetAttr {
-                    size: Some(0),
-                    ..SetAttr::default()
-                };
-                self.meta.setattr(ino, &size0).map(|_| ())
-            });
+            // The engine records the size and the write time (see
+            // `op_setattr`).
+            let truncated = self.handle(fh).and_then(|(_, _, handle)| handle.set_len(0));
             if let Err(e) = truncated {
                 let _ = self.op_release(fh);
                 return Err(e);

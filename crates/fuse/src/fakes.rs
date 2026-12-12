@@ -191,7 +191,11 @@ pub struct MemMeta {
     pub fail_unlinks: std::sync::atomic::AtomicU32,
     /// Calls of `make_durable`.
     pub durable: std::sync::atomic::AtomicU32,
+    /// Test hook: runs at the start of every `setattr`.
+    pub on_setattr: Mutex<Option<SetattrHook>>,
 }
+
+pub type SetattrHook = Box<dyn Fn(&MemMeta) + Send + Sync>;
 
 impl MemMeta {
     pub fn new(root_policy: Policy) -> Self {
@@ -219,6 +223,7 @@ impl MemMeta {
             early: Mutex::new(std::collections::HashSet::new()),
             fail_unlinks: std::sync::atomic::AtomicU32::new(0),
             durable: std::sync::atomic::AtomicU32::new(0),
+            on_setattr: Mutex::new(None),
             s: Mutex::new(State {
                 nodes,
                 dentries: BTreeMap::new(),
@@ -357,6 +362,9 @@ impl MetaStore for MemMeta {
     }
 
     fn setattr(&self, ino: Ino, set: &SetAttr) -> Result<Attr> {
+        if let Some(hook) = self.on_setattr.lock().unwrap().as_ref() {
+            hook(self);
+        }
         let mut s = self.s.lock().unwrap();
         let n = s.nodes.get_mut(&ino).ok_or(Error::NotFound)?;
         if let Some(v) = set.size {
