@@ -516,9 +516,13 @@ impl Tier {
         }
     }
 
-    /// Copies chunks that are not in L1 from L2 into the L1 file. The
-    /// caller marked them `filling`. Takes the space check of a write
-    /// into account: the caller waited for the space before.
+    /// Copies chunks that are not in L1 from L2 into the L1 file and syncs
+    /// it. The caller marked them `filling`, and persists their `l1` bits
+    /// only after this returns: a crash must not leave a chunk marked in L1
+    /// whose bytes never reached the disk (it would read as zeros, and an
+    /// upload would copy the zeros over the good L2 copy). Takes the space
+    /// check of a write into account: the caller waited for the space
+    /// before.
     fn refill(&self, cell: &ChunkCell, l1: &dyn BlobFile, chunks: &[u64]) -> Result<()> {
         let l2 = self.l2.as_ref().ok_or(Error::NotFound)?;
         let src = l2.open(cell.id, false)?;
@@ -537,6 +541,7 @@ impl Tier {
                 off += n as u64;
             }
         }
+        l1.sync()?;
         debug!(
             "tier: brought {} chunks of blob {} back into L1",
             chunks.len(),

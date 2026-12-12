@@ -730,3 +730,27 @@ fn a_flip_to_clean_during_a_write_keeps_its_chunks_dirty() {
     mark.finish(2 * C).unwrap();
     assert_eq!(bits(&e.meta.map(E).dirty), vec![true, false]);
 }
+
+#[test]
+fn a_refilled_chunk_is_marked_in_l1_only_after_the_l1_sync() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 6);
+    let w = early_file(&e, &data);
+    e.tier.upload_pass().unwrap();
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).unwrap(), 3);
+    let before = e.meta.map(E);
+    e.l1.s.fail_sync.store(true, Ordering::SeqCst);
+    // A write into a punched chunk and a fetch for a pinned inode both
+    // bring chunks back: neither marks them while the sync fails.
+    assert!(w.write_at(b"x", C + 1).is_err());
+    assert!(e.tier.ensure_l1(E).is_err());
+    assert_eq!(e.meta.map(E), before);
+    e.l1.s.fail_sync.store(false, Ordering::SeqCst);
+    w.write_at(b"x", C + 1).expect("write");
+    let map = e.meta.map(E);
+    assert!(map.l1.get(1) && map.dirty.get(1));
+    e.tier.ensure_l1(E).expect("ensure_l1");
+    let mut want = data.clone();
+    want[CU + 1] = b'x';
+    assert_eq!(e.l1.get(E).as_deref(), Some(&want[..]));
+}
