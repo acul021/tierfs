@@ -1611,3 +1611,37 @@ fn punch_candidates_start_from_the_early_inodes() {
         "a scan of every blob: {plan}"
     );
 }
+
+#[test]
+fn make_durable_syncs_the_wal_only_after_cheap_commits() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let m = SqliteMeta::open(&dir.path().join("meta.db"), Policy::Tiered).unwrap();
+    let syncs = || m.wal_syncs.load(Ordering::SeqCst);
+    // The setup committed.
+    m.make_durable().unwrap();
+    assert_eq!(syncs(), 1);
+    m.make_durable().unwrap();
+    assert_eq!(syncs(), 1, "nothing committed since");
+    let f = mkfile(&m, ROOT_INO, "f", Policy::Tiered);
+    let id = m.blob_of(f).unwrap();
+    m.make_durable().unwrap();
+    assert_eq!(syncs(), 2);
+    // A growth commits cheaply: the next sync syncs the WAL.
+    let mut map = m.chunks(id).unwrap();
+    map.resize(MB4 + 1);
+    m.write_chunks(id, &map, Some(t(1))).unwrap();
+    m.make_durable().unwrap();
+    assert_eq!(syncs(), 3);
+    // A durable commit leaves nothing to sync.
+    map.dirty.set(0, false);
+    map.l2.set(0, true);
+    m.write_chunks_hashed(id, &map, &[(0, [2; 16])]).unwrap();
+    m.make_durable().unwrap();
+    assert_eq!(syncs(), 3);
+    // Buffered access times count once they are written.
+    m.record_access(id, t(5)).unwrap();
+    m.flush().unwrap();
+    m.make_durable().unwrap();
+    assert_eq!(syncs(), 4);
+}

@@ -1234,6 +1234,9 @@ impl<E: Engine> TierFs<E> {
         self.handle(fh).map(|_| ())
     }
 
+    /// `fsync` and `fdatasync`: syncs the file's L1 data, then makes the
+    /// metadata commits so far durable (`Handle::sync`), so the size and
+    /// the chunk state of the writes survive a power failure too.
     pub fn op_fsync(&self, fh: u64) -> Result<()> {
         let (_, _, handle) = self.handle(fh)?;
         handle.sync()

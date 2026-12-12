@@ -1765,3 +1765,20 @@ fn start_leaves_dirty_chunks_without_an_l1_file() {
     let map = e.meta.map(U);
     assert!(!map.l1.any() && map.dirty.get(1));
 }
+
+#[test]
+fn sync_makes_the_metadata_durable_and_saves_unsaved_bits() {
+    let e = env();
+    let w = early_file(&e, &pattern(CU + 5, 10));
+    let before = e.meta.durable.load(Ordering::SeqCst);
+    w.sync().expect("sync");
+    assert_eq!(e.meta.durable.load(Ordering::SeqCst), before + 1);
+    // A growth whose record fails: memory has the size, the metadata not.
+    e.meta.fail_write_chunks.store(true, Ordering::SeqCst);
+    assert!(w.write_at(b"tail", 2 * C).is_err());
+    assert!(w.sync().is_err(), "the size is not in the metadata");
+    e.meta.fail_write_chunks.store(false, Ordering::SeqCst);
+    w.sync().expect("sync");
+    assert_eq!(e.meta.map(E).size, 2 * C + 4);
+    assert_eq!(e.meta.durable.load(Ordering::SeqCst), before + 2);
+}

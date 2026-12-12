@@ -475,6 +475,8 @@ struct FakeMeta {
     fail_after_write_chunks: AtomicBool,
     /// Runs once, at the end of the next `punch_candidates`.
     after_punch_candidates: Mutex<Option<Hook>>,
+    /// Calls of `make_durable`.
+    durable: AtomicUsize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -815,6 +817,10 @@ impl MetaStore for FakeMeta {
             h();
         }
         Ok(v)
+    }
+    fn make_durable(&self) -> Result<()> {
+        self.durable.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
     fn dirty_not_in_l1(&self) -> Result<Vec<BlobId>> {
         let s = lock(&self.s);

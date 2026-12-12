@@ -207,7 +207,11 @@ digest check; a lost undo would leave the only current copy of a chunk
 unmarked in L1. Each such commit syncs the WAL file once: about 1 ms
 against 0.1 ms on an NVMe SSD, at most three times per chunk and upload
 cycle. Growing a file inside dirty chunks, write times and clean chunks
-coming back into L1 keep the cheap commit. A chunk upload works only
+coming back into L1 keep the cheap commit. `fsync` and `fdatasync` of a
+file sync its L1 data and then the WAL file of the database, if anything
+was committed with `NORMAL` since the last durable commit (about 0.5 ms;
+nothing otherwise), so the size and the chunk bits of the writes before
+it survive a power failure. A chunk upload works only
 while the bits in memory are all in the metadata, so it never cuts the L2
 blob to a length the metadata does not have.
 

@@ -544,6 +544,12 @@ pub trait MetaStore: Send + Sync {
         let _ = limit;
         Ok(Vec::new())
     }
+    /// Makes every change committed so far survive a power failure: what
+    /// `fsync` of a file asks for after its data. Cheap when nothing was
+    /// committed since the last durable commit. The default does nothing.
+    fn make_durable(&self) -> Result<()> {
+        Ok(())
+    }
     /// Blobs that are dirty and not wholly in L1: those that may have a
     /// dirty chunk without its `l1` bit, which the engine repairs at its
     /// start. The default has none.

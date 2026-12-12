@@ -67,9 +67,13 @@
 //! bits took about 1 ms with FULL against 0.1 ms with NORMAL, so a file
 //! written at 100 MB/s spends about 25 ms per second of writing on the
 //! dirty marks (one per 4 MiB chunk), and the upload workers and the
-//! evictor about as much each on theirs. `record_access` is the exception: it buffers timestamps in
-//! memory and writes them at most every [`ACCESS_FLUSH_INTERVAL`], before the
-//! eviction query, on [`SqliteMeta::flush`], and on drop. A crash loses at
+//! evictor about as much each on theirs. [`MetaStore::make_durable`] (the
+//! `fsync` of a file) syncs the WAL file if a commit with `NORMAL` came
+//! after the last durable commit or WAL sync (about 0.5 ms), and does
+//! nothing otherwise.
+//!
+//! `record_access` buffers timestamps in memory and writes them at most
+//! every [`ACCESS_FLUSH_INTERVAL`], before the eviction query, on [`SqliteMeta::flush`], and on drop. A crash loses at
 //! most that interval of access times, which only affects LRU order.
 //!
 //! Known gap: an inode is deleted when its last name is unlinked, even if the
@@ -81,6 +85,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -924,9 +929,18 @@ pub struct SqliteMeta {
     /// Schema version of the database: `SCHEMA_VERSION`, or 1 for a
     /// database that `open_read_only` opened before its migration.
     version: i64,
+    /// The WAL file of a file-backed database, for `make_durable`.
+    wal: Option<PathBuf>,
+    /// A commit with `synchronous = NORMAL` happened since the last durable
+    /// commit or WAL sync: what a power failure may lose. Changed under the
+    /// connection lock.
+    undurable: AtomicBool,
     /// Commits made with `synchronous = FULL` (tests only).
     #[cfg(test)]
     durable_commits: std::sync::atomic::AtomicU64,
+    /// WAL syncs by `make_durable` (tests only).
+    #[cfg(test)]
+    wal_syncs: std::sync::atomic::AtomicU64,
 }
 
 impl SqliteMeta {
@@ -936,7 +950,9 @@ impl SqliteMeta {
     /// call `retag(ROOT_INO, ..)` to update the rest of the tree.
     pub fn open(path: &Path, root_policy: Policy) -> Result<Self> {
         let conn = Connection::open(path).map_err(Fail::from)?;
-        Self::init(conn, root_policy, true)
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        Self::init(conn, root_policy, Some(PathBuf::from(wal)))
     }
 
     /// Opens an existing database read-only, for inspection (`tierfs
@@ -971,19 +987,23 @@ impl SqliteMeta {
                 last_flush: Instant::now(),
             }),
             version,
+            wal: None,
+            undurable: AtomicBool::new(false),
             #[cfg(test)]
             durable_commits: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            wal_syncs: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
     /// An in-memory database, for tests.
     pub fn open_in_memory(root_policy: Policy) -> Result<Self> {
         let conn = Connection::open_in_memory().map_err(Fail::from)?;
-        Self::init(conn, root_policy, false)
+        Self::init(conn, root_policy, None)
     }
 
-    fn init(mut conn: Connection, root_policy: Policy, file_backed: bool) -> Result<Self> {
-        Self::setup(&mut conn, root_policy, file_backed)?;
+    fn init(mut conn: Connection, root_policy: Policy, wal: Option<PathBuf>) -> Result<Self> {
+        Self::setup(&mut conn, root_policy, wal.is_some())?;
         Ok(SqliteMeta {
             conn: Mutex::new(conn),
             access: Mutex::new(AccessLog {
@@ -991,8 +1011,13 @@ impl SqliteMeta {
                 last_flush: Instant::now(),
             }),
             version: SCHEMA_VERSION,
+            wal,
+            // The setup's commit, and whatever an earlier run left.
+            undurable: AtomicBool::new(true),
             #[cfg(test)]
             durable_commits: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            wal_syncs: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1109,14 +1134,15 @@ impl SqliteMeta {
             }
             let v = extra(&tx, &map)?;
             tx.commit().map_err(Fail::from)?;
+            // A durable commit syncs the WAL with every frame before it.
+            self.undurable.store(!full, Ordering::SeqCst);
             #[cfg(test)]
             if full {
                 let sync: i64 = c
                     .query_row("PRAGMA synchronous", [], |r| r.get(0))
                     .map_err(Fail::from)?;
                 assert_eq!(sync, 2, "a durable commit runs with synchronous = FULL");
-                self.durable_commits
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.durable_commits.fetch_add(1, Ordering::SeqCst);
             }
             Ok(v)
         })();
@@ -1136,6 +1162,7 @@ impl SqliteMeta {
             .map_err(Fail::from)?;
         let v = f(&tx)?;
         tx.commit().map_err(Fail::from)?;
+        self.undurable.store(true, Ordering::SeqCst);
         Ok(v)
     }
 
@@ -1149,7 +1176,10 @@ impl SqliteMeta {
         if pending.is_empty() {
             return Ok(());
         }
-        if let Err(e) = write_access_times(c, &pending) {
+        let r = write_access_times(c, &pending);
+        // Even a failed one may have committed.
+        self.undurable.store(true, Ordering::SeqCst);
+        if let Err(e) = r {
             // Keep the times for the next attempt, merged with newer ones.
             let mut log = self.access_log()?;
             for (id, ns) in pending {
@@ -1870,6 +1900,29 @@ impl MetaStore for SqliteMeta {
                 .map(|(b, n)| (blob_state(b), i64_u64(n)))
                 .collect())
         })
+    }
+
+    fn make_durable(&self) -> Result<()> {
+        // Under the connection lock: no commit runs while the WAL syncs.
+        let c = self.conn()?;
+        if !self.undurable.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if let Some(wal) = &self.wal {
+            // The WAL holds every commit since the last checkpoint, and a
+            // checkpoint syncs the database file. A missing WAL has nothing
+            // to sync.
+            match std::fs::File::open(wal) {
+                Ok(f) => f.sync_data().map_err(Error::Io)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::Io(e)),
+            }
+            #[cfg(test)]
+            self.wal_syncs.fetch_add(1, Ordering::SeqCst);
+        }
+        self.undurable.store(false, Ordering::SeqCst);
+        drop(c);
+        Ok(())
     }
 
     fn dirty_not_in_l1(&self) -> Result<Vec<BlobId>> {

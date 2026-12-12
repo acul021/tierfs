@@ -4369,13 +4369,25 @@ impl Handle {
         Ok(())
     }
 
-    /// Flushes the file to stable storage.
+    /// Flushes the file to stable storage: its L1 data, then the metadata
+    /// of its writes (size and chunk bits), which most commits leave to a
+    /// later sync of the database (see the metadata docs on durability).
+    /// Bits that a failed commit left unsaved are written first; if that
+    /// fails again, so does the sync (`EIO`). Without a change since the
+    /// last durable commit the metadata step costs nothing.
     pub fn sync(&self) -> Result<()> {
-        let file = lock(&self.state.st).file.clone();
-        match file {
-            Some(f) => f.sync(),
-            None => Ok(()),
+        let (file, id) = {
+            let st = lock(&self.state.st);
+            (st.file.clone(), st.id)
+        };
+        if let Some(f) = file {
+            f.sync()?;
         }
+        if !self.tier.save_cell(id) {
+            warn!("tier: sync of blob {id} failed, its chunk state is unsaved");
+            return Err(Error::Io(std::io::Error::from_raw_os_error(libc::EIO)));
+        }
+        self.tier.meta.make_durable()
     }
 
     /// The blob currently backing this handle (changes on copy on write,
