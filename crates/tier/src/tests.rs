@@ -4343,3 +4343,29 @@ fn failed_l2_reopen_fails_the_read_instead_of_serving_old_bytes() {
 }
 
 mod chunks;
+
+#[test]
+fn an_eviction_with_open_readers_does_not_wait_for_the_table_of_states() {
+    let e = evict_env();
+    let r = e.tier.open_ino(2, false).expect("open");
+    assert_eq!(read_all(&r, 16), b"cached");
+    // A share holds the table while it waits for a state lock, whose
+    // holder may wait for the eviction's claim.
+    let files = lock(&e.tier.files);
+    let (tx, done) = mpsc::channel();
+    let evictor = {
+        let tier = Arc::clone(&e.tier);
+        std::thread::spawn(move || {
+            let r = tier.evict_pass();
+            tx.send(()).ok();
+            r
+        })
+    };
+    let quick = done.recv_timeout(Duration::from_secs(2)).is_ok();
+    drop(files);
+    assert_eq!(evictor.join().unwrap().expect("evict"), 1);
+    assert!(quick, "the eviction waited for the table of states");
+    // The state notices the eviction at its next read.
+    assert_eq!(read_all(&r, 16), b"cached");
+    assert_eq!(lock(&r.state.st).layer, Layer::L2);
+}

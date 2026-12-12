@@ -530,8 +530,9 @@ grows with the number of rules, not the number of files.
 ## Locks and waits
 
 The engine takes its locks in this order, outermost first. A thread that
-holds one of them takes only locks further down the list, and it waits
-only for the things listed with the locks it holds.
+holds one of them takes only locks further down the list, except where
+the list says it only tries one, and it waits only for the things listed
+with the locks it holds.
 
 1. The space of a write (`wait_for_write_space`). Not a lock, but taken
    first: a write waits for its L1 space before it takes anything else.
@@ -541,20 +542,23 @@ only for the things listed with the locks it holds.
 3. `reserving`, held across the space check of a fetch, a fill, a copy on
    write or a reservation, including the eviction pass that check may run.
 4. The engine's table of open inodes (`files`). Only `share` holds it
-   while it takes state locks.
+   while it takes state locks. The evictor only tries it, under a claim
+   (`drop_l1_files`), and skips its cleanup if `share` holds it.
 5. The state lock of an inode. Two only in `share`, in inode order. Never
    held together with `reserving`: the evictor, which runs under
-   `reserving`, only tries state locks.
+   `reserving`, only tries state locks (also under a claim, in
+   `drop_l1_files`).
 6. The claim of a blob (the `busy` map). A fetch, an upload of a chunk or
-   a whole blob, an eviction, a fill (`fill_l1`) and a delete each hold
-   one.
+   a whole blob, an eviction, a punch, a fill (`fill_l1`) and a delete
+   each hold one.
 7. The `punch` lock of a blob: shared by reads of its L1 file, exclusive
    by the second eviction stage, which only tries it and skips a blob that
    is being read.
 8. The `rewrite` lock of a blob: shared by reads from L2, exclusive by a
    chunk upload under its claim.
 9. The cell lock of a blob (one at a time; the table of cells is never
-   held with it), or the state of a fetch.
+   held with it), or the state of a fetch. Every change of the blob's
+   chunk bits, the whole-blob ones included, holds it.
 10. The connection lock of the metadata, a leaf. A cell lock is held
     across a metadata call, never across L1 or L2 I/O except the
     `fallocate` of a punch.
@@ -577,20 +581,27 @@ The waits, with what the waiting thread holds:
   returns `Begin::Retry`, and `modify` waits (`wait_resizes`, or
   `hold_resize` for a truncation) after it dropped the state lock.
 - `prefill` waits for a truncation of the blob before each chunk, holding
-  nothing. `fill_l1` waits for the claim holding nothing; under the claim
-  it never waits for a truncation (the truncating thread may need the
-  claim to bring the blob into L1). It lets go of the claim, waits for the
-  truncation, and starts over. Its wait for another thread's copy of a
-  chunk checks the claim's cancel flag and shutdown every 100 ms.
+  nothing. `fill_l1` waits for the claim holding nothing, but not for the
+  claim of a fetch (it returns, and the caller joins the fetch): a fetch
+  that no thread runs yet may need the fetch worker that runs the fill.
+  The wait gives up on shutdown. Under the claim the fill never waits for
+  a truncation (the truncating thread may need the claim to bring the blob
+  into L1). It lets go of the claim, waits for the truncation, and starts
+  over. It checks the claim's cancel flag and shutdown before each chunk,
+  at every 1 MiB piece of a chunk, and every 100 ms of its wait for
+  another thread's copy of a chunk.
 - A writer of an inode waits on the state's condition variable while
   another writer of the same inode copies the blob on write; the copier
   takes `reserving` without the state lock.
+- `open_l1` waits for the claim under the state lock when it creates the
+  L1 file of an empty blob. That follows the order (5 before 6).
 - `ready` drops the state lock before it brings a blob into L1
   (`ensure_l1`) and before it waits for a claim to change (a reader that
-  meets an eviction in its window). The truncating thread may do this
-  while it holds its resize hold; it then waits for the claim (`fill_l1`,
-  or `start_for_write` for a whole fetch), and no claim holder waits for
-  a resize hold.
+  meets an eviction in its window; a blob with chunks in L1 is not in such
+  a window, and a reader moves to it without the wait). The truncating
+  thread may do this while it holds its resize hold; it then waits for the
+  claim (`fill_l1`, or `start_for_write` for a whole fetch), and no claim
+  holder waits for a resize hold.
 - A delete waits for the claim and cancels the holder. An upload, a
   fetch and a fill check the cancel flag at every 1 MiB piece and in their
   waits; an eviction ends after its metadata calls (an undo that keeps
@@ -605,9 +616,14 @@ The waits, with what the waiting thread holds:
   copies, and the end of a fetch waits for the readers inside it; they
   hold no lock while they copy. `ensure_l1` waits for a fetch it joined.
 
-So no cycle forms: the resize hold, `reserving`, state locks and claims
-are each awaited only by threads that hold locks above them in the list,
-and the holders of a lock never wait for a lock above it.
+So no cycle forms: the resize hold, `reserving`, `files`, state locks and
+claims are each awaited only by threads that hold locks above them in the
+list, and the holders of a lock never wait for a lock above it. The two
+places that take a lock above one they hold, `files` and state locks
+under a claim in `drop_l1_files`, only try them and wait for nothing.
+Without that, an eviction under the claim of a blob could wait for
+`files`, held by a `share` that waits for a state lock whose holder waits
+in `open_l1` for that claim.
 
 ## Assumptions
 

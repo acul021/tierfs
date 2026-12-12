@@ -391,7 +391,8 @@
 //! if the last upload (of a chunk or a whole blob) failed (L2 is erroring
 //! rather than slow).
 //!
-//! Lock order with chunks: a state lock, then the cell table (`chunks`),
+//! Lock order with chunks (the full order is in DESIGN.md, "Locks and
+//! waits"): a state lock, then the cell table (`chunks`),
 //! then a cell's `st`; the cell table is never held while a cell is locked.
 //! A cell lock may be held across a metadata call, never across L1 or L2
 //! I/O (the punch itself is the exception: one `fallocate`). The `punch`
@@ -4093,13 +4094,24 @@ impl Tier {
     /// the blob that is not locked right now, so idle handles release the
     /// deleted file and its space. A locked state (and a handle opened by
     /// blob id, which is in no map) notices the eviction counter at its
-    /// next access instead. Never waits for a state lock: a state lock
-    /// holder may wait for the claim the caller holds.
+    /// next access instead. Waits for no lock: the caller holds the blob's
+    /// claim, a state lock holder may wait for that claim (`open_l1`), and
+    /// `share` holds `files` while it waits for state locks. So it only
+    /// tries `files` (and does nothing if `share` holds it) and the state
+    /// locks.
     fn drop_l1_files(&self, id: BlobId) {
-        let states: Vec<SharedState> = lock(&self.files)
-            .values()
-            .map(|(s, _)| Arc::clone(s))
-            .collect();
+        let states: Vec<SharedState> = match self.files.try_lock() {
+            Ok(files) => files.values().map(|(s, _)| Arc::clone(s)).collect(),
+            Err(std::sync::TryLockError::Poisoned(e)) => e
+                .into_inner()
+                .values()
+                .map(|(s, _)| Arc::clone(s))
+                .collect(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                debug!("tier: open states of {id} keep their L1 file until their next access");
+                return;
+            }
+        };
         for s in states {
             let Ok(mut st) = s.st.try_lock() else {
                 continue;
