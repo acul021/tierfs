@@ -352,7 +352,9 @@
 //! blob that has chunks in L2 already, or an L2 blob that slot uploads
 //! write into, uploads only its dirty slots, in place (after
 //! `upload_delay`, without writers); a blob without either and without the
-//! option is uploaded whole into a temporary L2 blob as before. A chunk
+//! option is uploaded whole into a temporary L2 blob as before; the
+//! upload checks that again under the blob's claim (`upload_one` returns
+//! `Whole::InPlace` if slot uploads created an L2 blob since). A chunk
 //! upload holds the blob's claim for that chunk only: it takes the chunk's
 //! dirty slots (clears their bits), reads them from L1, sets the length of
 //! the L2 blob to the blob's length, and writes the slots with data in
