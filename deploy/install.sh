@@ -57,7 +57,23 @@ usage() {
     exit 2
 }
 
+# With the argument "rollback", adds the step for the database between the
+# stop and the start.
 print_restart_steps() {
+    local n=4 db_step=""
+    if [[ "${1:-}" == rollback ]]; then
+        n=5
+        db_step="  4. If the newer version migrated the database (the previous binary
+     refuses it), check whether a rollback of the database is safe, with
+     the newer binary, now $PREV:
+       $PREV fsck --config <config>
+     Only if its last line says \"safe now\": move the migrated database
+     aside (<db>, and <db>-wal and <db>-shm if they exist) and copy
+     <db>.v1.bak to <db>. Otherwise do not start the previous binary on
+     the migrated database: swap the newer one back in with a second
+     --rollback, or fix the problem forward. See Rollback in the README.
+"
+    fi
     cat <<EOF
 
 The running mount was NOT restarted. The new binary takes effect on the next
@@ -69,11 +85,11 @@ needs a maintenance window:
        systemctl stop $UNIT_NAME
   3. Check that the mount is gone:
        findmnt --source tierfs
-  4. Start tierfs and check that it mounted:
+${db_step}  $n. Start tierfs and check that it mounted:
        systemctl start $UNIT_NAME
        systemctl status $UNIT_NAME
        findmnt --source tierfs
-  5. Start the applications again.
+  $((n + 1)). Start the applications again.
 EOF
 }
 
@@ -136,13 +152,11 @@ rollback() {
     cat <<EOF
 
 The metadata database was not touched. If the newer version migrated it,
-the previous binary refuses it. Restoring the copy <db>.v1.bak is only
-safe if nothing changed since the upgrade: read the Rollback section of
-the README first, and run '$PREV fsck --config <config>' (the newer
-binary) with the service stopped. Restore the copy only if fsck reports
-the rollback as safe.
+the previous binary refuses it, and restoring the copy <db>.v1.bak is only
+safe if nothing changed since the upgrade. Step 4 below checks that,
+between the stop and the start.
 EOF
-    print_restart_steps
+    print_restart_steps rollback
 }
 
 download() {
