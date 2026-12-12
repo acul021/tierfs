@@ -58,6 +58,9 @@ fn fresh_exposition_has_all_series() {
         "tierfs_chunks_uploaded_early_total{rule=\"default\"}",
         "tierfs_chunks_punched_total{rule=\"default\"}",
         "tierfs_chunk_hash_mismatches_total{rule=\"default\"}",
+        "tierfs_chunks_reuploaded_total{rule=\"default\"}",
+        "tierfs_chunks_refilled_total{cause=\"write\",rule=\"default\"}",
+        "tierfs_chunks_refilled_total{cause=\"fill\",rule=\"default\"}",
         "tierfs_write_wait_seconds_count{rule=\"default\"}",
         "tierfs_write_wait_timeouts_total{rule=\"default\"}",
     ] {
@@ -810,6 +813,9 @@ fn chunk_and_write_wait_series() {
     m.chunk_punched(id);
     m.chunk_punched(BlobId(7));
     m.chunk_hash_mismatch(id);
+    m.chunk_reuploaded(id);
+    m.chunks_refilled(id, Refill::Write, 2);
+    m.chunks_refilled(id, Refill::Fill, 3);
     let rule_a = m.rule_for_paths(&[PathBuf::from("/bulk/x")]);
     m.write_waited(rule_a, Duration::from_millis(30), false);
     m.write_waited(RuleLabel::DEFAULT, Duration::from_secs(3), true);
@@ -840,6 +846,21 @@ fn chunk_and_write_wait_series() {
         &t,
         &format!("tierfs_chunk_hash_mismatches_total{{rule=\"{a}\"}}"),
         "1",
+    );
+    assert_series(
+        &t,
+        &format!("tierfs_chunks_reuploaded_total{{rule=\"{a}\"}}"),
+        "1",
+    );
+    assert_series(
+        &t,
+        &format!("tierfs_chunks_refilled_total{{cause=\"write\",rule=\"{a}\"}}"),
+        "2",
+    );
+    assert_series(
+        &t,
+        &format!("tierfs_chunks_refilled_total{{cause=\"fill\",rule=\"{a}\"}}"),
+        "3",
     );
     assert_series(
         &t,

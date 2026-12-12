@@ -16,6 +16,7 @@ use tierfs_core::{
 };
 
 use crate::{lock, read_full, Claim, Tier, COPY_BUF};
+use tierfs_metrics::Refill;
 
 /// Most chunk cells kept without a user before the table is pruned.
 const CELL_PRUNE_AT: usize = 1024;
@@ -524,6 +525,7 @@ impl Tier {
                 }
                 cell.cv.notify_all();
                 r?;
+                self.count_refills(cell.id, Refill::Write, missing.len());
                 // The chunks are marked below in the same critical
                 // section, so nothing can punch them again in between.
                 for &i in &missing {
@@ -606,6 +608,12 @@ impl Tier {
             cell.id
         );
         Ok(())
+    }
+
+    fn count_refills(&self, id: BlobId, cause: Refill, n: usize) {
+        if let (Some(m), true) = (&self.metrics, n > 0) {
+            m.chunks_refilled(id, cause, n as u64);
+        }
     }
 
     /// Checks the bytes of chunk `i` of blob `id`, read from L2, against
@@ -704,7 +712,8 @@ impl Tier {
             return Ok(());
         }
         let l1 = self.l1.open(id, true)?;
-        self.fill_chunks(&cell, &*l1, pick)?;
+        let n = self.fill_chunks(&cell, &*l1, pick)?;
+        self.count_refills(id, Refill::Write, n);
         Ok(())
     }
 
@@ -774,6 +783,7 @@ impl Tier {
                 .filter(|&i| !st.map.l1.get(i) && !st.map.dirty.get(i))
                 .collect()
         })?;
+        self.count_refills(id, Refill::Fill, n);
         if n > 0 {
             self.fetch_gen.fetch_add(1, Ordering::SeqCst);
             info!("tier: brought {n} chunks of blob {id} back into L1");
@@ -970,6 +980,9 @@ impl Tier {
             }
             return Ok(ChunkUpload::Skipped);
         }
+        // The chunk was in this L2 blob already: written again after its
+        // upload. A fresh L2 blob has no chunk yet.
+        let again = !fresh && st.map.l2.get(k);
         st.map.l2.set(k, true);
         st.map.dirty.set(k, false);
         let seq = self.upload_seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -980,6 +993,12 @@ impl Tier {
             // a clean chunk in the metadata is right either way.
             st.map.dirty.set(k, true);
             return Err(e);
+        }
+        drop(st);
+        if again {
+            if let Some(m) = &self.metrics {
+                m.chunk_reuploaded(id);
+            }
         }
         Ok(ChunkUpload::Clean(b - a))
     }

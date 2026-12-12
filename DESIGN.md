@@ -415,8 +415,11 @@ The fetch admission reports its decisions by reason
 (`tierfs_fetch_admissions_total`), and evictions of open files have their
 own counter (`tierfs_evict_open_blobs_total`). The chunk series count dirty
 chunks (`tierfs_chunks_dirty`), early chunk uploads
-(`tierfs_chunks_uploaded_early_total`), punched chunks
-(`tierfs_chunks_punched_total`), and how long writes waited for space
+(`tierfs_chunks_uploaded_early_total`), uploads of chunks that were
+written again after their upload (`tierfs_chunks_reuploaded_total`), punched
+chunks (`tierfs_chunks_punched_total`), punched chunks brought back from L2
+by a write or a fill of the whole file (`tierfs_chunks_refilled_total`,
+label `cause`), and how long writes waited for space
 (`tierfs_write_wait_seconds`, `tierfs_write_wait_timeouts_total`).
 Every tiering series has a `rule` label taken from the matching
 `[[rule]]`, so the answer can differ per directory. The number of series

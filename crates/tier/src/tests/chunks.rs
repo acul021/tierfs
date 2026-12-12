@@ -1206,3 +1206,40 @@ fn early_uploads_skip_chunk_quiet_below_min_free() {
     assert_eq!(e.tier.upload_pass().unwrap(), 1);
     assert!(!e.meta.state(E).dirty);
 }
+
+#[test]
+fn re_uploads_and_refills_are_counted() {
+    let (e, m) = metrics_env_with(cfg(), 1 << 40);
+    let data = pattern(3 * CU + 1000, 9);
+    let w = early_file(&e, &data);
+    e.tier.upload_pass().unwrap();
+    assert!(has_line(
+        &m,
+        "tierfs_chunks_reuploaded_total{rule=\"default\"} 0"
+    ));
+    // Chunk 0 is written after its upload and uploaded again.
+    w.write_at(b"x", 7).unwrap();
+    e.tier.upload_pass().unwrap();
+    assert!(has_line(
+        &m,
+        "tierfs_chunks_reuploaded_total{rule=\"default\"} 1"
+    ));
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).unwrap(), 3);
+    // A write into chunk 1 brings it back; ensure_l1 the other two.
+    w.write_at(b"y", C + 7).unwrap();
+    assert!(has_line(
+        &m,
+        "tierfs_chunks_refilled_total{cause=\"write\",rule=\"default\"} 1"
+    ));
+    e.tier.ensure_l1(E).unwrap();
+    assert!(has_line(
+        &m,
+        "tierfs_chunks_refilled_total{cause=\"fill\",rule=\"default\"} 2"
+    ));
+    // Chunk 1 is dirty: its next upload is a re-upload too.
+    e.tier.upload_pass().unwrap();
+    assert!(has_line(
+        &m,
+        "tierfs_chunks_reuploaded_total{rule=\"default\"} 2"
+    ));
+}

@@ -138,6 +138,14 @@
 //!   in `upload_bytes_total`.
 //! - `chunks_punched_total{rule}`: uploaded chunks punched out of L1 by the
 //!   second eviction stage.
+//! - `chunks_reuploaded_total{rule}`: chunk uploads of chunks that an
+//!   earlier upload had put into the same L2 blob already (written again
+//!   after their upload). With `chunks_uploaded_early_total` it shows how
+//!   often writes hit chunks after `chunk_quiet`.
+//! - `chunks_refilled_total{cause, rule}`: punched chunks brought back from
+//!   L2 into L1, because a write touched them (`cause="write"`) or because
+//!   the whole blob was brought back (`cause="fill"`: `ensure_l1` or an
+//!   admitted read).
 //! - `chunk_hash_mismatches_total{rule}`: whole chunks read from L2 (to
 //!   bring them back into L1, or by a whole-blob fetch) whose digest did not
 //!   match the one stored at their upload. The read failed with `EIO` and
@@ -345,6 +353,34 @@ struct SourceRuleLabels {
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct RuleLabels {
     rule: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct CauseRuleLabels {
+    cause: &'static str,
+    rule: String,
+}
+
+/// Why punched chunks were brought back from L2 into L1: the values of the
+/// `cause` label of `chunks_refilled_total`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Refill {
+    /// A write touched the chunk.
+    Write,
+    /// The whole blob was brought back into L1: `ensure_l1` (a writer, the
+    /// pin thread) or an admitted read.
+    Fill,
+}
+
+impl Refill {
+    pub const ALL: [Refill; 2] = [Refill::Write, Refill::Fill];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Refill::Write => "write",
+            Refill::Fill => "fill",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -636,6 +672,8 @@ pub struct Metrics {
     chunks_uploaded_early: Family<RuleLabels, Counter>,
     chunks_punched: Family<RuleLabels, Counter>,
     chunk_hash_mismatches: Family<RuleLabels, Counter>,
+    chunks_reuploaded: Family<RuleLabels, Counter>,
+    chunks_refilled: Family<CauseRuleLabels, Counter>,
     write_wait_seconds: HistogramFamily<RuleLabels>,
     write_wait_timeouts: Family<RuleLabels, Counter>,
     dirty_blobs: U64Gauge,
@@ -754,6 +792,8 @@ impl Metrics {
             chunks_uploaded_early: Family::default(),
             chunks_punched: Family::default(),
             chunk_hash_mismatches: Family::default(),
+            chunks_reuploaded: Family::default(),
+            chunks_refilled: Family::default(),
             write_wait_seconds: Family::new_with_constructor(wait_histogram),
             write_wait_timeouts: Family::default(),
             dirty_blobs: U64Gauge::default(),
@@ -837,6 +877,7 @@ impl Metrics {
                 &self.chunks_uploaded_early,
                 &self.chunks_punched,
                 &self.chunk_hash_mismatches,
+                &self.chunks_reuploaded,
                 &self.write_wait_timeouts,
             ] {
                 let _ = f.get_or_create(&l);
@@ -854,6 +895,12 @@ impl Metrics {
             let _ = self.l1_resident_bytes.get_or_create(&l);
             let _ = self.l1_resident_blobs.get_or_create(&l);
             let _ = self.chunks_dirty.get_or_create(&l);
+            for c in Refill::ALL {
+                let _ = self.chunks_refilled.get_or_create(&CauseRuleLabels {
+                    cause: c.as_str(),
+                    rule: l.rule.clone(),
+                });
+            }
             for a in Admission::ALL {
                 let _ = self.fetch_admissions.get_or_create(&ReasonRuleLabels {
                     reason: a.as_str(),
@@ -1047,6 +1094,16 @@ impl Metrics {
             "chunks_punched",
             "Uploaded chunks punched out of L1 by the second eviction stage, by rule",
             self.chunks_punched.clone(),
+        );
+        r.register(
+            "chunks_reuploaded",
+            "Chunk uploads of chunks that an earlier upload had put into the same L2 blob already, by rule",
+            self.chunks_reuploaded.clone(),
+        );
+        r.register(
+            "chunks_refilled",
+            "Punched chunks brought back from L2 into L1, by cause (write: a write touched them; fill: the blob was brought back into L1) and rule",
+            self.chunks_refilled.clone(),
         );
         r.register(
             "chunk_hash_mismatches",
@@ -1327,6 +1384,26 @@ impl Metrics {
     pub fn chunk_punched(&self, id: BlobId) {
         let l = self.rule_labels(self.coverage.rule_of(id).unwrap_or(RuleLabel::UNTRACKED));
         self.chunks_punched.get_or_create(&l).inc();
+    }
+
+    /// A chunk of blob `id` that an earlier upload had put into its L2 blob
+    /// was uploaded again.
+    pub fn chunk_reuploaded(&self, id: BlobId) {
+        let l = self.rule_labels(self.coverage.rule_of(id).unwrap_or(RuleLabel::UNTRACKED));
+        self.chunks_reuploaded.get_or_create(&l).inc();
+    }
+
+    /// `n` punched chunks of blob `id` were brought back into L1.
+    pub fn chunks_refilled(&self, id: BlobId, cause: Refill, n: u64) {
+        let rule = self
+            .rule_labels(self.coverage.rule_of(id).unwrap_or(RuleLabel::UNTRACKED))
+            .rule;
+        self.chunks_refilled
+            .get_or_create(&CauseRuleLabels {
+                cause: cause.as_str(),
+                rule,
+            })
+            .inc_by(n);
     }
 
     /// A chunk of blob `id` read from L2 did not match its stored digest.

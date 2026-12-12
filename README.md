@@ -215,6 +215,16 @@ Chunks and write waits, all with a `rule` label:
 - `tierfs_chunks_uploaded_early_total`: chunks of `upload_early` files
   uploaded while the file could still be written.
 - `tierfs_chunks_punched_total`: uploaded chunks punched out of L1.
+- `tierfs_chunks_reuploaded_total`: chunk uploads of chunks that were
+  uploaded before and written again since. Compared with
+  `tierfs_chunks_uploaded_early_total`, it shows how often writes come back
+  to a chunk after `chunk_quiet`.
+- `tierfs_chunks_refilled_total{cause}`: punched chunks brought back from
+  L2, because a write touched them (`cause="write"`) or the whole file was
+  brought back into L1 (`cause="fill"`, a fetch for a writer, the pin thread
+  or an admitted read).
+- `tierfs_chunk_hash_mismatches_total`: chunks read back from L2 that did
+  not match the digest of their upload (the read failed with `EIO`).
 - `tierfs_write_wait_seconds`: how long writes waited for L1 space, and
   `tierfs_write_wait_timeouts_total` the writes that gave up.
 
