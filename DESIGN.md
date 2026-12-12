@@ -484,7 +484,9 @@ The draft has these known gaps, collected from the crate docs:
 - The pin thread brings every punched chunk of a pinned blob back into L1
   after a rename, link or copy in its subtree, also for `upload_early`
   files.
-- A write that copies a punched chunk back from L2 holds the inode's state
-  lock while it reads L2, so other handles of that file wait for it.
+- A write copies the punched chunks it touches back from L2 before it
+  locks the file's state, so other handles do not wait for L2. If the
+  evictor punches such a chunk again before the write locks the state, the
+  write copies it under the lock, and the other handles wait for that copy.
 - The second eviction stage needs an L1 filesystem that can punch holes.
   Without it, the stage turns itself off after the first attempt.

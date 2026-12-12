@@ -315,6 +315,28 @@ impl Drop for WriteMark<'_> {
     }
 }
 
+/// The chunks that a write of `start..end` touches, with the length
+/// `new_size` after it (`None`: the length grows to `end` if needed): the
+/// chunks of the range, and the chunk at the end of the shorter length if
+/// the length changes. Only chunks that exist now.
+fn touched_chunks(map: &ChunkMap, start: u64, end: u64, new_size: Option<u64>) -> BTreeSet<u64> {
+    let g = map.geometry;
+    let old = map.size;
+    let count = map.count();
+    let mut touched: BTreeSet<u64> = BTreeSet::new();
+    if let Some((a, b)) = g.span(start, end) {
+        touched.extend((a..=b).filter(|&i| i < count));
+    }
+    let target = new_size.unwrap_or(old.max(end));
+    if target != old {
+        let b = ChunkMap::boundary(g, old, target);
+        if b < count {
+            touched.insert(b);
+        }
+    }
+    touched
+}
+
 /// What one chunk upload did.
 enum ChunkUpload {
     /// The chunk is clean now.
@@ -471,20 +493,7 @@ impl Tier {
     ) -> Result<WriteMark<'_>> {
         loop {
             let mut st = cell.lock();
-            let g = st.map.geometry;
-            let old = st.map.size;
-            let count = st.map.count();
-            let mut touched: BTreeSet<u64> = BTreeSet::new();
-            if let Some((a, b)) = g.span(start, end) {
-                touched.extend((a..=b).filter(|&i| i < count));
-            }
-            let target = new_size.unwrap_or(old.max(end));
-            if target != old {
-                let b = ChunkMap::boundary(g, old, target);
-                if b < count {
-                    touched.insert(b);
-                }
-            }
+            let touched = touched_chunks(&st.map, start, end, new_size);
             if touched
                 .iter()
                 .any(|&i| st.mem.get(i as usize).is_some_and(|m| m.filling))
@@ -659,6 +668,91 @@ impl Tier {
     /// registered). Returns false, doing nothing, if no chunk of the blob
     /// is in L1 any more once it has the claim (it was evicted whole): the
     /// caller fetches the whole blob then.
+    /// Brings the chunks that a write of `start..end` (with the length
+    /// `new_size` after it, see `begin_write`) touches and that were punched
+    /// out of L1 back from L2, before the write takes the inode's state
+    /// lock: a slow or hung L2 then holds up this write only, not the other
+    /// handles of the file. The write's handle is registered as a writer,
+    /// so no eviction takes the L1 file meanwhile. Does nothing if the blob
+    /// has no cell (it was not opened) or no punched chunk, or no chunk in
+    /// L1 at all (the write fetches it whole). If the evictor punches a
+    /// chunk again before the write locks the state, `begin_write` brings it
+    /// back once more, then under the lock.
+    pub(crate) fn prefill(
+        &self,
+        id: BlobId,
+        start: u64,
+        end: u64,
+        new_size: Option<u64>,
+    ) -> Result<()> {
+        let Some(cell) = lock(&self.chunks).get(&id).cloned() else {
+            return Ok(());
+        };
+        if cell.holes.load(Ordering::SeqCst) == 0 {
+            return Ok(());
+        }
+        let pick = |st: &ChunkState| -> Vec<u64> {
+            if !st.map.l1.any() {
+                return Vec::new();
+            }
+            touched_chunks(&st.map, start, end, new_size)
+                .into_iter()
+                .filter(|&i| !st.map.l1.get(i) && !st.map.dirty.get(i))
+                .collect()
+        };
+        if pick(&cell.lock()).is_empty() {
+            return Ok(());
+        }
+        let l1 = self.l1.open(id, true)?;
+        self.fill_chunks(&cell, &*l1, pick)?;
+        Ok(())
+    }
+
+    /// Copies the chunks that `pick` chooses (under the cell lock) from L2
+    /// into `l1`, marks them in L1 and persists that. Waits while one of
+    /// them is being brought back by another thread. Returns how many it
+    /// copied.
+    fn fill_chunks(
+        &self,
+        cell: &ChunkCell,
+        l1: &dyn BlobFile,
+        pick: impl Fn(&ChunkState) -> Vec<u64>,
+    ) -> Result<usize> {
+        loop {
+            let mut st = cell.lock();
+            let missing = pick(&st);
+            if missing
+                .iter()
+                .any(|&i| st.mem.get(i as usize).is_some_and(|m| m.filling))
+            {
+                drop(cell.cv.wait(st).unwrap_or_else(|e| e.into_inner()));
+                continue;
+            }
+            if missing.is_empty() {
+                return Ok(0);
+            }
+            for &i in &missing {
+                st.mem[i as usize].filling = true;
+            }
+            drop(st);
+            let r = self.refill(cell, l1, &missing);
+            let mut st = cell.lock();
+            for &i in &missing {
+                if let Some(m) = st.mem.get_mut(i as usize) {
+                    m.filling = false;
+                }
+            }
+            cell.cv.notify_all();
+            r?;
+            for &i in &missing {
+                st.map.l1.set(i, true);
+            }
+            cell.set_holes(&st);
+            self.meta.write_chunks(cell.id, &st.map, None)?;
+            return Ok(missing.len());
+        }
+    }
+
     pub(crate) fn fill_l1(&self, cell: &Arc<ChunkCell>) -> Result<bool> {
         let id = cell.id;
         let _inflight = {
@@ -674,44 +768,17 @@ impl Tier {
         if !cell.lock().map.l1.any() {
             return Ok(false);
         }
-        let l1: Arc<dyn BlobFile> = Arc::from(self.l1.open(id, true)?);
-        loop {
-            let mut st = cell.lock();
-            if st.mem.iter().any(|m| m.filling) {
-                drop(cell.cv.wait(st).unwrap_or_else(|e| e.into_inner()));
-                continue;
-            }
-            let missing: Vec<u64> = (0..st.map.count())
+        let l1 = self.l1.open(id, true)?;
+        let n = self.fill_chunks(cell, &*l1, |st| {
+            (0..st.map.count())
                 .filter(|&i| !st.map.l1.get(i) && !st.map.dirty.get(i))
-                .collect();
-            if missing.is_empty() {
-                return Ok(true);
-            }
-            for &i in &missing {
-                st.mem[i as usize].filling = true;
-            }
-            drop(st);
-            let r = self.refill(cell, &*l1, &missing);
-            let mut st = cell.lock();
-            for &i in &missing {
-                if let Some(m) = st.mem.get_mut(i as usize) {
-                    m.filling = false;
-                }
-            }
-            cell.cv.notify_all();
-            r?;
-            for &i in &missing {
-                st.map.l1.set(i, true);
-            }
-            cell.set_holes(&st);
-            self.meta.write_chunks(id, &st.map, None)?;
+                .collect()
+        })?;
+        if n > 0 {
             self.fetch_gen.fetch_add(1, Ordering::SeqCst);
-            info!(
-                "tier: brought {} chunks of blob {id} back into L1",
-                missing.len()
-            );
-            return Ok(true);
+            info!("tier: brought {n} chunks of blob {id} back into L1");
         }
+        Ok(true)
     }
 
     // -- chunk uploads -------------------------------------------------------

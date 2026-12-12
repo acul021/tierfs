@@ -257,9 +257,12 @@
 //! Invariants: a dirty chunk is in L1, a chunk that is not dirty is in L2,
 //! and L2 is only read where `l2` is set.
 //!
-//! Writes (`begin_write`, `WriteMark::finish`). Under the inode's state
-//! lock, a write first brings the chunks it touches that are not in L1 back
-//! from L2 (into the L1 file in place), then marks them dirty and in L1
+//! Writes (`prefill`, `begin_write`, `WriteMark::finish`). Before it takes
+//! the inode's state lock, a write brings the chunks it touches that were
+//! punched out of L1 back from L2 (into the L1 file in place, `prefill`), so
+//! a slow L2 does not block the other handles of the file. Under the state
+//! lock it brings back what was punched again in between (rare), then marks
+//! the touched chunks dirty and in L1
 //! and counts itself in their `writing`, persisting the bits before the
 //! data reaches L1 if that changed anything. After the data write it
 //! resizes the bits (new chunks are dirty holes; the chunk that holds the
@@ -4017,8 +4020,11 @@ impl Handle {
         if !self.write {
             return Err(Error::Invalid("handle not opened for writing".into()));
         }
+        let id = self.blob_id();
         // Held until the data is in L1.
-        let _space = self.tier.wait_for_write_space(self.blob_id(), start, end)?;
+        let _space = self.tier.wait_for_write_space(id, start, end)?;
+        // Punched chunks come back from L2 without the state lock.
+        self.tier.prefill(id, start, end, new_len)?;
         let mut orphaned = Vec::new();
         let r = self.modify_inner(start, end, new_len, op, &mut orphaned);
         self.tier.delete_blobs(&orphaned);

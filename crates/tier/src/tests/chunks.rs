@@ -1122,3 +1122,38 @@ fn a_whole_fetch_checks_the_digests_before_it_commits() {
     e.tier.ensure_l1(A).expect("ensure_l1");
     assert_eq!(e.l1.get(A).as_deref(), Some(&data[..]));
 }
+
+#[test]
+fn a_write_brings_punched_chunks_back_without_the_state_lock() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 7);
+    let w = early_file(&e, &data);
+    e.tier.upload_pass().unwrap();
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).unwrap(), 3);
+    let r = Arc::new(e.tier.open_ino(EINO, false).expect("open reader"));
+    // L2 hangs on the next read of the blob.
+    let (started, resume) = e.l2.arm_gate(E);
+    let writer = {
+        let w = Arc::clone(&w);
+        std::thread::spawn(move || w.write_at(b"x", C + 1))
+    };
+    started.recv().expect("refill started");
+    // Another handle of the file reads its chunk in L1 meanwhile.
+    let (tx, rx) = mpsc::channel();
+    {
+        let r = Arc::clone(&r);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 10];
+            tx.send(r.read_at(&mut buf, 3 * C).map(|_| buf)).ok();
+        });
+    }
+    let got = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the reader waited for the refill");
+    assert_eq!(&got.expect("read")[..], &data[3 * CU..3 * CU + 10]);
+    resume.send(()).expect("resume");
+    writer.join().expect("join").expect("write");
+    let mut want = data.clone();
+    want[CU + 1] = b'x';
+    assert_eq!(read_range(&r, 0, want.len()), want);
+}
