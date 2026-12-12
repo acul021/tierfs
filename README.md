@@ -640,7 +640,9 @@ Keep the migrated database and the newer binary, or fix the problem forward.
 To check, run `tierfs fsck` with the newer binary while the service is
 stopped (after `install.sh --rollback` that binary is
 `/usr/local/bin/tierfs.prev`). It ends with a line on the rollback of the
-database to the newest copy (`<db>.v2.bak` or `<db>.v1.bak`): "safe now"
+database to the newest copy by modification time (`<db>.v2.bak` or
+`<db>.v1.bak`; if both have the same time, the one of the higher version,
+`<db>.v2.bak`): "safe now"
 if every blob still has the size and
 chunk state of the copy and every file, directory and link reachable from
 the root its entries, kind, size, mode, owner, mtime and link target,
@@ -648,7 +650,8 @@ otherwise "NOT safe" with the number of blobs that changed, are new or are
 gone and the number of inodes that differ. Roll back the database only
 after "safe now": with the service stopped, move the migrated database
 aside (`<db>`, and `<db>-wal` and `<db>-shm` if they exist), copy the
-copy (`<db>.v2.bak` or `<db>.v1.bak`) to `<db>`, then start the service.
+backup that fsck named (`<db>.v2.bak` or `<db>.v1.bak`) to `<db>`, then
+start the service.
 
 The metadata then goes back to its state at the upgrade; after "safe now"
 that is the state the migrated database had. Run `tierfs fsck` (the

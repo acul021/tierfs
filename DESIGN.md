@@ -265,7 +265,9 @@ chunks of the encrypted format. A chunk holds whole slots, and slots do
 not depend on the chunk geometry. The slot is the unit of an upload; the
 chunk stays the unit of the bits, of loading and of punching. The
 metadata keeps one `data` bit per slot, in a row per chunk: the slot was
-uploaded with data. A slot of zeros is uploaded as a hole and has no bit.
+uploaded with data. A slot of zeros has no bit. A slot upload leaves a
+hole in L2 there, a whole-blob upload writes the zeros; a read returns
+zeros for a slot without the bit either way, without a look at L2.
 The bits of a clean chunk describe its L2 copy, those of a dirty chunk
 nothing. A chunk uploaded before the bits existed is `unchecked`: its
 bits are unknown until its next upload.

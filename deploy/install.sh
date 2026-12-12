@@ -153,10 +153,12 @@ rollback() {
     cat <<EOF
 
 The metadata database was not touched. If the newer version migrated it,
-the previous binary refuses it, and restoring the copy that tierfs fsck
-names (<db>.v2.bak after an upgrade from 0.2.x, <db>.v1.bak from older
-releases) is only safe if nothing changed since the upgrade. Step 4 below checks that,
-between the stop and the start.
+the previous binary refuses it. Restoring the backup that tierfs fsck
+names is only safe if nothing changed since the upgrade. It names the
+newest backup by modification time, the one of the higher version if two
+have the same time: <db>.v2.bak after an upgrade from 0.2.x, <db>.v1.bak
+from older releases. Step 4 below checks that, between the stop and the
+start.
 EOF
     print_restart_steps rollback
 }

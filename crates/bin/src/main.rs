@@ -196,9 +196,10 @@ fn fsck_to(config: &Path, out: &mut impl std::io::Write) -> Result<bool> {
 
 /// For a migrated database with a copy of an older version next to it
 /// (see `tierfs_meta::backup_path`): the copy, and whether a rollback to
-/// it is safe. The newest copy of a version older than the database counts
-/// (`<db>.v2.bak` from the migration of version 2, `<db>.v1.bak` from one
-/// of version 1). `None` without such a copy.
+/// it is safe. The newest copy of a version older than the database by
+/// modification time counts, the one of the higher version if two have
+/// the same time (`<db>.v2.bak` from the migration of version 2,
+/// `<db>.v1.bak` from one of version 1). `None` without such a copy.
 fn rollback_state(db: &Path, meta: &SqliteMeta) -> Option<(PathBuf, Result<fsck::Rollback>)> {
     // The migration names the copy after the database file with symbolic
     // links resolved.

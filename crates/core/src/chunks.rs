@@ -26,8 +26,10 @@
 //!
 //! Slots. Below the chunks, a blob is split into slots of [`SLOT_SIZE`]
 //! (64 KiB, the plaintext chunks of the encrypted store). The map has one
-//! `data` bit per slot: the slot was uploaded to L2 with data (a slot of
-//! zeros is uploaded as a hole and has no bit). The bits of a clean chunk
+//! `data` bit per slot: the slot was uploaded to L2 with data. A slot of
+//! zeros has no bit: a slot upload leaves a hole in L2 there, a whole-blob
+//! upload writes the zeros, and a read returns zeros for it either way
+//! without a look at L2. The bits of a clean chunk
 //! describe its L2 copy; those of a dirty chunk say nothing. A chunk whose
 //! `unchecked` bit is set has unknown data bits (it was uploaded before the
 //! bits existed): nothing is checked for it until its next upload. Slots
