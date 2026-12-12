@@ -1533,3 +1533,111 @@ fn the_eviction_of_a_partly_punched_blob_counts_its_l1_part() {
         m.encode().unwrap()
     );
 }
+
+/// Waits until a length change of `id` waits for a fill to end, or the
+/// thread `t` that makes it is done (it did not wait).
+fn await_resize_waiter<T>(e: &Env, id: BlobId, t: &std::thread::JoinHandle<T>) {
+    let cell = e.tier.chunk_cell(id).expect("cell");
+    let t0 = Instant::now();
+    while cell.lock().resize_waiting == 0 && !t.is_finished() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "no length change waits"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn truncate_and_regrow_wait_for_a_prefill() {
+    let e = env();
+    let data = pattern(3 * CU + 7, 6);
+    let w = early_file(&e, &data);
+    e.tier.upload_pass().expect("upload");
+    e.tier.punch_pass(u64::MAX, 0).expect("punch");
+    assert!(!e.meta.map(E).l1.get(1));
+    let w2 = Arc::new(e.tier.open_ino(EINO, true).expect("open"));
+    let (started, resume) = e.l2.arm_gate(E);
+    let w1 = Arc::clone(&w);
+    let t = std::thread::spawn(move || w1.write_at(b"abc", C + 200));
+    // The prefill of chunk 1 is reading L2 now.
+    started.recv().unwrap();
+    let w3 = Arc::clone(&w2);
+    let t2 = std::thread::spawn(move || {
+        w3.set_len(100)?;
+        w3.set_len(3 * C)?;
+        w3.write_at(b"NEW", C + 100)
+    });
+    await_resize_waiter(&e, E, &t2);
+    resume.send(()).unwrap();
+    t.join().unwrap().expect("write");
+    t2.join().unwrap().expect("truncate, grow, write");
+    // The truncation holds the inode's state lock while it waits, so the
+    // write of "abc" comes after it (before or after the regrow).
+    let got = read_range(&w2, 0, 3 * CU);
+    let mut want = vec![0u8; 3 * CU];
+    want[..100].copy_from_slice(&data[..100]);
+    want[CU + 100..CU + 103].copy_from_slice(b"NEW");
+    want[CU + 200..CU + 203].copy_from_slice(b"abc");
+    assert_eq!(got.len(), want.len());
+    let bad: Vec<usize> = (0..want.len())
+        .filter(|&i| got[i] != want[i])
+        .take(5)
+        .collect();
+    assert!(bad.is_empty(), "first wrong bytes at {bad:?}");
+    assert_eq!(e.meta.map(E).size, 3 * C);
+}
+
+#[test]
+fn truncate_waits_for_a_prefill_and_leaves_no_stale_bytes() {
+    let e = env();
+    let data = pattern(3 * CU + 7, 6);
+    let w = early_file(&e, &data);
+    e.tier.upload_pass().expect("upload");
+    e.tier.punch_pass(u64::MAX, 0).expect("punch");
+    let w2 = Arc::new(e.tier.open_ino(EINO, true).expect("open"));
+    let (started, resume) = e.l2.arm_gate(E);
+    let w1 = Arc::clone(&w);
+    let t = std::thread::spawn(move || w1.write_at(b"abc", C + 200));
+    started.recv().unwrap();
+    let w3 = Arc::clone(&w2);
+    let t2 = std::thread::spawn(move || w3.set_len(100));
+    await_resize_waiter(&e, E, &t2);
+    resume.send(()).unwrap();
+    t.join().unwrap().expect("write");
+    t2.join().unwrap().expect("truncate");
+    // The truncation holds the inode's state lock while it waits, so the
+    // write of "abc" comes after it, and nothing of the old chunk 1 shows.
+    assert_eq!(e.meta.map(E).size, C + 203);
+    assert_eq!(e.l1.get(E).expect("l1").len() as u64, C + 203);
+    let mut want = vec![0u8; CU + 203];
+    want[..100].copy_from_slice(&data[..100]);
+    want[CU + 200..].copy_from_slice(b"abc");
+    assert_eq!(read_range(&w2, 0, CU + 300), want);
+}
+
+#[test]
+fn truncate_and_regrow_wait_for_fill_l1() {
+    let e = env();
+    let data = pattern(3 * CU + 7, 6);
+    let w = early_file(&e, &data);
+    e.tier.upload_pass().expect("upload");
+    e.tier.punch_pass(u64::MAX, 0).expect("punch");
+    w.write_at(b"q", 5).expect("dirty chunk 0");
+    let (started, resume) = e.l2.arm_gate(E);
+    let tier = Arc::clone(&e.tier);
+    let t = std::thread::spawn(move || tier.ensure_l1(E));
+    started.recv().unwrap();
+    let w1 = Arc::clone(&w);
+    let t2 = std::thread::spawn(move || {
+        w1.set_len(100)?;
+        w1.set_len(3 * C)?;
+        w1.write_at(b"NEW", C + 100)
+    });
+    await_resize_waiter(&e, E, &t2);
+    resume.send(()).unwrap();
+    t.join().unwrap().expect("fill");
+    t2.join().unwrap().expect("truncate, grow, write");
+    assert_eq!(read_range(&w, C + 100, 3), b"NEW".to_vec());
+    assert_eq!(read_range(&w, C, 100), vec![0u8; 100]);
+}

@@ -278,6 +278,17 @@
 //! every chunk it touched and persists the bits with the write time. A
 //! truncation touches the chunk at its new end the same way.
 //!
+//! Fills and length changes exclude each other. A fill (the copy of chunks
+//! from L2 into L1 by `prefill`, `fill_l1`, or a `begin_write` that changes
+//! no length) runs without the cell lock, and the first two without the
+//! state lock. A truncation holds its cell (`ChunkCell::hold_resize`) from
+//! `begin_write` until it is recorded: it waits for the running fills, and
+//! new fills wait for it. Otherwise a shrink under a fill would get stale
+//! bytes written past its new end, and a shrink and regrow would drop the
+//! fill's marks, so a write into the regrown chunk would be overwritten by
+//! the fill. Growth by a write needs no hold: it touches the chunk at the
+//! old end, so it waits for a fill of that chunk like any write.
+//!
 //! Reads. An L1 file of a state is a `MixedFile`: while no chunk of the
 //! blob is out of L1 (`ChunkCell::holes` is 0) it reads the L1 file
 //! directly; otherwise it splits the read by chunk and takes the chunks
@@ -368,7 +379,8 @@
 //! I/O (the punch itself is the exception: one `fallocate`). The `punch`
 //! lock comes before the cell lock; readers take it without a state lock,
 //! and the evictor only tries it. A claim (the `busy` map) comes before
-//! the cell lock.
+//! the cell lock. A truncation's hold comes after the state lock; a fill
+//! holds no state lock and waits for no claim while it runs.
 //!
 //! # Metrics
 //!

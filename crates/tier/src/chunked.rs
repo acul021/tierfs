@@ -49,6 +49,20 @@ pub(crate) struct ChunkState {
     /// that raced a write creates the L2 blob and leaves every bit clear,
     /// and the next chunk upload must not create (and replace) it again.
     pub(crate) l2_blob: bool,
+    /// Fills in progress: copies of chunks from L2 into L1 (`fill_chunks`,
+    /// and the refills of `begin_write` that change no length). They run
+    /// without the cell lock, and the fills of `prefill` and `fill_l1`
+    /// without the inode's state lock as well.
+    pub(crate) fills: u32,
+    /// A length change (a truncation) holds the cell (`ResizeHold`): no
+    /// fill runs meanwhile. A shrink under a running fill would have the
+    /// fill write stale bytes past the new end, and a shrink and regrow
+    /// would drop the fill's `filling` marks, so a write into the regrown
+    /// chunk would not wait for it and the fill would then overwrite it.
+    pub(crate) resizing: bool,
+    /// Length changes that wait for the fills to end. New fills wait for
+    /// them, so a stream of fills cannot starve a truncation.
+    pub(crate) resize_waiting: u32,
 }
 
 impl ChunkState {
@@ -66,7 +80,8 @@ impl ChunkState {
 pub(crate) struct ChunkCell {
     pub(crate) id: BlobId,
     pub(crate) st: Mutex<ChunkState>,
-    /// Signalled when a chunk's `filling` ends.
+    /// Signalled when a chunk's `filling` ends, and when a length change
+    /// lets go of the cell.
     pub(crate) cv: Condvar,
     /// Chunks not in L1. Reads take the plain L1 path while it is 0.
     pub(crate) holes: AtomicU64,
@@ -105,6 +120,19 @@ impl ChunkCell {
         self.holes.store(st.map.holes(), Ordering::SeqCst);
     }
 
+    /// Waits until no fill runs, then holds the cell for a length change
+    /// until the returned value is dropped (see `ChunkState::resizing`).
+    pub(crate) fn hold_resize(self: &Arc<Self>) -> ResizeHold {
+        let mut st = self.lock();
+        st.resize_waiting += 1;
+        while st.resizing || st.fills > 0 {
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.resize_waiting -= 1;
+        st.resizing = true;
+        ResizeHold(Arc::clone(self))
+    }
+
     /// Bytes of the chunks that are neither in L1 nor dirty: what bringing
     /// the blob back into L1 copies.
     pub(crate) fn missing_bytes(&self) -> u64 {
@@ -116,6 +144,16 @@ impl ChunkCell {
                 b - a
             })
             .sum()
+    }
+}
+
+/// A length change's hold of a cell (`ChunkCell::hold_resize`).
+pub(crate) struct ResizeHold(Arc<ChunkCell>);
+
+impl Drop for ResizeHold {
+    fn drop(&mut self) {
+        self.0.lock().resizing = false;
+        self.0.cv.notify_all();
     }
 }
 
@@ -256,6 +294,9 @@ pub(crate) struct WriteMark<'a> {
     cell: Arc<ChunkCell>,
     touched: Vec<u64>,
     done: bool,
+    /// A length change keeps fills away until it is recorded. Declared
+    /// last: dropped after everything else, never under the cell lock.
+    _resize: Option<ResizeHold>,
 }
 
 impl WriteMark<'_> {
@@ -406,6 +447,9 @@ impl Tier {
                 mem: vec![ChunkMem::default(); map.count() as usize],
                 l2_blob: map.l2.any(),
                 map,
+                fills: 0,
+                resizing: false,
+                resize_waiting: 0,
             };
             let cell = Arc::new(ChunkCell {
                 id,
@@ -582,12 +626,16 @@ impl Tier {
         end: u64,
         new_size: Option<u64>,
     ) -> Result<WriteMark<'_>> {
+        // A truncation holds the cell against fills until it is recorded.
+        let mut resize = new_size.map(|_| cell.hold_resize());
         loop {
             let mut st = cell.lock();
             let touched = touched_chunks(&st.map, start, end, new_size);
-            if touched
-                .iter()
-                .any(|&i| st.mem.get(i as usize).is_some_and(|m| m.filling))
+            let fill_blocked = resize.is_none() && (st.resizing || st.resize_waiting > 0);
+            if fill_blocked
+                || touched
+                    .iter()
+                    .any(|&i| st.mem.get(i as usize).is_some_and(|m| m.filling))
             {
                 // Another thread brings a chunk back right now.
                 drop(cell.cv.wait(st).unwrap_or_else(|e| e.into_inner()));
@@ -605,6 +653,10 @@ impl Tier {
                 for &i in &missing {
                     st.mem[i as usize].filling = true;
                 }
+                let counted = resize.is_none();
+                if counted {
+                    st.fills += 1;
+                }
                 drop(st);
                 let r = self.refill(cell, l1, &missing);
                 st = cell.lock();
@@ -612,6 +664,9 @@ impl Tier {
                     if let Some(m) = st.mem.get_mut(i as usize) {
                         m.filling = false;
                     }
+                }
+                if counted {
+                    st.fills -= 1;
                 }
                 cell.cv.notify_all();
                 r?;
@@ -651,6 +706,7 @@ impl Tier {
                 cell: Arc::clone(cell),
                 touched: touched.into_iter().filter(|&i| i < count).collect(),
                 done: false,
+                _resize: resize.take(),
             };
             if changed {
                 // A crash after the data write must not leave a clean chunk
@@ -828,6 +884,12 @@ impl Tier {
     ) -> Result<usize> {
         loop {
             let mut st = cell.lock();
+            // No length change while the chunks are copied, see
+            // `ChunkState::resizing`.
+            if st.resizing || st.resize_waiting > 0 {
+                drop(cell.cv.wait(st).unwrap_or_else(|e| e.into_inner()));
+                continue;
+            }
             let missing = pick(&st);
             if missing
                 .iter()
@@ -842,6 +904,7 @@ impl Tier {
             for &i in &missing {
                 st.mem[i as usize].filling = true;
             }
+            st.fills += 1;
             drop(st);
             let r = self.refill(cell, l1, &missing);
             let mut st = cell.lock();
@@ -850,6 +913,7 @@ impl Tier {
                     m.filling = false;
                 }
             }
+            st.fills -= 1;
             cell.cv.notify_all();
             r?;
             for &i in &missing {

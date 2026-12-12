@@ -262,6 +262,11 @@ like reads of a file that is not in L1 at all (see "Reads, uploads and
 fetches"). An admitted file is not fetched whole: a fetch worker copies
 only its missing chunks back into the L1 file, since the chunks in L1 may
 be newer than L2. Writes into a punched chunk copy it back from L2 first.
+A truncation waits until no chunk is being copied back into the file, and
+new copies wait until the truncation is recorded. A copy that ran across
+a shrink would write the old bytes past the new end, and one that ran
+across a shrink and a regrow would overwrite a write into the regrown
+range.
 
 ## Eviction
 
