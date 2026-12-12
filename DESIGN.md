@@ -647,10 +647,16 @@ tierfs is correct only under these assumptions:
   takes an exclusive lock on `<db>.lock` and refuses to start if another
   process holds it for more than 2 seconds. The lock file sits next to the
   database file with every symlink of the configured path resolved, so two
-  paths of one database share it. `tierfs fsck` only reads the database; it
-  takes the lock shared for a moment before and after its scan, to tell
-  whether the filesystem is mounted (a daemon that starts meanwhile waits
-  for it).
+  paths of one database share it, and so do bind mounts of its directory
+  (the same lock file). A hard link of the database file in another
+  directory, or a bind mount of the file alone, has a lock file of its own
+  and is not supported (SQLite does not support it either: the WAL file
+  goes by the path). The daemon counts its start in the lock file. `tierfs
+  fsck` only reads the database; it takes the lock shared for a moment
+  before and after its scan, to tell whether the filesystem is mounted (a
+  daemon that starts meanwhile waits for it), and treats the filesystem as
+  mounted also if the count of starts changed between the two probes: a
+  daemon that started and ended during the scan.
 - Nothing outside tierfs changes the blobs. The encrypted store caches
   headers per open file, and `keep_cache` lets the kernel keep file pages
   across opens. An outside edit of a blob gives stale reads, even after a

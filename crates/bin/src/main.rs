@@ -19,9 +19,10 @@
 //!
 //! The daemon holds an exclusive `flock` on `<db>.lock` for its lifetime
 //! and refuses to start if another process holds it: one instance per
-//! database, L1 and L2. `fsck` only reads and does not take the lock. It
-//! checks whether a daemon holds it, with a shared `flock` that it drops at
-//! once, and warns in its report if so.
+//! database, L1 and L2, and counts its start in the file. `fsck` only reads
+//! and does not take the lock. It checks whether a daemon holds it, with a
+//! shared `flock` that it drops at once, before and after its scan, and
+//! warns in its report if a daemon held it or the count of starts moved.
 //!
 //! SIGINT, SIGTERM and SIGHUP unmount through fuser, which always detaches
 //! lazily (`umount2(MNT_DETACH)` as root, `fusermount3 -u -z` otherwise):
@@ -172,14 +173,17 @@ fn run_fsck(config: &Path) -> Result<bool> {
 
 /// Whether fsck must treat the filesystem as mounted, from the probes
 /// (`instance_running`) before and after its scan: if either saw a running
-/// instance, or either failed. A failed probe also gives a line for the
-/// report.
-fn mount_state(before: Result<bool>, after: Result<bool>) -> (bool, Option<String>) {
+/// instance, if a daemon started in between (the count of starts moved),
+/// or if either failed. A failed probe also gives a line for the report.
+fn mount_state(before: Result<Probe>, after: Result<Probe>) -> (bool, Option<String>) {
     let mut mounted = false;
     let mut errors = Vec::new();
+    if let (Ok(b), Ok(a)) = (&before, &after) {
+        mounted |= b.starts != a.starts;
+    }
     for r in [before, after] {
         match r {
-            Ok(m) => mounted |= m,
+            Ok(p) => mounted |= p.running,
             Err(e) => errors.push(e.to_string()),
         }
     }
@@ -421,16 +425,42 @@ fn lock_path(db: &Path) -> PathBuf {
 /// `tierfs fsck` probe holds it shared for a moment.
 const LOCK_RETRY: Duration = Duration::from_secs(2);
 
+/// The number of daemon starts that the lock file `file` records
+/// (`lock_instance`): the first number in it, 0 for an empty file (one of
+/// an older version).
+fn read_starts(file: &std::fs::File, path: &Path) -> Result<u64> {
+    use std::os::unix::fs::FileExt;
+    let mut buf = [0u8; 64];
+    let n = file
+        .read_at(&mut buf, 0)
+        .map_err(|e| Error::Other(format!("reading lock file {}: {e}", path.display())))?;
+    let text = String::from_utf8_lossy(&buf[..n]);
+    match text.split_whitespace().next() {
+        None => Ok(0),
+        Some(t) => t.parse().map_err(|_| {
+            Error::Other(format!(
+                "lock file {} does not start with a number: {text:?}",
+                path.display()
+            ))
+        }),
+    }
+}
+
 /// Takes an exclusive `flock` on `<db>.lock`, so only one tierfs instance
 /// serves a database (and its L1 and L2). The lock lasts as long as the
 /// returned file is open. Fails if another process holds it for longer
-/// than `wait`.
+/// than `wait`. Then counts the start in the file: the number of starts
+/// and the process id, at offset 0 in one write of fixed width. fsck
+/// compares the number before and after its scan, which tells it about a
+/// daemon that started and ended between its two probes of the lock.
 fn lock_instance(db: &Path, wait: Duration) -> Result<std::fs::File> {
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileExt;
     let path = lock_path(db);
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
+        .read(true)
         .write(true)
         .open(&path)
         .map_err(|e| Error::Other(format!("opening lock file {}: {e}", path.display())))?;
@@ -438,6 +468,12 @@ fn lock_instance(db: &Path, wait: Duration) -> Result<std::fs::File> {
     loop {
         // SAFETY: flock on a file descriptor we own.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            // A file that does not parse (damaged) starts over at 1: what
+            // counts for fsck is that the content changes.
+            let starts = read_starts(&file, &path).unwrap_or(0).wrapping_add(1);
+            let line = format!("{starts:020} {:010}\n", std::process::id());
+            file.write_all_at(line.as_bytes(), 0)
+                .map_err(|e| Error::Other(format!("writing lock file {}: {e}", path.display())))?;
             return Ok(file);
         }
         let e = std::io::Error::last_os_error();
@@ -455,16 +491,31 @@ fn lock_instance(db: &Path, wait: Duration) -> Result<std::fs::File> {
     }
 }
 
-/// True if a tierfs instance holds the lock file of the database `db`
-/// (`lock_instance`): the filesystem is mounted. Probes with a shared
-/// `flock` and drops it at once; creates nothing. A daemon that starts
-/// during the probe retries its lock for `LOCK_RETRY`.
-fn instance_running(db: &Path) -> Result<bool> {
+/// What a probe of the lock file of a database saw (`instance_running`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Probe {
+    /// A tierfs instance held the lock.
+    running: bool,
+    /// The daemon starts the lock file records (0 without a lock file).
+    starts: u64,
+}
+
+/// Whether a tierfs instance holds the lock file of the database `db`
+/// (`lock_instance`), so the filesystem is mounted, and how many daemon
+/// starts the file records. Probes with a shared `flock` and drops it at
+/// once; creates nothing. A daemon that starts during the probe retries
+/// its lock for `LOCK_RETRY`.
+fn instance_running(db: &Path) -> Result<Probe> {
     use std::os::fd::AsRawFd;
     let path = lock_path(db);
     let file = match std::fs::File::open(&path) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Probe {
+                running: false,
+                starts: 0,
+            })
+        }
         Err(e) => {
             return Err(Error::Other(format!(
                 "opening lock file {}: {e}",
@@ -473,14 +524,17 @@ fn instance_running(db: &Path) -> Result<bool> {
         }
     };
     // SAFETY: flock on a file descriptor we own; closing it drops the lock.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
-        return Ok(false);
-    }
-    let e = std::io::Error::last_os_error();
-    if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-        return Ok(true);
-    }
-    Err(Error::Other(format!("probing {}: {e}", path.display())))
+    let running = if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+        false
+    } else {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EWOULDBLOCK) {
+            return Err(Error::Other(format!("probing {}: {e}", path.display())));
+        }
+        true
+    };
+    let starts = read_starts(&file, &path)?;
+    Ok(Probe { running, starts })
 }
 
 fn run_mount(config: &Path) -> Result<()> {
@@ -707,14 +761,44 @@ mod tests {
     fn fsck_sees_a_running_instance() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("meta.sqlite");
-        assert!(!instance_running(&db).unwrap());
+        assert!(!instance_running(&db).unwrap().running);
         assert!(!dir.path().join("meta.sqlite.lock").exists());
         let held = lock_instance(&db, Duration::ZERO).unwrap();
-        assert!(instance_running(&db).unwrap());
+        assert!(instance_running(&db).unwrap().running);
         drop(held);
-        assert!(!instance_running(&db).unwrap());
+        assert!(!instance_running(&db).unwrap().running);
         // The probe leaves the lock free.
         drop(lock_instance(&db, Duration::ZERO).unwrap());
+    }
+
+    #[test]
+    fn fsck_sees_a_daemon_that_started_and_ended_between_its_probes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.sqlite");
+        // No lock file yet, and one that an older version left empty.
+        for old in [None, Some(&b""[..])] {
+            if let Some(content) = old {
+                std::fs::write(lock_path(&db), content).unwrap();
+            }
+            let before = instance_running(&db);
+            drop(lock_instance(&db, Duration::ZERO).unwrap());
+            let after = instance_running(&db);
+            assert!(!after.as_ref().unwrap().running);
+            assert_eq!(mount_state(before, after), (true, None));
+        }
+        // Every start counts; the probes in between see the same count.
+        let a = instance_running(&db).unwrap();
+        assert_eq!(a.starts, 1);
+        assert_eq!(mount_state(Ok(a), instance_running(&db)), (false, None));
+        drop(lock_instance(&db, Duration::ZERO).unwrap());
+        assert_eq!(instance_running(&db).unwrap().starts, 2);
+        // The file says who started last.
+        let text = std::fs::read_to_string(lock_path(&db)).unwrap();
+        let pid = std::process::id().to_string();
+        assert_eq!(
+            text.split_whitespace().nth(1),
+            Some(&format!("{pid:0>10}")[..])
+        );
     }
 
     #[test]
@@ -764,17 +848,22 @@ mod tests {
         }
         let held = lock_instance(&db, Duration::ZERO).unwrap();
         assert!(lock_instance(&db_link, Duration::ZERO).is_err());
-        assert!(instance_running(&link_dir.join("meta.sqlite")).unwrap());
+        assert!(
+            instance_running(&link_dir.join("meta.sqlite"))
+                .unwrap()
+                .running
+        );
         drop(held);
     }
 
     #[test]
     fn fsck_treats_a_mount_seen_by_either_probe_or_a_failed_probe_as_mounted() {
         let err = || Err(Error::Other("probe failed".into()));
-        assert_eq!(mount_state(Ok(false), Ok(false)), (false, None));
-        assert_eq!(mount_state(Ok(true), Ok(false)), (true, None));
-        assert_eq!(mount_state(Ok(false), Ok(true)), (true, None));
-        let (mounted, note) = mount_state(Ok(false), err());
+        let p = |running| Ok(Probe { running, starts: 3 });
+        assert_eq!(mount_state(p(false), p(false)), (false, None));
+        assert_eq!(mount_state(p(true), p(false)), (true, None));
+        assert_eq!(mount_state(p(false), p(true)), (true, None));
+        let (mounted, note) = mount_state(p(false), err());
         assert!(mounted);
         let note = note.expect("a note");
         assert!(

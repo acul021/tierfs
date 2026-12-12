@@ -191,7 +191,8 @@ a missing database). It opens the database read-only and needs no key, so it
 is safe to run while the filesystem is mounted, but only exact while it is
 not: work in progress shows up as transient differences. It checks
 `<db>.lock` before and after its scan; if a daemon held it at either check,
-or a check failed, the report starts with a warning, and the wasted-space
+a daemon started in between, or a check failed, the report starts with a
+warning, and the wasted-space
 lists say not to delete anything; delete wasted copies only after a run on
 the unmounted filesystem. Each listed blob comes with the paths of the
 files that use it. A wasted copy is the store's blob file that its line
@@ -293,7 +294,11 @@ lock on `<db>.lock` (next to the database file, with symlinks in its path
 resolved) and refuses to start if another process holds it for more than
 2 seconds. `tierfs fsck` holds the lock shared for a moment, before and
 after its scan, to tell whether the filesystem is mounted; a daemon that
-starts then waits for it.
+starts then waits for it. The daemon counts its starts in the lock file,
+so fsck also notices a daemon that started and ended during its scan. Bind
+mounts of the database's directory share the lock file. Do not hard-link
+the database file into another directory or bind-mount the file alone:
+the copy gets a lock file of its own, and SQLite does not support it.
 
 **tierfs is the only allocator on each layer's filesystem.** The L1 and L2
 directories should each sit on a filesystem (partition, volume or share)
