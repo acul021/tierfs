@@ -1580,6 +1580,12 @@ fn a_version_1_blob_above_the_size_limit_stops_the_migration() {
             params![size, &id_bytes(big)[..]],
         )
         .unwrap();
+        let ino = c.last_insert_rowid();
+        c.execute(
+            "INSERT INTO dentries (parent, name, ino) VALUES (1, ?1, ?2)",
+            params![&b"huge.img"[..], ino],
+        )
+        .unwrap();
         c.execute_batch("PRAGMA user_version = 1").unwrap();
     }
     let err = match SqliteMeta::open(&path, Policy::Tiered) {
@@ -1587,6 +1593,7 @@ fn a_version_1_blob_above_the_size_limit_stops_the_migration() {
         Ok(_) => panic!("migrated a blob above the size limit"),
     };
     assert!(err.contains(&big.to_string()), "{err}");
+    assert!(err.contains("/huge.img"), "{err}");
     assert!(err.contains("largest file size"), "{err}");
     // Nothing changed: still version 1, and fsck can read it.
     let ro = SqliteMeta::open_read_only(&path).unwrap();
@@ -1773,4 +1780,37 @@ fn a_change_of_the_chunk_geometry_is_durable() {
     let new = ChunkMap::uniform(4 * MB4, g8, true, true, false);
     assert!(!durable_change(&old, &same));
     assert!(durable_change(&old, &new));
+}
+
+#[test]
+fn a_version_1_database_without_one_of_its_indexes_migrates() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.sqlite");
+    {
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(SCHEMA_V1).unwrap();
+        // Dropped by hand, or never created by an early build.
+        c.execute_batch("DROP INDEX blobs_l1").unwrap();
+        c.execute(
+            "INSERT INTO inodes (ino, kind, perm, uid, gid, size, atime, mtime, ctime, policy)
+             VALUES (1, 1, 493, 0, 0, 0, 0, 0, 0, 1)",
+            [],
+        )
+        .unwrap();
+        c.execute_batch("PRAGMA user_version = 1").unwrap();
+    }
+    let m = SqliteMeta::open(&path, Policy::Tiered).expect("migrate");
+    let c = m.conn().unwrap();
+    let v: i64 = c
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, SCHEMA_VERSION);
+    let n: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'blobs_l1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 1, "the index of version 2 exists");
 }

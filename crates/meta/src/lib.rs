@@ -210,9 +210,9 @@ CREATE TABLE chunk_hashes (
     hash BLOB NOT NULL CHECK (length(hash) = 16),
     PRIMARY KEY (blob, idx)
 ) WITHOUT ROWID;
-DROP INDEX blobs_upload;
-DROP INDEX blobs_evict;
-DROP INDEX blobs_l1;
+DROP INDEX IF EXISTS blobs_upload;
+DROP INDEX IF EXISTS blobs_evict;
+DROP INDEX IF EXISTS blobs_l1;
 ";
 
 /// Columns of a blob row plus its computed reference counts. Used with
@@ -709,18 +709,34 @@ fn resize_blob(c: &Connection, id: BlobId, size: u64, dirty_all: bool) -> R<()> 
 /// Fills in the chunk bits of the blobs of a version 1 database from their
 /// layer flags. Refuses (and the caller's transaction leaves the database
 /// at version 1) if a blob is larger than `MAX_FILE_SIZE`: version 2 cannot
-/// hold its chunk bits. The error names the blobs.
+/// hold its chunk bits. The error names the blobs and their paths.
 fn migrate_v1(c: &Connection) -> R<()> {
     let big: Vec<([u8; 16], i64)> = c
         .prepare("SELECT id, size FROM blobs WHERE size > ?1 ORDER BY id")?
         .query_map([size_i64(MAX_FILE_SIZE)?], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     if !big.is_empty() {
-        let list: Vec<String> = big
-            .iter()
-            .take(20)
-            .map(|(id, size)| format!("{} ({size} bytes)", id_from(*id)))
-            .collect();
+        let mut list: Vec<String> = Vec::new();
+        for (id, size) in big.iter().take(20) {
+            let inos: Vec<i64> = c
+                .prepare("SELECT ino FROM inodes WHERE blob = ?1 ORDER BY ino")?
+                .query_map([&id[..]], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut paths: Vec<String> = Vec::new();
+            for ino in inos {
+                paths.extend(
+                    paths_c(c, i64_u64(ino))?
+                        .iter()
+                        .map(|p| p.display().to_string()),
+                );
+            }
+            let paths = if paths.is_empty() {
+                "no path".to_string()
+            } else {
+                paths.join(", ")
+            };
+            list.push(format!("{} ({size} bytes: {paths})", id_from(*id)));
+        }
         let more = big.len().saturating_sub(list.len());
         let more = if more > 0 {
             format!(" and {more} more")
