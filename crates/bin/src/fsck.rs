@@ -70,7 +70,8 @@ pub struct Report {
     pub l2_unmarked_keep: Vec<BlobId>,
     /// Known blobs whose chunk state the metadata reports as corrupt (for
     /// example a blob larger than the largest file size, from a database
-    /// of version 1). Not compared with the stores.
+    /// of version 1, or a chunk bitmap whose length does not match the
+    /// blob's size). Not compared with the stores.
     pub corrupt: Vec<BlobId>,
 }
 

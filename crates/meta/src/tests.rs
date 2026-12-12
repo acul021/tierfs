@@ -1900,3 +1900,47 @@ fn a_failed_backup_stops_the_migration() {
     assert_eq!(SqliteMeta::open_read_only(&bak).unwrap().version, 1);
     assert!(!Path::new(&tmp).exists());
 }
+
+#[test]
+fn a_bitmap_of_the_wrong_length_is_corrupt() {
+    let m = meta();
+    let f = mkfile(&m, ROOT_INO, "f", Policy::Tiered);
+    let id = m.blob_of(f).unwrap();
+    // Nine chunks: two bytes per bitmap.
+    m.record_write(id, 9 * MB4, t(1)).unwrap();
+    let good = m.chunks(id).unwrap();
+    for (col, bytes) in [
+        ("chunk_l1", vec![0xffu8]),
+        ("chunk_l2", vec![0u8; 3]),
+        ("chunk_dirty", vec![]),
+    ] {
+        let old: Vec<u8> = {
+            let c = m.conn().unwrap();
+            let old = c
+                .query_row(
+                    &format!("SELECT {col} FROM blobs WHERE id = ?1"),
+                    [&id_bytes(id)[..]],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            c.execute(
+                &format!("UPDATE blobs SET {col} = ?2 WHERE id = ?1"),
+                params![&id_bytes(id)[..], bytes],
+            )
+            .unwrap();
+            old
+        };
+        assert!(
+            matches!(m.chunks(id), Err(Error::Corrupt(_))),
+            "{col} of {} bytes",
+            bytes.len()
+        );
+        let c = m.conn().unwrap();
+        c.execute(
+            &format!("UPDATE blobs SET {col} = ?2 WHERE id = ?1"),
+            params![&id_bytes(id)[..], old],
+        )
+        .unwrap();
+    }
+    assert_eq!(m.chunks(id).unwrap(), good);
+}

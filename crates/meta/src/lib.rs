@@ -616,6 +616,17 @@ fn load_map(c: &Connection, id: BlobId) -> R<ChunkMap> {
         )));
     }
     let n = geometry.count(size);
+    // `store_map` writes exactly the bytes of `n` bits: any other length
+    // would be padded or cut silently.
+    let want = n.div_ceil(8);
+    for (name, bits) in [("l1", &l1), ("l2", &l2), ("dirty", &dirty)] {
+        if bits.len() as u64 != want {
+            return fail(Error::Corrupt(format!(
+                "blob {id} has a {name} bitmap of {} bytes, its {n} chunks need {want}",
+                bits.len()
+            )));
+        }
+    }
     Ok(ChunkMap {
         geometry,
         size,
