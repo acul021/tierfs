@@ -194,15 +194,24 @@ chunk whose L1 copy differs from L2. The metadata database commits with
 `synchronous = NORMAL`, which survives a crash of the process but may lose
 the last commits on a power failure. So the commits that the stores act
 on right after them are made durable (`synchronous = FULL`): a chunk that
-becomes dirty (before its data write), a chunk that becomes clean with
-its new digest (it may be punched next, and its digest must describe the
-L2 bytes), and a chunk or blob that leaves L1 (before the hole punch or the
-delete). Without that, a lost dirty mark could leave a chunk clean with
-its old digest while L2 already holds newer bytes from an in-place upload,
-and every later read of it from L2 would fail the digest check. Each such
-commit syncs the WAL file once: about 1 ms against 0.1 ms on an NVMe SSD,
-at most three times per chunk and upload cycle. Growing a file, write
-times and chunks coming back into L1 keep the cheap commit. After the data write the write bumps
+becomes dirty (before its data write; a growth marks the chunk at the old
+end dirty, so it is durable if that chunk was clean), a chunk that becomes
+clean with its new digest (it may be punched next, and its digest must
+describe the L2 bytes), a chunk or blob that leaves L1 (before the hole
+punch or the delete), a dirty chunk that comes back into L1 (the undo of
+an eviction that a write overlapped), and a shrink (a chunk upload may cut
+the L2 blob to the new length next). Without that, a lost dirty mark could
+leave a chunk clean with its old digest while L2 already holds newer bytes
+from an in-place upload, and every later read of it from L2 would fail the
+digest check; a lost undo would leave the only current copy of a chunk
+unmarked in L1. Each such commit syncs the WAL file once: about 1 ms
+against 0.1 ms on an NVMe SSD, at most three times per chunk and upload
+cycle. Growing a file inside dirty chunks, write times and clean chunks
+coming back into L1 keep the cheap commit. A chunk upload works only
+while the bits in memory are all in the metadata, so it never cuts the L2
+blob to a length the metadata does not have.
+
+After the data write the write bumps
 the generation of each chunk it touched and persists the new length. A
 length change also marks the chunk that holds the end of the shorter
 length, and new chunks are dirty holes in L1. If persisting the bits
@@ -211,6 +220,13 @@ that could not mark its chunks restores the bits and fails; otherwise the
 blob is flagged, and its bits are written again with the next write, the
 next reload of the bits or the next upload pass, and eviction skips the
 blob until then.
+
+A fetch of a whole blob never replaces an L1 file while the blob has a
+dirty chunk: the start and the commit of a fetch check that. At its start
+the engine marks dirty chunks without their `l1` bit in L1 again if the
+blob's L1 file exists (a crash lost the undo of an eviction), and logs
+those without an L1 file as lost; `tierfs fsck` reports both, the first
+kind as data to keep, not as wasted space.
 
 Early uploads. An upload worker uploads the dirty chunks of `upload_early`
 files that were not written for `chunk_quiet`, while writers are still at

@@ -816,6 +816,14 @@ impl MetaStore for FakeMeta {
         }
         Ok(v)
     }
+    fn dirty_not_in_l1(&self) -> Result<Vec<BlobId>> {
+        let s = lock(&self.s);
+        Ok(s.blobs
+            .values()
+            .filter(|b| b.dirty && !b.in_l1)
+            .map(|b| b.id)
+            .collect())
+    }
     fn punch_allowed(&self, id: BlobId) -> Result<bool> {
         let s = lock(&self.s);
         if !s.blobs.contains_key(&id) {

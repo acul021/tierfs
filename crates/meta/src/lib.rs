@@ -51,11 +51,18 @@
 //! into L1 follows), a chunk that becomes clean (it may be punched or
 //! evicted next, and its digest describes the new L2 bytes), and a chunk
 //! that leaves L1 (the hole punch or the delete of the L1 file follows).
-//! A write of the chunk bits with such a transition (`durable_change`)
-//! commits with `synchronous = FULL`, so it is on disk before the call
-//! returns. Writes that only grow the file, touch times or bring chunks back
-//! into L1 keep the cheap commit. A transition happens at most three times
-//! per chunk and upload cycle (dirty, clean, punched), not per write. Each
+//! Two more: a dirty chunk that comes back into L1 (`restore_l1`, the undo
+//! of an eviction that a write overlapped: lost, it would leave the only
+//! current copy of the chunk unmarked), and a shrink (a chunk upload may
+//! cut the L2 blob to the new length right after, and clean chunks past it
+//! must not survive in the metadata). A write of the chunk bits with such a
+//! transition (`durable_change`) commits with `synchronous = FULL`, so it
+//! is on disk before the call returns. A growth that marks the chunk at the
+//! old end dirty is durable for that reason. Writes that only grow the file
+//! inside dirty chunks, touch times or bring clean chunks back into L1 keep
+//! the cheap commit, and so does `record_write`. A chunk transition happens
+//! at most three times per chunk and upload cycle (dirty, clean, punched),
+//! not per write. Each
 //! costs one sync of the WAL file: on an NVMe SSD with ext4 a commit of the
 //! bits took about 1 ms with FULL against 0.1 ms with NORMAL, so a file
 //! written at 100 MB/s spends about 25 ms per second of writing on the
@@ -638,12 +645,17 @@ fn store_map(c: &Connection, id: BlobId, map: &ChunkMap) -> R<usize> {
 }
 
 /// True if storing `new` over `old` makes a chunk dirty, clean, or leave
-/// L1: a change that must be on disk before the stores act on it (see the
-/// module docs on durability). Chunks that only one of the maps has do not
-/// count: new chunks of a growth are holes nobody has read from L2.
+/// L1, brings a dirty chunk back into L1, or shrinks the blob: a change
+/// that must be on disk before the stores act on it (see the module docs
+/// on durability). Chunks that only one of the maps has do not count
+/// otherwise: new chunks of a growth are holes nobody has read from L2.
 fn durable_change(old: &ChunkMap, new: &ChunkMap) -> bool {
-    (0..old.count().min(new.count()))
-        .any(|i| old.dirty.get(i) != new.dirty.get(i) || (old.l1.get(i) && !new.l1.get(i)))
+    new.size < old.size
+        || (0..old.count().min(new.count())).any(|i| {
+            old.dirty.get(i) != new.dirty.get(i)
+                || (old.l1.get(i) && !new.l1.get(i))
+                || (!old.l1.get(i) && new.l1.get(i) && new.dirty.get(i))
+        })
 }
 
 /// Checks a chunk map from the tier engine before it is stored.
@@ -1857,6 +1869,19 @@ impl MetaStore for SqliteMeta {
                 .into_iter()
                 .map(|(b, n)| (blob_state(b), i64_u64(n)))
                 .collect())
+        })
+    }
+
+    fn dirty_not_in_l1(&self) -> Result<Vec<BlobId>> {
+        if self.version == 1 {
+            return Ok(Vec::new());
+        }
+        self.read(|c| {
+            let rows = c
+                .prepare_cached("SELECT id FROM blobs WHERE dirty = 1 AND in_l1 = 0 ORDER BY id")?
+                .query_map([], |r| r.get::<_, [u8; 16]>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows.into_iter().map(id_from).collect())
         })
     }
 

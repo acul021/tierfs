@@ -1075,6 +1075,15 @@ impl Tier {
             if k >= st.map.count() || !st.map.dirty.get(k) || !st.map.l1.get(k) {
                 return Ok(ChunkUpload::Skipped);
             }
+            // The upload sets the L2 length to the size in memory. Only
+            // while memory has nothing unsaved is that size in the
+            // metadata, durably if it was a shrink (see `durable_change`
+            // in the metadata): a crash after a cut of the L2 blob then
+            // leaves no clean chunk past its end.
+            if cell.unsaved.load(Ordering::SeqCst) {
+                debug!("tier: chunk {k} of blob {id} not uploaded, its chunk state is unsaved");
+                return Ok(ChunkUpload::Skipped);
+            }
             (
                 st.mem[k as usize].gen,
                 st.map.size,

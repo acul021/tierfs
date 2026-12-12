@@ -1514,6 +1514,28 @@ fn chunk_transitions_commit_durably_and_growth_does_not() {
     // A write time alone is not.
     m.touch_write(id, t(2)).unwrap();
     assert_eq!(durable(), 5);
+    // The undo of the eviction: clean chunks back in L1 are not durable,
+    // a dirty one is (a write overlapped the eviction).
+    let mut map = m.chunks(id).unwrap();
+    assert!(!map.l1.any() && !map.dirty.any());
+    m.restore_l1(id, &Bits::new(map.count(), true)).unwrap();
+    assert_eq!(durable(), 5);
+    map.l1 = Bits::new(map.count(), false);
+    m.write_chunks(id, &map, None).unwrap();
+    assert_eq!(durable(), 6);
+    map.dirty.set(1, true);
+    m.write_chunks(id, &map, None).unwrap();
+    assert_eq!(durable(), 7);
+    m.restore_l1(id, &Bits::new(map.count(), true)).unwrap();
+    assert_eq!(durable(), 8);
+    // Shrinks: inside the last chunk, and by whole chunks.
+    let mut map = m.chunks(id).unwrap();
+    map.resize(2 * MB4);
+    m.write_chunks(id, &map, Some(t(3))).unwrap();
+    assert_eq!(durable(), 9);
+    map.resize(10);
+    m.write_chunks(id, &map, Some(t(4))).unwrap();
+    assert_eq!(durable(), 10);
     // The connection is back at NORMAL for the cheap commits.
     let sync: i64 = m
         .conn()

@@ -38,13 +38,19 @@ pub struct Report {
     /// Non-empty blobs with a chunk that the metadata places in neither
     /// layer.
     pub no_copy: Vec<BlobId>,
-    /// Blobs with a dirty chunk that the metadata does not place in L1: the
-    /// only current copy of the chunk is gone. (While mounted, an eviction
-    /// that a write is about to undo shows like this for a moment.)
+    /// Blobs with a dirty chunk that the metadata does not place in L1, and
+    /// no L1 file: the only current copy of the chunk is gone. (While
+    /// mounted, an eviction that a write is about to undo shows like this
+    /// for a moment.)
     pub dirty_lost: Vec<BlobId>,
-    /// In the L1 store and known, but the metadata does not mark them as in
-    /// L1 (for example an L1 delete after eviction that failed). Wasted
-    /// space, not lost data.
+    /// Blobs with a dirty chunk that the metadata does not place in L1,
+    /// while the L1 store has the blob: the L1 file holds the newest bytes
+    /// of the chunk (a crash lost the commit that marked it in L1). The
+    /// next mount marks the chunks in L1 again. Do not delete the L1 file.
+    pub dirty_unmarked: Vec<BlobId>,
+    /// In the L1 store and known, but the metadata places no chunk in L1
+    /// and none is dirty (for example an L1 delete after eviction that
+    /// failed). Wasted space, not lost data.
     pub l1_unmarked: Vec<BlobId>,
     /// In the L2 store and known, but not marked as in L2 (an upload whose
     /// flag update was lost). Wasted space, not lost data.
@@ -64,6 +70,7 @@ impl Report {
             && self.l2_missing.is_empty()
             && self.no_copy.is_empty()
             && self.dirty_lost.is_empty()
+            && self.dirty_unmarked.is_empty()
             && self.l1_unmarked.is_empty()
             && self.l2_unmarked.is_empty()
             && self.corrupt.is_empty()
@@ -78,7 +85,15 @@ impl Report {
             ("marked in L1 but missing from L1", &self.l1_missing),
             ("marked in L2 but missing from L2", &self.l2_missing),
             ("in neither layer", &self.no_copy),
-            ("with a dirty chunk that is not in L1", &self.dirty_lost),
+            (
+                "with a dirty chunk that is not in L1 and no L1 file (data lost)",
+                &self.dirty_lost,
+            ),
+            (
+                "with a dirty chunk not marked in L1 whose L1 file has the newest data \
+                 (the next mount marks it; do not delete the L1 file)",
+                &self.dirty_unmarked,
+            ),
             (
                 "in L1 but not marked in L1 (wasted space)",
                 &self.l1_unmarked,
@@ -206,9 +221,13 @@ pub fn fsck(
             r.no_copy.push(*id);
         }
         if (0..map.count()).any(|i| map.dirty.get(i) && !map.l1.get(i)) {
-            r.dirty_lost.push(*id);
+            if in_l1.contains(id) {
+                r.dirty_unmarked.push(*id);
+            } else {
+                r.dirty_lost.push(*id);
+            }
         }
-        if !l1_any && in_l1.contains(id) {
+        if !l1_any && !map.dirty.any() && in_l1.contains(id) {
             r.l1_unmarked.push(*id);
         }
         if !l2_any && in_l2.contains(id) {
@@ -412,12 +431,44 @@ mod tests {
         map.dirty.set(1, false);
         map.l1.set(0, false);
         m.write_chunks(id, &map, None).unwrap();
-        put(&l1, id, b"sparse");
         put(&l2, id, b"full");
         let r = fsck(&m, &l1, Some(&l2)).unwrap();
         assert!(r.no_copy.is_empty());
         assert_eq!(r.dirty_lost, vec![id]);
         assert!(!r.is_clean());
+    }
+
+    #[test]
+    fn a_dirty_chunk_out_of_l1_with_an_l1_file_is_not_wasted_space() {
+        let d1 = tempfile::tempdir().unwrap();
+        let d2 = tempfile::tempdir().unwrap();
+        let l1 = LocalDirStore::new(d1.path()).unwrap();
+        let l2 = LocalDirStore::new(d2.path()).unwrap();
+        let m = SqliteMeta::open_in_memory(Policy::Tiered).unwrap();
+        let chunk = tierfs_core::CHUNK_SIZE;
+        let f = file(&m, ROOT_INO, "f");
+        let id = m.blob_of(f).unwrap();
+        m.record_write(id, 2 * chunk, std::time::SystemTime::now())
+            .unwrap();
+        // Out of L1 by its bits, dirty in chunk 1, and the L1 file is
+        // there: a lost commit of the undo of an eviction. The L1 file has
+        // the newest bytes of chunk 1.
+        let mut map = m.chunks(id).unwrap();
+        map.l2.fill(true);
+        map.dirty.set(0, false);
+        map.l1.fill(false);
+        m.write_chunks(id, &map, None).unwrap();
+        put(&l1, id, b"newest");
+        put(&l2, id, b"older");
+        let r = fsck(&m, &l1, Some(&l2)).unwrap();
+        assert_eq!(r.dirty_unmarked, vec![id]);
+        assert!(r.dirty_lost.is_empty());
+        assert!(r.l1_unmarked.is_empty(), "not wasted space");
+        assert!(!r.is_clean());
+        let mut out = Vec::new();
+        r.print(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("do not delete the L1 file"), "{text}");
     }
 
     /// Fails `chunks` of one blob with the error the function makes,

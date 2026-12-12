@@ -203,6 +203,9 @@ impl MetaStore for HookMeta {
     fn touch_write(&self, id: BlobId, now: std::time::SystemTime) -> Result<()> {
         self.inner.touch_write(id, now)
     }
+    fn dirty_not_in_l1(&self) -> Result<Vec<BlobId>> {
+        self.inner.dirty_not_in_l1()
+    }
     fn early_upload_candidates(&self, limit: usize) -> Result<Vec<BlobState>> {
         self.inner.early_upload_candidates(limit)
     }

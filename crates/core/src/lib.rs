@@ -544,6 +544,12 @@ pub trait MetaStore: Send + Sync {
         let _ = limit;
         Ok(Vec::new())
     }
+    /// Blobs that are dirty and not wholly in L1: those that may have a
+    /// dirty chunk without its `l1` bit, which the engine repairs at its
+    /// start. The default has none.
+    fn dirty_not_in_l1(&self) -> Result<Vec<BlobId>> {
+        Ok(Vec::new())
+    }
     /// True if the second eviction stage may punch chunks of blob `id`:
     /// an inode with the `upload_early` option uses it, and no pinned inode
     /// without the option does. `Error::NotFound` if the blob does not

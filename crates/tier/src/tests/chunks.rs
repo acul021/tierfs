@@ -1641,3 +1641,127 @@ fn truncate_and_regrow_wait_for_fill_l1() {
     assert_eq!(read_range(&w, C + 100, 3), b"NEW".to_vec());
     assert_eq!(read_range(&w, C, 100), vec![0u8; 100]);
 }
+
+#[test]
+fn chunk_upload_does_not_cut_l2_to_an_unsaved_size() {
+    let e = env();
+    let data = pattern(3 * CU + 7, 7);
+    let w = early_file(&e, &data);
+    e.tier.upload_pass().expect("upload");
+    w.write_at(b"q", 5).expect("dirty chunk 0");
+    // Between the reload of the bits and the chunk's upload, a truncation
+    // whose record fails: memory has the new size, the metadata the old.
+    {
+        let (meta, w) = (Arc::clone(&e.meta), Arc::clone(&w));
+        *lock(&e.meta.after_blob_on) = Some((
+            E,
+            std::thread::current()
+                .name()
+                .unwrap_or_default()
+                .to_string(),
+            Box::new(move || {
+                meta.fail_write_chunks.store(true, Ordering::SeqCst);
+                assert!(w.set_len(100).is_err());
+            }),
+        ));
+    }
+    let _ = e.tier.upload_pass();
+    e.meta.fail_write_chunks.store(false, Ordering::SeqCst);
+    assert_eq!(e.meta.map(E).size, 3 * C + 7);
+    // L2 still has every byte that the clean chunks of the metadata refer
+    // to.
+    assert_eq!(e.l2.get(E).expect("l2").len() as u64, 3 * C + 7);
+    // Once the size is saved, the next pass uploads the chunk.
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(e.meta.map(E).size, 100);
+    assert!(!e.meta.map(E).is_dirty());
+    assert_eq!(
+        e.l2.get(E).as_deref(),
+        Some(&data[..100])
+            .map(|d| {
+                let mut v = d.to_vec();
+                v[5] = b'q';
+                v
+            })
+            .as_deref()
+    );
+}
+
+/// Blob of a tiered file (inode 51) whose chunk 1 is dirty without its
+/// `l1` bit: what a lost commit of the undo of an eviction leaves. The L1
+/// file has the newer bytes, L2 the older ones.
+const U: BlobId = BlobId(0x51);
+
+fn dirty_unmarked(e: &Env, with_l1_file: bool) -> (Vec<u8>, Vec<u8>) {
+    let old = pattern(2 * CU, 8);
+    let mut new = old.clone();
+    new[CU + 3] ^= 0xff;
+    e.l2.put(U, &old);
+    if with_l1_file {
+        e.l1.put(U, &new);
+    }
+    e.meta.add_blob(U, 2 * C, false, true, false, 0);
+    e.meta.add_inode(51, U, Policy::Tiered);
+    let mut s = lock(&e.meta.s);
+    let map = s.map_mut(U).expect("map");
+    map.dirty.set(1, true);
+    s.sync(U);
+    drop(s);
+    (old, new)
+}
+
+#[test]
+fn a_fetch_never_puts_l2_over_dirty_chunks() {
+    let e = env();
+    let (_, new) = dirty_unmarked(&e, true);
+    assert!(e.tier.ensure_l1(U).is_err());
+    assert_eq!(e.l1.get(U).as_deref(), Some(&new[..]));
+    assert!(!e.meta.state(U).in_l1);
+}
+
+#[test]
+fn a_fetch_that_finds_dirty_chunks_at_its_end_is_dropped() {
+    let e = env();
+    let old = pattern(2 * CU, 9);
+    e.l2.put(U, &old);
+    e.meta.add_blob(U, 2 * C, false, true, false, 0);
+    e.meta.add_inode(51, U, Policy::Tiered);
+    let (started, resume) = e.l2.arm_gate(U);
+    let tier = Arc::clone(&e.tier);
+    let t = std::thread::spawn(move || tier.ensure_l1(U));
+    started.recv().unwrap();
+    // The commit that marked a chunk dirty shows up while the fetch copies.
+    {
+        let mut s = lock(&e.meta.s);
+        s.map_mut(U).expect("map").dirty.set(1, true);
+        s.sync(U);
+    }
+    resume.send(()).unwrap();
+    assert!(t.join().unwrap().is_err());
+    assert!(!e.l1.has(U));
+    assert!(!e.meta.state(U).in_l1);
+}
+
+#[test]
+fn start_marks_dirty_chunks_in_l1_again() {
+    let e = env();
+    let (_, new) = dirty_unmarked(&e, true);
+    e.tier.start().expect("start");
+    e.tier.shutdown();
+    let map = e.meta.map(U);
+    assert_eq!(bits(&map.l1), vec![false, true]);
+    assert_eq!(bits(&map.dirty), vec![false, true]);
+    // The file reads the newer bytes: chunk 1 from L1, chunk 0 from L2.
+    let r = e.tier.open_ino(51, false).expect("open");
+    assert_eq!(read_range(&r, 0, 2 * CU), new);
+}
+
+#[test]
+fn start_leaves_dirty_chunks_without_an_l1_file() {
+    let e = env();
+    dirty_unmarked(&e, false);
+    e.tier.start().expect("start");
+    e.tier.shutdown();
+    let map = e.meta.map(U);
+    assert!(!map.l1.any() && map.dirty.get(1));
+}

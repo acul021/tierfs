@@ -1435,6 +1435,7 @@ impl Tier {
             return Err(Error::Invalid("tier engine already started".into()));
         }
         self.stop.store(false, Ordering::SeqCst);
+        self.mark_dirty_chunks_in_l1();
         if self.l2.is_none() {
             info!("tier: no L2 configured, no worker threads");
             return Ok(());
@@ -1463,6 +1464,59 @@ impl Tier {
             self.cfg.upload_workers, self.cfg.fetch_workers
         );
         Ok(())
+    }
+
+    /// Sets the `l1` bit of dirty chunks that lack it while the blob's L1
+    /// file exists. Only a lost commit leaves that state: the undo of an
+    /// eviction that a write overlapped (`restore_l1`), cut short by a
+    /// crash or a power failure. The dirty chunk's newest bytes are in the
+    /// L1 file, and without the bit the blob would never be uploaded or
+    /// evicted, and a fetch would put the older L2 copy over them. A dirty
+    /// chunk without an L1 file is lost; it is logged, and fsck reports it.
+    fn mark_dirty_chunks_in_l1(&self) {
+        let ids = match self.meta.dirty_not_in_l1() {
+            Ok(ids) => ids,
+            Err(e) => {
+                warn!("tier: looking for dirty chunks out of L1 failed: {e}");
+                return;
+            }
+        };
+        for id in ids {
+            let r = (|| {
+                let mut map = self.meta.chunks(id)?;
+                let out: Vec<u64> = (0..map.count())
+                    .filter(|&i| map.dirty.get(i) && !map.l1.get(i))
+                    .collect();
+                if out.is_empty() {
+                    return Ok(());
+                }
+                match self.l1.open(id, false) {
+                    Ok(_) => {}
+                    Err(Error::NotFound) => {
+                        error!(
+                            "tier: blob {id} has {} dirty chunks and no L1 file: \
+                             their data is lost, run tierfs fsck",
+                            out.len()
+                        );
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                }
+                for &i in &out {
+                    map.l1.set(i, true);
+                }
+                self.meta.write_chunks(id, &map, None)?;
+                warn!(
+                    "tier: marked {} dirty chunks of blob {id} in L1 again, \
+                     whose mark a crash lost",
+                    out.len()
+                );
+                Ok(())
+            })();
+            if let Err(e) = r {
+                error!("tier: repairing the dirty chunks of blob {id} failed: {e}");
+            }
+        }
     }
 
     /// Stops the worker threads and waits for them. A copy in progress gives
@@ -2908,8 +2962,18 @@ impl Tier {
                 "layer flags of blob {id} need repair"
             )));
         }
-        if self.meta.blob(id)?.in_l1 {
+        let bs = self.meta.blob(id)?;
+        if bs.in_l1 {
             return Ok(Started::InL1);
+        }
+        if bs.dirty {
+            // A dirty chunk is in L1 (see `end_fetch`): never copy L2 over
+            // it. Only a lost commit leaves its `l1` bit clear, which the
+            // engine's start repairs.
+            error!("tier: fetch of {id} refused, the blob has dirty chunks");
+            return Err(Error::Corrupt(format!(
+                "blob {id} has dirty chunks and is not in L1"
+            )));
         }
         claim.check()?;
         let src = l2.open(id, false)?;
@@ -3005,6 +3069,14 @@ impl Tier {
                 // Never commit an incomplete copy, whatever the caller saw.
                 error!("tier: fetch of {id} ended with {missing} chunks missing, discarding it");
                 return Err(Error::Other(format!("fetch of {id} incomplete")));
+            }
+            // L1 has newer bytes of a dirty chunk than L2, whatever its
+            // `l1` bit says: the copy must not replace them.
+            if self.meta.blob(id)?.dirty {
+                error!("tier: fetch of {id} refused, the blob has dirty chunks");
+                return Err(Error::Corrupt(format!(
+                    "blob {id} has dirty chunks and is not in L1"
+                )));
             }
             let temp = temp.ok_or_else(|| Error::Other("temp blob gone".into()))?;
             temp.set_len(f.size)?;
