@@ -43,6 +43,13 @@ fn read_range(h: &Handle, off: u64, len: usize) -> Vec<u8> {
     buf
 }
 
+fn ready(b: crate::chunked::Begin<'_>) -> crate::chunked::WriteMark<'_> {
+    match b {
+        crate::chunked::Begin::Ready(m) => m,
+        crate::chunked::Begin::Retry => panic!("begin_write asked to start over"),
+    }
+}
+
 fn bits(b: &tierfs_core::Bits) -> Vec<bool> {
     (0..b.len()).map(|i| b.get(i)).collect()
 }
@@ -703,10 +710,11 @@ fn the_end_of_a_write_marks_its_chunks_dirty_again() {
     let (_w, cell, file) = tiered_file(&e, old as usize);
     // A write from C-10 to C+200: touches chunk 0 (not the boundary) and
     // grows the blob.
-    let mark = e
-        .tier
-        .begin_write(&cell, &*file, C - 10, C + 200, None)
-        .unwrap();
+    let mark = ready(
+        e.tier
+            .begin_write(&cell, &*file, C - 10, C + 200, None, None)
+            .unwrap(),
+    );
     // An upload's flip to clean lands in between ...
     e.tier.apply_layers(E, CLEAN).unwrap();
     file.write_at(&[0xAA; 210], C - 10).unwrap();
@@ -724,7 +732,11 @@ fn the_end_of_a_write_marks_its_chunks_dirty_again() {
 fn a_flip_to_clean_during_a_write_keeps_its_chunks_dirty() {
     let e = env();
     let (_w, cell, file) = tiered_file(&e, 2 * CU);
-    let mark = e.tier.begin_write(&cell, &*file, 10, 20, None).unwrap();
+    let mark = ready(
+        e.tier
+            .begin_write(&cell, &*file, 10, 20, None, None)
+            .unwrap(),
+    );
     // A whole-blob flip to clean and its reload while the write runs: the
     // reload keeps the chunk of the write dirty, in memory and metadata.
     e.tier.apply_layers(E, CLEAN).unwrap();
@@ -1089,8 +1101,11 @@ fn an_old_copy_of_a_chunk_in_l2_is_not_brought_back_into_l1() {
     let err = w.write_at(b"x", C + 1).expect_err("must fail");
     assert_eq!(err.errno(), libc::EIO);
     assert!(e.tier.ensure_l1(E).is_err());
-    // Nothing reached L1: the chunk is still punched.
-    assert_eq!(e.meta.map(E), before);
+    // The bad chunk did not reach L1: it is still punched. (The fill
+    // brought chunk 0 back before it.)
+    let after = e.meta.map(E);
+    assert!(!after.l1.get(1));
+    assert_eq!((&after.l2, &after.dirty), (&before.l2, &before.dirty));
     assert!(e.l1.get(E).unwrap()[CU..2 * CU].iter().all(|&b| b == 0));
     assert!(has_line(
         &m,
@@ -1924,4 +1939,82 @@ fn eviction_undo_keeps_a_chunk_written_in_the_window_in_l1() {
     let mut want = data.clone();
     want[10..17].copy_from_slice(b"NEWDATA");
     assert_eq!(e.l2.get(E).as_deref(), Some(&want[..]));
+}
+
+/// A truncation while `fill_l1` copies punched chunks from L2 waits for the
+/// chunk in flight only, goes before the next one, and keeps the state
+/// lock free while it waits: a read of the file meanwhile does not wait.
+#[test]
+fn a_truncation_waits_for_one_chunk_of_a_fill_and_not_under_the_state_lock() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 7);
+    punched_tiered_file(&e, &data);
+    let w = Arc::new(e.tier.open_ino(EINO, true).expect("open w"));
+    let r = Arc::new(e.tier.open_ino(EINO, false).expect("open r"));
+    let cell = lock(&e.tier.chunks).get(&E).cloned().expect("cell");
+    let (started, resume) = e.l2.arm_gate(E);
+    let fill = {
+        let tier = Arc::clone(&e.tier);
+        std::thread::spawn(move || tier.ensure_l1(E))
+    };
+    started.recv().expect("first chunk of the fill");
+    let (tx, trunc_done) = mpsc::channel();
+    let trunc = {
+        let w = Arc::clone(&w);
+        let len = data.len() as u64 + 10;
+        std::thread::spawn(move || {
+            let r = w.set_len(len);
+            tx.send(()).ok();
+            r
+        })
+    };
+    while cell.lock().resize_waiting == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // A read of the last chunk (in L1) while the truncation waits.
+    let (rtx, read_done) = mpsc::channel();
+    let reader = {
+        let r = Arc::clone(&r);
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; 100];
+            let n = r.read_at(&mut buf, 3 * C);
+            rtx.send(()).ok();
+            n
+        })
+    };
+    let read_ok = read_done.recv_timeout(Duration::from_secs(10)).is_ok();
+    // So does a write that needs no fill.
+    let (wtx, write_done) = mpsc::channel();
+    let writer = {
+        let w = Arc::clone(&w);
+        std::thread::spawn(move || {
+            let r = w.write_at(b"late", 3 * C + 5);
+            wtx.send(()).ok();
+            r
+        })
+    };
+    let write_ok = write_done.recv_timeout(Duration::from_secs(10)).is_ok();
+    // The next chunk copy of the fill stops at a second gate.
+    let (started2, resume2) = e.l2.arm_gate(E);
+    resume.send(()).ok();
+    let trunc_ok = trunc_done.recv_timeout(Duration::from_secs(10)).is_ok();
+    // Let the fill go on in any case, so the threads end.
+    started2.recv_timeout(Duration::from_secs(10)).ok();
+    resume2.send(()).ok();
+    assert!(read_ok, "the read waited for the truncation");
+    assert!(write_ok, "the write waited for the truncation");
+    writer.join().unwrap().expect("write");
+    assert!(
+        trunc_ok,
+        "the truncation waited for more than one chunk copy"
+    );
+    trunc.join().unwrap().expect("set_len");
+    reader.join().unwrap().expect("read");
+    fill.join().unwrap().expect("fill");
+    let map = e.meta.map(E);
+    assert!(map.l1.all());
+    let mut want = data.clone();
+    want.resize(data.len() + 10, 0);
+    want[3 * CU + 5..3 * CU + 9].copy_from_slice(b"late");
+    assert_eq!(read_range(&r, 0, want.len()), want);
 }

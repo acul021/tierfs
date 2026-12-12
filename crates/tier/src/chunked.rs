@@ -7,6 +7,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant, SystemTime};
 
 use log::{debug, error, info, warn};
@@ -63,6 +64,11 @@ pub(crate) struct ChunkState {
     /// Length changes that wait for the fills to end. New fills wait for
     /// them, so a stream of fills cannot starve a truncation.
     pub(crate) resize_waiting: u32,
+    /// The thread that holds the cell for a length change. Its own fills
+    /// (a truncation that brings the blob into L1 before it locks the
+    /// inode state) do not wait for its hold: they run before its length
+    /// change, never under it.
+    pub(crate) resize_owner: Option<ThreadId>,
 }
 
 impl ChunkState {
@@ -122,8 +128,10 @@ impl ChunkCell {
         self.holes.store(st.map.holes(), Ordering::SeqCst);
     }
 
-    /// Waits until no fill runs, then holds the cell for a length change
-    /// until the returned value is dropped (see `ChunkState::resizing`).
+    /// Waits until no fill and no other length change runs, then holds the
+    /// cell for a length change until the returned value is dropped (see
+    /// `ChunkState::resizing`). The caller must not hold the inode's state
+    /// lock: the holder of a running length change may wait for it.
     pub(crate) fn hold_resize(self: &Arc<Self>) -> ResizeHold {
         let mut st = self.lock();
         st.resize_waiting += 1;
@@ -132,7 +140,41 @@ impl ChunkCell {
         }
         st.resize_waiting -= 1;
         st.resizing = true;
+        st.resize_owner = Some(std::thread::current().id());
         ResizeHold(Arc::clone(self))
+    }
+
+    /// `hold_resize` for a caller that holds the inode's state lock: waits
+    /// for the running fills (they never take that lock), but not for
+    /// another length change, whose holder may wait for the state lock.
+    /// `None` if another length change holds the cell or waits for it.
+    fn hold_resize_locked(self: &Arc<Self>) -> Option<ResizeHold> {
+        let mut st = self.lock();
+        if st.resizing || st.resize_waiting > 0 {
+            return None;
+        }
+        st.resize_waiting += 1;
+        while st.fills > 0 && !st.resizing {
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.resize_waiting -= 1;
+        if st.resizing {
+            // Another length change got the cell first.
+            drop(st);
+            self.cv.notify_all();
+            return None;
+        }
+        st.resizing = true;
+        st.resize_owner = Some(std::thread::current().id());
+        Some(ResizeHold(Arc::clone(self)))
+    }
+
+    /// Waits until no length change holds the cell or waits for it.
+    pub(crate) fn wait_resizes(&self) {
+        let mut st = self.lock();
+        while st.resizing || st.resize_waiting > 0 {
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
     }
 
     /// Bytes of the chunks that are neither in L1 nor dirty: what bringing
@@ -152,11 +194,32 @@ impl ChunkCell {
 /// A length change's hold of a cell (`ChunkCell::hold_resize`).
 pub(crate) struct ResizeHold(Arc<ChunkCell>);
 
+impl ResizeHold {
+    pub(crate) fn cell(&self) -> &Arc<ChunkCell> {
+        &self.0
+    }
+}
+
 impl Drop for ResizeHold {
     fn drop(&mut self) {
-        self.0.lock().resizing = false;
+        {
+            let mut st = self.0.lock();
+            st.resizing = false;
+            st.resize_owner = None;
+        }
         self.0.cv.notify_all();
     }
+}
+
+/// What `begin_write` did.
+pub(crate) enum Begin<'a> {
+    /// The touched chunks are in L1 and marked: write, then finish.
+    Ready(WriteMark<'a>),
+    /// A length change holds the cell (or waits for it) while this write
+    /// needs a fill or a hold of its own. The caller drops the inode's
+    /// state lock, waits (`ChunkCell::wait_resizes` or `hold_resize`) and
+    /// starts over: the holder may wait for that state lock.
+    Retry,
 }
 
 /// An L1 file of a blob seen through its chunk state: reads take chunks
@@ -488,6 +551,7 @@ impl Tier {
                 fills: 0,
                 resizing: false,
                 resize_waiting: 0,
+                resize_owner: None,
             };
             let cell = Arc::new(ChunkCell {
                 id,
@@ -678,6 +742,12 @@ impl Tier {
     /// into `l1`, then marks every touched chunk dirty and in L1, persisted
     /// before the data reaches L1 if anything changed. The caller holds the
     /// inode's state lock.
+    ///
+    /// A truncation holds the cell against fills until it is recorded:
+    /// `hold`, taken before the state lock (`ChunkCell::hold_resize`), if
+    /// it is a hold of `cell`, otherwise one taken here. A write never
+    /// waits for another length change under the state lock: it returns
+    /// `Begin::Retry` if it needs a fill or a hold while one runs or waits.
     pub(crate) fn begin_write(
         &self,
         cell: &Arc<ChunkCell>,
@@ -685,17 +755,23 @@ impl Tier {
         start: u64,
         end: u64,
         new_size: Option<u64>,
-    ) -> Result<WriteMark<'_>> {
-        // A truncation holds the cell against fills until it is recorded.
-        let mut resize = new_size.map(|_| cell.hold_resize());
+        hold: Option<ResizeHold>,
+    ) -> Result<Begin<'_>> {
+        let hold = hold.filter(|h| Arc::ptr_eq(h.cell(), cell));
+        let mut resize = match (new_size, hold) {
+            (None, _) => None,
+            (Some(_), Some(h)) => Some(h),
+            (Some(_), None) => match cell.hold_resize_locked() {
+                Some(h) => Some(h),
+                None => return Ok(Begin::Retry),
+            },
+        };
         loop {
             let mut st = cell.lock();
             let touched = touched_chunks(&st.map, start, end, new_size);
-            let fill_blocked = resize.is_none() && (st.resizing || st.resize_waiting > 0);
-            if fill_blocked
-                || touched
-                    .iter()
-                    .any(|&i| st.mem.get(i as usize).is_some_and(|m| m.filling))
+            if touched
+                .iter()
+                .any(|&i| st.mem.get(i as usize).is_some_and(|m| m.filling))
             {
                 // Another thread brings a chunk back right now.
                 drop(cell.cv.wait(st).unwrap_or_else(|e| e.into_inner()));
@@ -709,6 +785,10 @@ impl Tier {
                 .copied()
                 .filter(|&i| !st.map.l1.get(i) && !st.map.dirty.get(i))
                 .collect();
+            if !missing.is_empty() && resize.is_none() && (st.resizing || st.resize_waiting > 0) {
+                // No fill under a length change, and no wait for it here.
+                return Ok(Begin::Retry);
+            }
             if !missing.is_empty() {
                 for &i in &missing {
                     st.mem[i as usize].filling = true;
@@ -782,7 +862,7 @@ impl Tier {
                 }
                 cell.unsaved.store(false, Ordering::SeqCst);
             }
-            return Ok(mark);
+            return Ok(Begin::Ready(mark));
         }
     }
 
@@ -933,55 +1013,58 @@ impl Tier {
     }
 
     /// Copies the chunks that `pick` chooses (under the cell lock) from L2
-    /// into `l1`, marks them in L1 and persists that. Waits while one of
-    /// them is being brought back by another thread. Returns how many it
-    /// copied.
+    /// into `l1`, one at a time, and marks each in L1 and persists that
+    /// before the next. Between two chunks it lets go of the cell, so a
+    /// length change waits for one chunk copy at most, and goes first.
+    /// Waits while a chosen chunk is being brought back by another thread.
+    /// Copies each chunk at most once. Returns how many it copied.
     fn fill_chunks(
         &self,
         cell: &ChunkCell,
         l1: &dyn BlobFile,
         pick: impl Fn(&ChunkState) -> Vec<u64>,
     ) -> Result<usize> {
+        let me = std::thread::current().id();
+        let mut done: BTreeSet<u64> = BTreeSet::new();
         loop {
             let mut st = cell.lock();
-            // No length change while the chunks are copied, see
-            // `ChunkState::resizing`.
-            if st.resizing || st.resize_waiting > 0 {
+            // No length change while a chunk is copied, see
+            // `ChunkState::resizing`. A thread's own hold does not count:
+            // its length change comes after this fill.
+            if st.resize_owner != Some(me) && (st.resizing || st.resize_waiting > 0) {
                 drop(cell.cv.wait(st).unwrap_or_else(|e| e.into_inner()));
                 continue;
             }
-            let missing = pick(&st);
-            if missing
-                .iter()
-                .any(|&i| st.mem.get(i as usize).is_some_and(|m| m.filling))
-            {
-                drop(cell.cv.wait(st).unwrap_or_else(|e| e.into_inner()));
-                continue;
-            }
+            let missing: Vec<u64> = pick(&st)
+                .into_iter()
+                .filter(|i| !done.contains(i))
+                .collect();
             if missing.is_empty() {
-                return Ok(0);
+                return Ok(done.len());
             }
-            for &i in &missing {
-                st.mem[i as usize].filling = true;
-            }
+            let free = missing
+                .iter()
+                .copied()
+                .find(|&i| !st.mem.get(i as usize).is_some_and(|m| m.filling));
+            let Some(i) = free else {
+                drop(cell.cv.wait(st).unwrap_or_else(|e| e.into_inner()));
+                continue;
+            };
+            st.mem[i as usize].filling = true;
             st.fills += 1;
             drop(st);
-            let r = self.refill(cell, l1, &missing);
+            let r = self.refill(cell, l1, &[i]);
             let mut st = cell.lock();
-            for &i in &missing {
-                if let Some(m) = st.mem.get_mut(i as usize) {
-                    m.filling = false;
-                }
+            if let Some(m) = st.mem.get_mut(i as usize) {
+                m.filling = false;
             }
             st.fills -= 1;
             cell.cv.notify_all();
             r?;
-            for &i in &missing {
-                st.map.l1.set(i, true);
-            }
+            st.map.l1.set(i, true);
             cell.set_holes(&st);
+            done.insert(i);
             self.meta.write_chunks(cell.id, &st.map, None)?;
-            return Ok(missing.len());
         }
     }
 

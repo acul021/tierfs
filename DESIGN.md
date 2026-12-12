@@ -295,7 +295,11 @@ A truncation waits until no chunk is being copied back into the file, and
 new copies wait until the truncation is recorded. A copy that ran across
 a shrink would write the old bytes past the new end, and one that ran
 across a shrink and a regrow would overwrite a write into the regrown
-range.
+range. Copies go one chunk at a time, and a waiting truncation goes before
+the next chunk, so it waits for one chunk copy at most. It waits before it
+locks the file's state, so other reads and writes of the file go on
+meanwhile; a write that would itself copy a chunk back lets go of the
+state and waits for the truncation first.
 
 ## Eviction
 

@@ -282,8 +282,14 @@
 //! from L2 into L1 by `prefill`, `fill_l1`, or a `begin_write` that changes
 //! no length) runs without the cell lock, and the first two without the
 //! state lock. A truncation holds its cell (`ChunkCell::hold_resize`) from
-//! `begin_write` until it is recorded: it waits for the running fills, and
-//! new fills wait for it. Otherwise a shrink under a fill would get stale
+//! before it locks the state until it is recorded: it waits for the running
+//! fills, and new fills wait for it. Fills copy one chunk at a time and
+//! check for a waiting truncation before each, so the wait is one chunk
+//! copy at most. Nothing waits for a truncation under the state lock (its
+//! holder may wait for that lock): a write that needs a fill while one
+//! holds or waits, or a truncation that could not take its hold before the
+//! lock (its blob changed by a copy on write), drops the state lock, waits,
+//! and starts over (`Begin::Retry`). Otherwise a shrink under a fill would get stale
 //! bytes written past its new end, and a shrink and regrow would drop the
 //! fill's marks, so a write into the regrown chunk would be overwritten by
 //! the fill. Growth by a write needs no hold: it touches the chunk at the
@@ -4239,7 +4245,12 @@ impl Handle {
     ///
     /// The write touches the bytes `start..end` and, for a truncation, sets
     /// the length to `new_len`. Before anything is locked, a write that
-    /// needs L1 space waits for it (`Tier::wait_for_write_space`).
+    /// needs L1 space waits for it (`Tier::wait_for_write_space`), punched
+    /// chunks it touches come back (`Tier::prefill`), and a truncation
+    /// takes the hold of the blob's cell against fills
+    /// (`ChunkCell::hold_resize`): waits for fills or for another length
+    /// change happen without the state lock, so they hold up this write
+    /// only, not the other handles of the file.
     fn modify(
         &self,
         start: u64,
@@ -4253,10 +4264,32 @@ impl Handle {
         let id = self.blob_id();
         // Held until the data is in L1.
         let _space = self.tier.wait_for_write_space(id, start, end)?;
-        // Punched chunks come back from L2 without the state lock.
-        self.tier.prefill(id, start, end, new_len)?;
+        let mut op = Some(op);
         let mut orphaned = Vec::new();
-        let r = self.modify_inner(start, end, new_len, op, &mut orphaned);
+        let r = loop {
+            let id = self.blob_id();
+            // Punched chunks come back from L2 without the state lock.
+            if let Err(e) = self.tier.prefill(id, start, end, new_len) {
+                break Err(e);
+            }
+            let hold = match new_len {
+                Some(_) => {
+                    let cell = lock(&self.tier.chunks).get(&id).cloned();
+                    cell.map(|c| c.hold_resize())
+                }
+                None => None,
+            };
+            match self.modify_inner(start, end, new_len, &mut op, hold, &mut orphaned) {
+                Ok(None) => break Ok(()),
+                Ok(Some(cell)) => {
+                    // A length change holds the cell or waits for it.
+                    if new_len.is_none() {
+                        cell.wait_resizes();
+                    }
+                }
+                Err(e) => break Err(e),
+            }
+        };
         self.tier.delete_blobs(&orphaned);
         r
     }
@@ -4326,14 +4359,19 @@ impl Handle {
         r
     }
 
-    fn modify_inner(
+    /// The part of `modify` under the state lock. Runs `op` (taken out of
+    /// its option) and returns `None`, or returns the cell of the blob
+    /// without running it if `begin_write` asks to start over
+    /// (`Begin::Retry`).
+    fn modify_inner<F: FnOnce(&dyn BlobFile) -> Result<u64>>(
         &self,
         start: u64,
         end: u64,
         new_len: Option<u64>,
-        op: impl FnOnce(&dyn BlobFile) -> Result<u64>,
+        op: &mut Option<F>,
+        hold: Option<chunked::ResizeHold>,
         orphaned: &mut Vec<BlobId>,
-    ) -> Result<()> {
+    ) -> Result<Option<Arc<ChunkCell>>> {
         let tier = &*self.tier;
         let (mut st, file) = self.private_state(orphaned)?;
         let cell = match st.chunks.clone() {
@@ -4342,7 +4380,13 @@ impl Handle {
         };
         // Brings the touched chunks into L1 and marks them dirty (persisted
         // first if that changed anything), see the crate docs on chunks.
-        let mark = tier.begin_write(&cell, &*file, start, end, new_len)?;
+        let mark = match tier.begin_write(&cell, &*file, start, end, new_len, hold)? {
+            chunked::Begin::Ready(m) => m,
+            chunked::Begin::Retry => return Ok(Some(cell)),
+        };
+        let op = op
+            .take()
+            .ok_or_else(|| Error::Other("write ran twice".into()))?;
         st.gen += 1;
         match op(&*file) {
             Ok(size) => {
@@ -4351,7 +4395,7 @@ impl Handle {
                     let id = st.id;
                     m.l1_resident(id, size, || tier.rule_of(m, id));
                 }
-                Ok(())
+                Ok(None)
             }
             Err(e) => {
                 // The op may have changed the length partway.
