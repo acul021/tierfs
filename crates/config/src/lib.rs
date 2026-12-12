@@ -26,6 +26,7 @@
 //!   is not in L1 fetches the whole blob (see [`TieringConfig`]).
 //!   `episode_gap` must be greater than 0, `admit_window` at least
 //!   `episode_gap`, and `max_fetch_fraction` in (0, 1].
+//!   `write_wait_timeout` must be greater than 0 and at most 15 minutes.
 //! - `[[rule]] upload_early`: `false`. With `true`, files under the rule
 //!   are uploaded chunk by chunk while they are still being written (each
 //!   chunk once it was not written for `chunk_quiet`), also under a pinned
@@ -46,6 +47,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use tierfs_core::{Error, Policy, PolicyResolver, Result};
+
+/// Largest `write_wait_timeout` accepted.
+const MAX_WRITE_WAIT: Duration = Duration::from_secs(15 * 60);
 
 /// The parsed and validated configuration.
 #[derive(Clone, Debug, PartialEq)]
@@ -591,6 +595,11 @@ impl RawConfig {
                 if write_wait_timeout.is_zero() {
                     return Err(invalid("tiering.write_wait_timeout must be greater than 0"));
                 }
+                if write_wait_timeout > MAX_WRITE_WAIT {
+                    // A write blocked longer than that is a hung write; the
+                    // wait histogram ends there too.
+                    return Err(invalid("tiering.write_wait_timeout must be at most 15m"));
+                }
                 TieringConfig {
                     upload_delay,
                     upload_workers,
@@ -1001,6 +1010,16 @@ path = "/srv/tierfs/l1"
             &example_with("max_fetch_fraction = 0.25", "write_wait_timeout = \"0s\""),
             "write_wait_timeout must be greater than 0",
         );
+        assert_invalid(
+            &example_with("max_fetch_fraction = 0.25", "write_wait_timeout = \"16m\""),
+            "write_wait_timeout must be at most 15m",
+        );
+        let c = parse(&example_with(
+            "max_fetch_fraction = 0.25",
+            "write_wait_timeout = \"15m\"",
+        ))
+        .unwrap();
+        assert_eq!(c.tiering.write_wait_timeout, Duration::from_secs(900));
         // Without L2 there is nothing to upload to.
         assert_invalid(
             &format!("{MINIMAL_PINNED}[[rule]]\npath = \"/a\"\npolicy = \"pinned\"\nupload_early = true\n"),

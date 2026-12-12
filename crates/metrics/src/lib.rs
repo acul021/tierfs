@@ -699,8 +699,9 @@ fn transfer_histogram() -> Histogram {
     Histogram::new(transfer_buckets())
 }
 
-/// Buckets for `write_wait_seconds`: 10 ms to about 22 minutes, so the
-/// waits up to a `write_wait_timeout` of 15 minutes fall into a bucket.
+/// Buckets for `write_wait_seconds`: 10 ms to about 22 minutes, so every
+/// wait falls into a bucket: the configuration caps `write_wait_timeout` at
+/// 15 minutes.
 fn wait_histogram() -> Histogram {
     Histogram::new(exponential_buckets(0.01, 2.0, 18))
 }
