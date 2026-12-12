@@ -1866,13 +1866,15 @@ impl Tier {
             m.chunks_synced(id, early_n, again_n);
             // The blob is uploaded once its writers are gone; a sync point
             // with a writer open (`Bound`, `Fsync`) leaves the count to the
-            // close of the last writer, or to the next sync point.
+            // close of the last writer, or to the next sync point. The flag
+            // is set before the writers are read: a last writer that
+            // closes in between finds it set and counts the blob, and the
+            // swap here then finds it taken.
             if clean {
-                if self.open_count(id).writers == 0 {
-                    cell.uncounted.store(false, Ordering::SeqCst);
+                cell.uncounted.store(true, Ordering::SeqCst);
+                if self.open_count(id).writers == 0 && cell.uncounted.swap(false, Ordering::SeqCst)
+                {
                     m.blob_synced(id);
-                } else {
-                    cell.uncounted.store(true, Ordering::SeqCst);
                 }
             }
         }
