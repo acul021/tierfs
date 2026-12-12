@@ -92,9 +92,14 @@ flags. A blob larger than the largest file size (16 TiB) stops the
 migration with an error that names it, and the database stays at version
 1; `tierfs fsck` reports such blobs as having a corrupt chunk state and
 goes on with the others. Before the migration the database is copied to
-`<db>.v1.bak` with `VACUUM INTO` (synced, then renamed into place), for a
-rollback to the previous binary, which refuses version 2. If the copy
-fails, the open fails and the database stays at version 1.
+`<db>.v1.bak` with `VACUUM INTO` (into an empty file created with the
+database's mode, synced, then renamed into place), for a rollback to the
+previous binary, which refuses version 2. If the copy fails, the open
+fails and the database stays at version 1; the error of the copy or the
+migration names the step and the free space it needs. The rollback is safe
+only while every blob has the size and chunk state of the copy: the
+previous binary reads a punched chunk as data in L1. `tierfs fsck` compares
+the two and says whether it is.
 
 ## Whole-file copies and copy on write
 
