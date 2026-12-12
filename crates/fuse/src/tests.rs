@@ -1656,3 +1656,39 @@ fn truncation_leaves_the_size_to_the_engine() {
     assert!(!called.load(Ordering::SeqCst), "O_TRUNC set the size again");
     assert_eq!(e.meta.getattr(f).unwrap().size, 0);
 }
+
+/// A create on an early path waits between its tries to set the early
+/// flag without holding the namespace lock: other namespace changes go on.
+#[test]
+fn create_waits_between_retag_tries_without_the_namespace_lock() {
+    let meta = Arc::new(MemMeta::new(Policy::Tiered));
+    let l1 = Arc::new(MemStore::default());
+    let tier = Arc::new(FakeTier::new(meta.clone(), l1.clone()));
+    let fs = Arc::new(TierFs::new(
+        meta.clone(),
+        tier.clone(),
+        Arc::new(EarlyPrefixes),
+    ));
+    let dir = fs
+        .op_mkdir(ROOT_INO, n("early"), 0o755, 0, 0, 0)
+        .unwrap()
+        .ino;
+    // Three failures: waits of 10, 20 and 40 ms.
+    meta.fail_retags.store(3, Ordering::SeqCst);
+    let creator = {
+        let fs = Arc::clone(&fs);
+        std::thread::spawn(move || fs.op_mknod(dir, n("a"), libc::S_IFREG | 0o644, 0, 0, 0))
+    };
+    let t0 = Instant::now();
+    while meta.fail_retags.load(Ordering::SeqCst) == 3 {
+        assert!(t0.elapsed() < Duration::from_secs(10), "no retag ran");
+        std::thread::yield_now();
+    }
+    fs.op_mkdir(ROOT_INO, n("other"), 0o755, 0, 0, 0).unwrap();
+    assert!(
+        meta.fail_retags.load(Ordering::SeqCst) > 0,
+        "the mkdir waited for all tries of the create"
+    );
+    let a = creator.join().unwrap().unwrap();
+    assert!(meta.early.lock().unwrap().contains(&a.ino));
+}

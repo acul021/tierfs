@@ -135,7 +135,8 @@ const TTL: Duration = Duration::from_secs(1);
 const BLOCK_SIZE: u64 = 4096;
 
 /// How often a create on an `upload_early` path tries to set the early flag
-/// before it fails (with 10, 20 and 40 ms between the tries).
+/// before it fails (with 10, 20 and 40 ms between the tries, without the
+/// namespace lock).
 const RETAG_TRIES: u32 = 4;
 
 /// Largest byte count one `copy_file_range` reply reports. The FUSE reply
@@ -962,36 +963,60 @@ impl<E: Engine> TierFs<E> {
         let path = self.child_path(parent, name)?;
         let policy = self.resolver.policy_for(&path);
         let node = self.new_node(FileKind::File, mode, umask, uid, gid);
-        let _ns = self.lock_ns();
+        let ns = self.lock_ns();
         let attr = self.meta.create(parent, name, &node, policy)?;
-        if self.resolver.upload_early_for(&path) {
-            // `create` knows only the policy; retag sets the early flag.
-            // Without it the file would be uploaded whole and late until the
-            // next startup retags everything: retry, and if it still fails,
-            // take the new file back and fail the create.
-            let mut delay = Duration::from_millis(10);
-            let mut tries = 0;
-            while let Err(e) = self.meta.retag(attr.ino, &*self.resolver) {
-                tries += 1;
-                if tries == RETAG_TRIES {
-                    warn!("marking inode {} for early upload failed: {e}", attr.ino);
-                    match self.meta.unlink(parent, name) {
-                        Ok(rel) => self.release_orphans(rel.orphaned),
-                        // The file stays without the early flag until the
-                        // next startup retags it: tell the operator.
-                        Err(e2) => error!(
-                            "removing the new file {} after its failed create failed: {e2}; \
-                             remove it by hand or restart to retag it",
-                            path.display()
-                        ),
-                    }
-                    return Err(e);
-                }
-                std::thread::sleep(delay);
-                delay *= 2;
-            }
+        if !self.resolver.upload_early_for(&path) {
+            return Ok(attr);
         }
-        Ok(attr)
+        // `create` knows only the policy; retag sets the early flag. Without
+        // it the file would be uploaded whole and late until the next
+        // startup retags everything: retry, and if it still fails, take the
+        // new file back and fail the create. The waits between the tries
+        // run without the namespace lock.
+        let mut ns = Some(ns);
+        let mut delay = Duration::from_millis(10);
+        let mut tries = 0;
+        loop {
+            let guard = match ns.take() {
+                Some(g) => g,
+                None => self.lock_ns(),
+            };
+            let e = match self.meta.retag(attr.ino, &*self.resolver) {
+                Ok(()) => return Ok(attr),
+                Err(e) => e,
+            };
+            tries += 1;
+            if tries == RETAG_TRIES {
+                warn!("marking inode {} for early upload failed: {e}", attr.ino);
+                // The name may lead to another file by now: a rename may
+                // have run between the tries.
+                let removed = match self.meta.lookup(parent, name) {
+                    Ok(a) if a.ino == attr.ino => self
+                        .meta
+                        .unlink(parent, name)
+                        .map(|rel| self.release_orphans(rel.orphaned)),
+                    Ok(_) => Err(Error::Other(format!(
+                        "the name leads to another file now, inode {} was renamed",
+                        attr.ino
+                    ))),
+                    Err(e2) => Err(e2),
+                };
+                // The file stays without the early flag until the next
+                // startup retags it: tell the operator.
+                if let Err(e2) = removed {
+                    error!(
+                        "removing the new file {} after its failed create failed: {e2}; \
+                         remove it by hand or restart to retag it",
+                        path.display()
+                    );
+                }
+                drop(guard);
+                return Err(e);
+            }
+            drop(guard);
+            std::thread::sleep(delay);
+            delay *= 2;
+        }
     }
 
     pub fn op_mkdir(
