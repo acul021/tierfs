@@ -1117,10 +1117,13 @@ impl Tier {
         let mut buf = vec![0u8; (b - a) as usize];
         // A chunk that is a hole in L1 (never written since the file grew
         // over it, or a reservation) holds only zeros: it needs no data in
-        // L2, only a hole there too.
-        let hole = !src.has_data(a, b - a)?;
+        // L2, only a hole there too. `SEEK_DATA` is only a hint: some
+        // filesystems had bugs that reported fresh data as a hole. The
+        // chunk is read anyway (a hole costs no device I/O) and counts as a
+        // hole only if it is all zeros.
+        let hole_hint = !src.has_data(a, b - a)?;
         let mut got = 0;
-        while !hole && got < buf.len() {
+        while got < buf.len() {
             let n = src.read_at(&mut buf[got..], a + got as u64)?;
             if n == 0 {
                 // L1 is shorter than the metadata says (a write in
@@ -1131,6 +1134,10 @@ impl Tier {
             got += n;
         }
         drop(src);
+        let hole = hole_hint && buf.iter().all(|&x| x == 0);
+        if hole_hint && !hole {
+            warn!("tier: L1 reports chunk {k} of blob {id} as a hole, but it has data");
+        }
         claim.check()?;
         let digest = chunk_digest(&buf);
         if fresh {

@@ -56,6 +56,9 @@ struct Shared {
     punched: Mutex<HashMap<usize, BTreeMap<u64, u64>>>,
     /// `sync` fails while set.
     fail_sync: AtomicBool,
+    /// `has_data` reports holes everywhere while set (a filesystem whose
+    /// `SEEK_DATA` misses fresh data).
+    no_data: AtomicBool,
     /// Number of `set_len` calls.
     set_lens: AtomicUsize,
     /// `set_len` growth leaves a hole (in `punched`), like a sparse file.
@@ -113,6 +116,7 @@ impl MemStore {
                 on_space: Mutex::new(None),
                 punched: Mutex::new(HashMap::new()),
                 fail_sync: AtomicBool::new(false),
+                no_data: AtomicBool::new(false),
                 set_lens: AtomicUsize::new(0),
                 sparse: AtomicBool::new(false),
             }),
@@ -238,6 +242,9 @@ impl BlobFile for MemFile {
         Ok(())
     }
     fn has_data(&self, offset: u64, len: u64) -> Result<bool> {
+        if self.s.no_data.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
         let size = lock(&self.data).len() as u64;
         let (a, b) = (offset.min(size), offset.saturating_add(len).min(size));
         let mut holes = BTreeMap::new();

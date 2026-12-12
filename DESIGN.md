@@ -256,6 +256,9 @@ too, which reads as zeros in both stores; inside the old length the upload
 punches the range in L2 (or writes zeros where L2 cannot punch). The chunk
 is then clean with the digest of its zeros. On stores that cannot tell
 holes (the default of `BlobFile::has_data`), every chunk counts as data.
+`SEEK_DATA` is only a hint: some filesystems had bugs that reported fresh
+data as a hole. The upload reads such a chunk anyway (a hole costs no
+device I/O) and treats it as a hole only if it holds nothing but zeros.
 
 Writing an encrypted L2 blob chunk by chunk needs no format change. The
 blob keeps its salt from its creation on, and the associated data of every

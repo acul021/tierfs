@@ -1815,3 +1815,16 @@ fn a_failed_reload_after_a_flip_to_clean_leaves_the_cell_unsaved() {
     w.write_at(b"x", 3).expect("write");
     assert!(e.meta.map(E).dirty.get(0), "the write left chunk 0 clean");
 }
+
+#[test]
+fn a_chunk_upload_does_not_trust_a_hole_report_over_data() {
+    let e = env();
+    let data = pattern(2 * CU + 9, 12);
+    let _w = early_file(&e, &data);
+    // L1 says every chunk is a hole, but the chunks have data.
+    e.l1.s.no_data.store(true, Ordering::SeqCst);
+    e.tier.upload_pass().expect("upload");
+    e.l1.s.no_data.store(false, Ordering::SeqCst);
+    assert!(!e.meta.map(E).is_dirty());
+    assert_eq!(e.l2.get(E).as_deref(), Some(&data[..]));
+}
