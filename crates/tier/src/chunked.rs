@@ -1376,6 +1376,11 @@ impl Tier {
             }
             got += n;
         }
+        // The chunk becomes clean below, and may be punched or evicted
+        // then: the bytes read here must be on the L1 disk, not only in the
+        // page cache, or a power failure could leave a clean chunk whose
+        // L1 copy differs from L2.
+        src.sync()?;
         drop(src);
         let hole = hole_hint && buf.iter().all(|&x| x == 0);
         if hole_hint && !hole {

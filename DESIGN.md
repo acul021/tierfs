@@ -251,7 +251,10 @@ work. It writes each chunk directly into the final L2 blob: the first chunk
 of a blob creates and commits an empty L2 blob (once: the engine remembers
 it, also when no chunk could be marked uploaded yet), and every chunk upload
 opens the current L2 blob, sets its length to the blob's length, writes the
-chunk in place and syncs. One worker at a time uploads the chunks of a
+chunk in place and syncs. It also syncs the L1 file it read the chunk from,
+since the chunk may be punched or evicted once it is clean: after a power
+failure, L1 must not have lost bytes that the metadata calls current.
+A whole-blob upload syncs its L1 file before the flip to clean as well. One worker at a time uploads the chunks of a
 blob. Only then does it mark the chunk clean and in L2, and only if
 the chunk's generation did not change and no write is in progress, so a
 write during or after the upload leaves the chunk dirty. Generations come

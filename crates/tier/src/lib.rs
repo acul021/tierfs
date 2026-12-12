@@ -3639,6 +3639,10 @@ impl Tier {
         let geometry = cell.lock().map.geometry;
         let mut hasher = chunked::ChunkHasher::new(geometry);
         let len = copy_into_seen(&*src, l2, id, &|| claim.check(), &mut |d| hasher.update(d))?;
+        // The blob becomes clean below, and may be evicted or punched then:
+        // the bytes copied must be on the L1 disk, not only in the page
+        // cache (see `upload_chunk`).
+        src.sync()?;
         if let Some(m) = &self.metrics {
             // The file may have moved under another rule since it was
             // written: report the upload under its current location.

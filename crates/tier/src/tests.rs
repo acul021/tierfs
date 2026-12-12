@@ -56,6 +56,8 @@ struct Shared {
     punched: Mutex<HashMap<usize, BTreeMap<u64, u64>>>,
     /// `sync` fails while set.
     fail_sync: AtomicBool,
+    /// Called at every `sync`, with the blob id.
+    on_sync: Mutex<Option<WriteHook>>,
     /// `has_data` reports holes everywhere while set (a filesystem whose
     /// `SEEK_DATA` misses fresh data).
     no_data: AtomicBool,
@@ -116,6 +118,7 @@ impl MemStore {
                 on_space: Mutex::new(None),
                 punched: Mutex::new(HashMap::new()),
                 fail_sync: AtomicBool::new(false),
+                on_sync: Mutex::new(None),
                 no_data: AtomicBool::new(false),
                 set_lens: AtomicUsize::new(0),
                 sparse: AtomicBool::new(false),
@@ -273,6 +276,9 @@ impl BlobFile for MemFile {
     fn sync(&self) -> Result<()> {
         if self.s.fail_sync.load(Ordering::SeqCst) {
             return Err(Error::Other("injected sync failure".into()));
+        }
+        if let Some(hook) = lock(&self.s.on_sync).as_ref() {
+            hook(self.id);
         }
         Ok(())
     }

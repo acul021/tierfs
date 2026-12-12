@@ -2329,3 +2329,63 @@ fn a_write_that_ends_during_the_undo_of_an_eviction_keeps_the_undo() {
     assert!(map.dirty.get(3));
     assert_eq!(e.tier.chunk_cell(E).unwrap().lock().map, map);
 }
+
+/// Fails the test (through the returned flag) if a chunk becomes clean in
+/// the metadata while the L1 file of `id` has writes that were not synced.
+/// The file counts as written when this starts.
+fn watch_clean_after_sync(e: &Env, id: BlobId) -> Arc<AtomicBool> {
+    let unsynced = Arc::new(AtomicBool::new(true));
+    let bad = Arc::new(AtomicBool::new(false));
+    {
+        let u = Arc::clone(&unsynced);
+        *lock(&e.l1.s.on_write) = Some(Box::new(move |b| {
+            if b == id {
+                u.store(true, Ordering::SeqCst);
+            }
+        }));
+        let u = Arc::clone(&unsynced);
+        *lock(&e.l1.s.on_sync) = Some(Box::new(move |b| {
+            if b == id {
+                u.store(false, Ordering::SeqCst);
+            }
+        }));
+    }
+    let prev: Mutex<Option<ChunkMap>> = Mutex::new(Some(e.meta.map(id)));
+    let b = Arc::clone(&bad);
+    *lock(&e.meta.after_map_write) = Some(Arc::new(move |b_id, map| {
+        if b_id != id {
+            return;
+        }
+        let mut p = lock(&prev);
+        if let Some(old) = p.as_ref() {
+            let cleaned =
+                (0..map.count().min(old.count())).any(|i| old.dirty.get(i) && !map.dirty.get(i));
+            if cleaned && unsynced.load(Ordering::SeqCst) {
+                b.store(true, Ordering::SeqCst);
+            }
+        }
+        *p = Some(map.clone());
+    }));
+    bad
+}
+
+#[test]
+fn a_chunk_upload_syncs_the_l1_file_before_the_chunk_is_clean() {
+    let e = env();
+    let _w = early_file(&e, &pattern(2 * CU + 7, 6));
+    let bad = watch_clean_after_sync(&e, E);
+    assert_eq!(e.tier.upload_pass().expect("upload"), 1);
+    assert!(!e.meta.state(E).dirty);
+    assert!(!bad.load(Ordering::SeqCst), "clean while L1 was not synced");
+}
+
+#[test]
+fn a_whole_upload_syncs_the_l1_file_before_the_blob_is_clean() {
+    let e = env();
+    let (w, _cell, _file) = tiered_file(&e, 2 * CU + 7);
+    drop(w);
+    let bad = watch_clean_after_sync(&e, E);
+    assert_eq!(e.tier.upload_pass().expect("upload"), 1);
+    assert!(!e.meta.state(E).dirty);
+    assert!(!bad.load(Ordering::SeqCst), "clean while L1 was not synced");
+}
