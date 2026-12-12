@@ -863,3 +863,16 @@ fn chunk_and_write_wait_series() {
         "0",
     );
 }
+
+#[test]
+fn chunks_dirty_of_untracked_blobs_drops_to_zero() {
+    let m = ruled();
+    let mut dirty = HashMap::new();
+    m.set_chunks_dirty(&dirty);
+    assert!(!text(&m).contains("tierfs_chunks_dirty{rule=\"untracked\"}"));
+    dirty.insert(RuleLabel::UNTRACKED, 3);
+    m.set_chunks_dirty(&dirty);
+    assert_series(&text(&m), "tierfs_chunks_dirty{rule=\"untracked\"}", "3");
+    m.set_chunks_dirty(&HashMap::new());
+    assert_series(&text(&m), "tierfs_chunks_dirty{rule=\"untracked\"}", "0");
+}

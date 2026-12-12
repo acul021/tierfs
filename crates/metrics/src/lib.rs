@@ -1340,7 +1340,8 @@ impl Metrics {
         }
     }
 
-    /// Sets `chunks_dirty` per rule. Rules not in `counts` are set to 0.
+    /// Sets `chunks_dirty` per rule. Rules not in `counts` are set to 0;
+    /// the "untracked" series shows up with its first count above 0.
     pub fn set_chunks_dirty(&self, counts: &HashMap<RuleLabel, u64>) {
         for r in self.configured_rules() {
             let l = self.rule_labels(r);
@@ -1348,10 +1349,16 @@ impl Metrics {
                 .get_or_create(&l)
                 .set(counts.get(&r).copied().unwrap_or(0));
         }
-        if let Some(&n) = counts.get(&RuleLabel::UNTRACKED) {
-            self.chunks_dirty
-                .get_or_create(&self.rule_labels(RuleLabel::UNTRACKED))
-                .set(n);
+        let l = self.rule_labels(RuleLabel::UNTRACKED);
+        match counts.get(&RuleLabel::UNTRACKED) {
+            Some(&n) => {
+                self.chunks_dirty.get_or_create(&l).set(n);
+            }
+            None => {
+                if let Some(g) = self.chunks_dirty.get(&l) {
+                    g.set(0);
+                }
+            }
         }
     }
 
