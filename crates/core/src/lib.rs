@@ -19,6 +19,7 @@
 //! no data copy: the shared blob gets uploaded and stays in L1 until the
 //! pinned original is gone.
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -26,7 +27,7 @@ use std::time::SystemTime;
 
 mod chunks;
 mod space;
-pub use chunks::{Bits, ChunkMap, Geometry, CHUNK_SIZE, MAX_FILE_SIZE};
+pub use chunks::{Bits, ChunkHash, ChunkMap, Geometry, CHUNK_SIZE, MAX_FILE_SIZE};
 pub use space::{fs_space, FsSpace, LayerRole, LayerSpace};
 
 // ---------------------------------------------------------------------------
@@ -451,6 +452,35 @@ pub trait MetaStore: Send + Sync {
             self.record_write(id, map.size, now)?;
         }
         self.update_layers(id, map.layers())
+    }
+    /// Like `write_chunks(id, map, None)`, and stores the digests of the
+    /// given chunks (index, digest) in the same transaction: the digests of
+    /// what an upload wrote to L2. A digest describes the L2 copy of its
+    /// chunk; it is checked only while the chunk is clean. The default
+    /// stores no digests.
+    fn write_chunks_hashed(
+        &self,
+        id: BlobId,
+        map: &ChunkMap,
+        hashes: &[(u64, ChunkHash)],
+    ) -> Result<()> {
+        let _ = hashes;
+        self.write_chunks(id, map, None)
+    }
+    /// Stores the digests of chunks of blob `id` (index, digest) without
+    /// changing its bits: a whole-blob upload stores them before it marks
+    /// the blob clean. Digests past the last chunk are ignored. The default
+    /// stores none.
+    fn set_chunk_hashes(&self, id: BlobId, hashes: &[(u64, ChunkHash)]) -> Result<()> {
+        let _ = (id, hashes);
+        Ok(())
+    }
+    /// The digests stored for the chunks of blob `id`, by chunk index.
+    /// Chunks without one (uploaded before digests existed, or never) are
+    /// missing. The default has none.
+    fn chunk_hashes(&self, id: BlobId) -> Result<HashMap<u64, ChunkHash>> {
+        let _ = id;
+        Ok(HashMap::new())
     }
     /// Records a write that changed neither the size nor the chunk bits of
     /// blob `id`: sets `last_write`, and mtime and ctime of every inode that

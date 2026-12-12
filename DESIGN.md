@@ -379,6 +379,26 @@ hole. A blob uploaded or re-uploaded chunk by chunk keeps its salt, so an
 older ciphertext of one of its chunks from the same L2 blob is accepted
 too.
 
+The metadata closes most of that gap for data that comes back into L1.
+Every upload stores the digest of each 4 MiB chunk it wrote (the first 16
+bytes of the SHA-256 of the plaintext; a chunk upload stores it together
+with the chunk's bits, a whole-blob upload before it marks the blob clean).
+Whenever a whole chunk is read from L2 to land in L1 (a write or `ensure_l1`
+that brings punched chunks back, a fill after a read admission, and a
+whole-blob fetch before it commits), the engine compares the digest. On a
+mismatch the operation fails with `EIO`, logs an error and counts
+`tierfs_chunk_hash_mismatches_total`, and nothing of the chunk reaches L1.
+This holds for an unencrypted L2 as well. What it does not cover:
+
+- Reads served from L2 without landing in L1 (read-through without a fetch,
+  reads of punched chunks, and reads through a running fetch before it
+  commits) return what L2 returns, unchecked: checking them would need the
+  whole 4 MiB chunk for every small read.
+- Blobs uploaded before the digests existed (migrated from schema version
+  1) have none until their next upload, and are not checked.
+- The digests live in the metadata on L1. They guard against L2 returning
+  old or foreign data, not against changes of the metadata.
+
 ## Metrics
 
 With `metrics_listen` set, tierfs serves Prometheus metrics in the

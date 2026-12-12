@@ -38,6 +38,11 @@ pub const CHUNK_SIZE: u64 = 4 << 20;
 /// At this limit a blob has 4 Mi chunks.
 pub const MAX_FILE_SIZE: u64 = 1 << 44;
 
+/// Digest of the plaintext of one chunk as it was uploaded to L2: the
+/// first 16 bytes of its SHA-256. The tier engine stores it with the upload
+/// and checks it when it reads the whole chunk back from L2.
+pub type ChunkHash = [u8; 16];
+
 /// How a blob is split into chunks. Stored per blob, so that a later
 /// version can give blobs different geometries without a schema change.
 ///

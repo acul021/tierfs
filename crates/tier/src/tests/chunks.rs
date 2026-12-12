@@ -1016,3 +1016,109 @@ fn writes_that_passed_the_space_check_hold_their_space() {
     w.write_at(b"x", C).expect("write");
     assert_eq!(*lock(&e.tier.write_granted), 0);
 }
+
+fn digests(data: &[u8]) -> HashMap<u64, tierfs_core::ChunkHash> {
+    let n = Geometry::DEFAULT.count(data.len() as u64);
+    (0..n)
+        .map(|i| {
+            let (a, b) = Geometry::DEFAULT.range(i);
+            let (a, b) = (a as usize, (b as usize).min(data.len()));
+            (i, chunked::chunk_digest(&data[a..b]))
+        })
+        .collect()
+}
+
+#[test]
+fn the_chunk_hasher_follows_the_geometry() {
+    for len in [0, 1, CU, CU + 1, 3 * CU - 7] {
+        let data = pattern(len, 9);
+        let mut h = chunked::ChunkHasher::new(Geometry::DEFAULT);
+        for piece in data.chunks(1 << 20) {
+            h.update(piece);
+        }
+        let got: HashMap<_, _> = h.finish().into_iter().collect();
+        assert_eq!(got, digests(&data), "{len} bytes");
+    }
+    let g = Geometry {
+        size: C,
+        offset: 64 << 10,
+    };
+    let data = pattern(CU + 100, 3);
+    let mut h = chunked::ChunkHasher::new(g);
+    h.update(&data);
+    let got = h.finish();
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].1, chunked::chunk_digest(&data[..64 << 10]));
+    assert_eq!(got[1].1, chunked::chunk_digest(&data[64 << 10..]));
+}
+
+#[test]
+fn uploads_store_the_digest_of_every_chunk() {
+    let e = env();
+    // Chunk by chunk.
+    let data = pattern(3 * CU + 1000, 1);
+    let _w = early_file(&e, &data);
+    e.tier.upload_pass().unwrap();
+    assert_eq!(e.meta.chunk_hashes(E).unwrap(), digests(&data));
+    // A whole-blob upload.
+    let data = pattern(2 * CU + 5, 2);
+    e.l1.put(A, &data);
+    e.meta.add_blob(A, data.len() as u64, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    e.tier.upload_pass().unwrap();
+    assert!(!e.meta.state(A).dirty);
+    assert_eq!(e.meta.chunk_hashes(A).unwrap(), digests(&data));
+}
+
+#[test]
+fn an_old_copy_of_a_chunk_in_l2_is_not_brought_back_into_l1() {
+    let (e, m) = metrics_env_with(cfg(), 1 << 40);
+    let data = pattern(3 * CU + 1000, 4);
+    let w = early_file(&e, &data);
+    e.tier.upload_pass().unwrap();
+    let old = e.l2.get(E).unwrap();
+    // Chunk 1 is written and uploaded again, in place.
+    w.write_at(&pattern(100, 5), C + 10).unwrap();
+    e.tier.upload_pass().unwrap();
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).unwrap(), 3);
+    // L2 serves the old copy of chunk 1 (a rollback of that chunk).
+    let mut rolled = e.l2.get(E).unwrap();
+    rolled[CU..2 * CU].copy_from_slice(&old[CU..2 * CU]);
+    e.l2.put(E, &rolled);
+    let before = e.meta.map(E);
+    let err = w.write_at(b"x", C + 1).expect_err("must fail");
+    assert_eq!(err.errno(), libc::EIO);
+    assert!(e.tier.ensure_l1(E).is_err());
+    // Nothing reached L1: the chunk is still punched.
+    assert_eq!(e.meta.map(E), before);
+    assert!(e.l1.get(E).unwrap()[CU..2 * CU].iter().all(|&b| b == 0));
+    assert!(has_line(
+        &m,
+        "tierfs_chunk_hash_mismatches_total{rule=\"default\"} 2"
+    ));
+    // Chunks that match come back.
+    w.write_at(b"y", 1).expect("write into chunk 0");
+}
+
+#[test]
+fn a_whole_fetch_checks_the_digests_before_it_commits() {
+    let e = env();
+    let data = pattern(2 * CU + 5, 6);
+    e.l1.put(A, &data);
+    e.meta.add_blob(A, data.len() as u64, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    e.tier.upload_pass().unwrap();
+    assert_eq!(e.tier.evict_to(u64::MAX, u64::MAX, 0).unwrap(), 1);
+    // L2 returns a chunk that differs from what was uploaded.
+    let mut bad = data.clone();
+    bad[CU + 3] ^= 0xff;
+    e.l2.put(A, &bad);
+    let err = e.tier.ensure_l1(A).expect_err("must fail");
+    assert_eq!(err.errno(), libc::EIO);
+    assert!(!e.meta.state(A).in_l1);
+    assert!(!e.l1.has(A));
+    // With the right bytes the fetch commits.
+    e.l2.put(A, &data);
+    e.tier.ensure_l1(A).expect("ensure_l1");
+    assert_eq!(e.l1.get(A).as_deref(), Some(&data[..]));
+}

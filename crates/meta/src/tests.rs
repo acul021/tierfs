@@ -1237,6 +1237,8 @@ fn migrates_a_version_1_database() {
             .unwrap();
         assert!(sql.contains("l1_part"), "{sql}");
     }
+    // The table of chunk digests exists and starts empty.
+    assert!(m.chunk_hashes(BlobId(101)).unwrap().is_empty());
     // A tiered clean blob with three chunks has chunks 0 and 1 punchable,
     // but only files under an `upload_early` rule lose chunks.
     assert!(m.punch_candidates(10).unwrap().is_empty());
@@ -1325,4 +1327,61 @@ fn write_chunks_checks_the_length_of_every_bitmap() {
         );
     }
     assert_eq!(m.chunks(id).unwrap(), good);
+}
+
+#[test]
+fn chunk_hashes_are_stored_with_the_bits_and_go_with_the_chunks() {
+    let m = meta();
+    let f = mkfile(&m, ROOT_INO, "f", Policy::Tiered);
+    let id = m.blob_of(f).unwrap();
+    m.record_write(id, 3 * MB4, t(1)).unwrap();
+    assert!(m.chunk_hashes(id).unwrap().is_empty());
+    let mut map = m.chunks(id).unwrap();
+    map.l2.set(2, true);
+    map.dirty.set(2, false);
+    m.write_chunks_hashed(id, &map, &[(2, [7; 16])]).unwrap();
+    assert_eq!(m.chunks(id).unwrap(), map);
+    m.write_chunks_hashed(id, &map, &[(0, [1; 16]), (1, [2; 16])])
+        .unwrap();
+    let h = m.chunk_hashes(id).unwrap();
+    assert_eq!(h.len(), 3);
+    assert_eq!((h[&0], h[&1], h[&2]), ([1; 16], [2; 16], [7; 16]));
+    // Digests without a change of the bits; past the end they are ignored.
+    m.set_chunk_hashes(id, &[(1, [3; 16]), (5, [5; 16])])
+        .unwrap();
+    assert_eq!(m.chunk_hashes(id).unwrap()[&1], [3; 16]);
+    assert_eq!(m.chunk_hashes(id).unwrap().len(), 3);
+    assert!(matches!(
+        m.set_chunk_hashes(BlobId(7), &[]),
+        Err(Error::NotFound)
+    ));
+    // A later upload replaces the digest; a past-the-end index is refused.
+    m.write_chunks_hashed(id, &map, &[(2, [9; 16])]).unwrap();
+    assert_eq!(m.chunk_hashes(id).unwrap()[&2], [9; 16]);
+    assert!(matches!(
+        m.write_chunks_hashed(id, &map, &[(3, [0; 16])]),
+        Err(Error::Invalid(_))
+    ));
+    // A shrink drops the digests of the chunks it removes.
+    m.setattr(
+        f,
+        &SetAttr {
+            size: Some(MB4 + 1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let h = m.chunk_hashes(id).unwrap();
+    assert_eq!(
+        h.keys().copied().collect::<std::collections::BTreeSet<_>>(),
+        [0, 1].into()
+    );
+    // The digests go with the blob.
+    let rel = m.unlink(ROOT_INO, os("f")).unwrap();
+    assert_eq!(rel.orphaned, vec![id]);
+    let c = m.conn().unwrap();
+    let n: i64 = c
+        .query_row("SELECT COUNT(*) FROM chunk_hashes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0);
 }

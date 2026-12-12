@@ -138,6 +138,11 @@
 //!   in `upload_bytes_total`.
 //! - `chunks_punched_total{rule}`: uploaded chunks punched out of L1 by the
 //!   second eviction stage.
+//! - `chunk_hash_mismatches_total{rule}`: whole chunks read from L2 (to
+//!   bring them back into L1, or by a whole-blob fetch) whose digest did not
+//!   match the one stored at their upload. The read failed with `EIO` and
+//!   nothing reached L1. Any value above 0 means L2 returned old or foreign
+//!   data.
 //! - `write_wait_seconds{rule}`: how long writes waited for L1 space
 //!   (only writes that waited), and `write_wait_timeouts_total{rule}` the
 //!   writes that gave up after `write_wait_timeout`.
@@ -630,6 +635,7 @@ pub struct Metrics {
     chunks_dirty: Family<RuleLabels, U64Gauge>,
     chunks_uploaded_early: Family<RuleLabels, Counter>,
     chunks_punched: Family<RuleLabels, Counter>,
+    chunk_hash_mismatches: Family<RuleLabels, Counter>,
     write_wait_seconds: HistogramFamily<RuleLabels>,
     write_wait_timeouts: Family<RuleLabels, Counter>,
     dirty_blobs: U64Gauge,
@@ -746,6 +752,7 @@ impl Metrics {
             chunks_dirty: Family::default(),
             chunks_uploaded_early: Family::default(),
             chunks_punched: Family::default(),
+            chunk_hash_mismatches: Family::default(),
             write_wait_seconds: Family::new_with_constructor(wait_histogram),
             write_wait_timeouts: Family::default(),
             dirty_blobs: U64Gauge::default(),
@@ -828,6 +835,7 @@ impl Metrics {
                 &self.refetch_bytes,
                 &self.chunks_uploaded_early,
                 &self.chunks_punched,
+                &self.chunk_hash_mismatches,
                 &self.write_wait_timeouts,
             ] {
                 let _ = f.get_or_create(&l);
@@ -1038,6 +1046,11 @@ impl Metrics {
             "chunks_punched",
             "Uploaded chunks punched out of L1 by the second eviction stage, by rule",
             self.chunks_punched.clone(),
+        );
+        r.register(
+            "chunk_hash_mismatches",
+            "Whole chunks read from L2 whose digest did not match the one stored at their upload (the read failed with EIO), by rule",
+            self.chunk_hash_mismatches.clone(),
         );
         r.register(
             "write_wait_seconds",
@@ -1307,6 +1320,12 @@ impl Metrics {
     pub fn chunk_punched(&self, id: BlobId) {
         let l = self.rule_labels(self.coverage.rule_of(id).unwrap_or(RuleLabel::UNTRACKED));
         self.chunks_punched.get_or_create(&l).inc();
+    }
+
+    /// A chunk of blob `id` read from L2 did not match its stored digest.
+    pub fn chunk_hash_mismatch(&self, id: BlobId) {
+        let l = self.rule_labels(self.coverage.rule_of(id).unwrap_or(RuleLabel::UNTRACKED));
+        self.chunk_hash_mismatches.get_or_create(&l).inc();
     }
 
     /// A write of a blob with rule `rule` waited `waited` for L1 space, and

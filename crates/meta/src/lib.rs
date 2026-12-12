@@ -12,6 +12,11 @@
 //!   The row also holds the chunk state ([`ChunkMap`]): the geometry
 //!   (`chunk_size`, `chunk_offset`) and one bitmap each for `l1`, `l2` and
 //!   `dirty` (`chunk_l1`, `chunk_l2`, `chunk_dirty`, little-endian bytes).
+//!   The table `chunk_hashes` holds per chunk the digest of what its last
+//!   upload wrote to L2 ([`ChunkHash`], see
+//!   [`MetaStore::write_chunks_hashed`]); its rows go with the blob row, and
+//!   the rows of chunks a shrink removed go with the shrink. A separate
+//!   table, so the frequent updates of the bits do not rewrite the digests.
 //!   The layer flags `in_l1`, `in_l2` and `dirty`, and the helper columns
 //!   `l1_part` (some but not all chunks in L1) and `punchable` (bytes of
 //!   chunks that may be punched out of L1), are derived from the bitmaps
@@ -52,8 +57,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior};
 use tierfs_core::{
-    Attr, Bits, BlobId, BlobState, ChunkMap, DirEntry, Error, FileKind, Geometry, Ino, LayerUpdate,
-    MetaStore, NewNode, Policy, PolicyResolver, Released, Result, SetAttr, MAX_FILE_SIZE, ROOT_INO,
+    Attr, Bits, BlobId, BlobState, ChunkHash, ChunkMap, DirEntry, Error, FileKind, Geometry, Ino,
+    LayerUpdate, MetaStore, NewNode, Policy, PolicyResolver, Released, Result, SetAttr,
+    MAX_FILE_SIZE, ROOT_INO,
 };
 
 #[cfg(test)]
@@ -124,6 +130,13 @@ CREATE TABLE dentries (
 CREATE INDEX dentries_ino ON dentries(ino);
 
 CREATE INDEX blobs_reserved ON blobs(reserved) WHERE reserved > 0;
+
+CREATE TABLE chunk_hashes (
+    blob BLOB NOT NULL REFERENCES blobs(id) ON DELETE CASCADE,
+    idx  INTEGER NOT NULL,
+    hash BLOB NOT NULL CHECK (length(hash) = 16),
+    PRIMARY KEY (blob, idx)
+) WITHOUT ROWID;
 ";
 
 /// Indexes of version 2 (also created by the migration from version 1).
@@ -147,6 +160,12 @@ ALTER TABLE blobs ADD COLUMN chunk_dirty BLOB NOT NULL DEFAULT x'';
 ALTER TABLE blobs ADD COLUMN l1_part INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE blobs ADD COLUMN punchable INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE inodes ADD COLUMN early INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE chunk_hashes (
+    blob BLOB NOT NULL REFERENCES blobs(id) ON DELETE CASCADE,
+    idx  INTEGER NOT NULL,
+    hash BLOB NOT NULL CHECK (length(hash) = 16),
+    PRIMARY KEY (blob, idx)
+) WITHOUT ROWID;
 DROP INDEX blobs_upload;
 DROP INDEX blobs_evict;
 DROP INDEX blobs_l1;
@@ -571,7 +590,24 @@ fn store_map(c: &Connection, id: BlobId, map: &ChunkMap) -> R<usize> {
             map.l1_partial(),
             size_i64(map.punchable_bytes())?,
         ])?;
+    // Digests of chunks that a shrink removed.
+    c.prepare_cached("DELETE FROM chunk_hashes WHERE blob = ?1 AND idx >= ?2")?
+        .execute(params![&id_bytes(id)[..], size_i64(map.count())?])?;
     Ok(n)
+}
+
+/// Checks a chunk map from the tier engine before it is stored.
+fn check_map(id: BlobId, map: &ChunkMap) -> Result<()> {
+    if map.size > MAX_FILE_SIZE {
+        return Err(Error::FileTooBig);
+    }
+    let n = map.count();
+    if !map.geometry.is_valid() || map.l1.len() != n || map.l2.len() != n || map.dirty.len() != n {
+        return Err(Error::Invalid(format!(
+            "chunk map of blob {id} does not match its size"
+        )));
+    }
+    Ok(())
 }
 
 /// Sets the size of a blob as a write or truncation does: resizes the
@@ -1508,19 +1544,7 @@ impl MetaStore for SqliteMeta {
     }
 
     fn write_chunks(&self, id: BlobId, map: &ChunkMap, write: Option<SystemTime>) -> Result<()> {
-        if map.size > MAX_FILE_SIZE {
-            return Err(Error::FileTooBig);
-        }
-        let n = map.count();
-        if !map.geometry.is_valid()
-            || map.l1.len() != n
-            || map.l2.len() != n
-            || map.dirty.len() != n
-        {
-            return Err(Error::Invalid(format!(
-                "chunk map of blob {id} does not match its size"
-            )));
-        }
+        check_map(id, map)?;
         self.write(|c| {
             if store_map(c, id, map)? == 0 {
                 return fail(Error::NotFound);
@@ -1535,6 +1559,60 @@ impl MetaStore for SqliteMeta {
                 .execute(params![&id_bytes(id)[..], size_i64(map.size)?, now])?;
             }
             Ok(())
+        })
+    }
+
+    fn write_chunks_hashed(
+        &self,
+        id: BlobId,
+        map: &ChunkMap,
+        hashes: &[(u64, ChunkHash)],
+    ) -> Result<()> {
+        check_map(id, map)?;
+        if hashes.iter().any(|(i, _)| *i >= map.count()) {
+            return Err(Error::Invalid(format!(
+                "chunk digest of blob {id} past its last chunk"
+            )));
+        }
+        self.write(|c| {
+            if store_map(c, id, map)? == 0 {
+                return fail(Error::NotFound);
+            }
+            let mut st = c.prepare_cached(
+                "INSERT OR REPLACE INTO chunk_hashes (blob, idx, hash) VALUES (?1, ?2, ?3)",
+            )?;
+            for (i, h) in hashes {
+                st.execute(params![&id_bytes(id)[..], size_i64(*i)?, &h[..]])?;
+            }
+            Ok(())
+        })
+    }
+
+    fn set_chunk_hashes(&self, id: BlobId, hashes: &[(u64, ChunkHash)]) -> Result<()> {
+        self.write(|c| {
+            let map = load_map(c, id)?;
+            let mut st = c.prepare_cached(
+                "INSERT OR REPLACE INTO chunk_hashes (blob, idx, hash) VALUES (?1, ?2, ?3)",
+            )?;
+            for (i, h) in hashes.iter().filter(|(i, _)| *i < map.count()) {
+                st.execute(params![&id_bytes(id)[..], size_i64(*i)?, &h[..]])?;
+            }
+            Ok(())
+        })
+    }
+
+    fn chunk_hashes(&self, id: BlobId) -> Result<HashMap<u64, ChunkHash>> {
+        self.read(|c| {
+            let rows = c
+                .prepare_cached("SELECT idx, hash FROM chunk_hashes WHERE blob = ?1")?
+                .query_map([&id_bytes(id)[..]], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|(i, h)| Some((i64_u64(i), ChunkHash::try_from(h.as_slice()).ok()?)))
+                .collect())
         })
     }
 

@@ -336,6 +336,8 @@ struct MetaInner {
     maps: HashMap<BlobId, ChunkMap>,
     /// Inodes under an `upload_early` rule.
     early: HashSet<Ino>,
+    /// Chunk digests per blob.
+    hashes: HashMap<BlobId, HashMap<u64, tierfs_core::ChunkHash>>,
 }
 
 impl MetaInner {
@@ -674,6 +676,33 @@ impl MetaStore for FakeMeta {
             s.blobs.get_mut(&id).ok_or(Error::NotFound)?.last_write = now;
         }
         Ok(())
+    }
+    fn write_chunks_hashed(
+        &self,
+        id: BlobId,
+        map: &ChunkMap,
+        hashes: &[(u64, tierfs_core::ChunkHash)],
+    ) -> Result<()> {
+        self.write_chunks(id, map, None)?;
+        self.set_chunk_hashes(id, hashes)
+    }
+    fn set_chunk_hashes(&self, id: BlobId, hashes: &[(u64, tierfs_core::ChunkHash)]) -> Result<()> {
+        let mut s = lock(&self.s);
+        let n = s.map_mut(id).ok_or(Error::NotFound)?.count();
+        let e = s.hashes.entry(id).or_default();
+        for (i, h) in hashes {
+            if *i < n {
+                e.insert(*i, *h);
+            }
+        }
+        Ok(())
+    }
+    fn chunk_hashes(&self, id: BlobId) -> Result<HashMap<u64, tierfs_core::ChunkHash>> {
+        let mut s = lock(&self.s);
+        let n = s.map_mut(id).ok_or(Error::NotFound)?.count();
+        let mut h = s.hashes.get(&id).cloned().unwrap_or_default();
+        h.retain(|i, _| *i < n);
+        Ok(h)
     }
     fn early_upload_candidates(&self, limit: usize) -> Result<Vec<BlobState>> {
         let s = lock(&self.s);

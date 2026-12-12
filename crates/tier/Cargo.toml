@@ -9,3 +9,4 @@ tierfs-core.workspace = true
 tierfs-metrics.workspace = true
 libc.workspace = true
 log = "0.4"
+sha2 = "0.10"

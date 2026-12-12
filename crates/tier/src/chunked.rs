@@ -9,8 +9,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use log::{debug, info, warn};
-use tierfs_core::{BlobFile, BlobId, BlobStore, ChunkMap, Error, LayerUpdate, Result};
+use log::{debug, error, info, warn};
+use sha2::{Digest, Sha256};
+use tierfs_core::{
+    BlobFile, BlobId, BlobStore, ChunkHash, ChunkMap, Error, Geometry, LayerUpdate, Result,
+};
 
 use crate::{lock, read_full, Claim, Tier, COPY_BUF};
 
@@ -567,20 +570,25 @@ impl Tier {
     fn refill(&self, cell: &ChunkCell, l1: &dyn BlobFile, chunks: &[u64]) -> Result<()> {
         let l2 = self.l2.as_ref().ok_or(Error::NotFound)?;
         let src = l2.open(cell.id, false)?;
-        let ranges: Vec<(u64, u64)> = {
+        let ranges: Vec<(u64, u64, u64)> = {
             let st = cell.lock();
-            chunks.iter().map(|&i| st.map.chunk_range(i)).collect()
+            chunks
+                .iter()
+                .map(|&i| {
+                    let (a, b) = st.map.chunk_range(i);
+                    (i, a, b)
+                })
+                .collect()
         };
+        let hashes = self.meta.chunk_hashes(cell.id)?;
         let mut buf = Vec::new();
-        for (a, b) in ranges {
-            let mut off = a;
-            while off < b {
-                let n = (b - off).min(COPY_BUF as u64) as usize;
-                buf.resize(n, 0);
-                read_full(&*src, &mut buf, off)?;
-                l1.write_at(&buf, off)?;
-                off += n as u64;
-            }
+        for (i, a, b) in ranges {
+            // The whole chunk first: it reaches L1 only if it matches the
+            // digest of its upload.
+            buf.resize((b - a) as usize, 0);
+            read_full(&*src, &mut buf, a)?;
+            self.check_chunk(cell.id, i, &buf, hashes.get(&i))?;
+            l1.write_at(&buf, a)?;
         }
         l1.sync()?;
         debug!(
@@ -588,6 +596,57 @@ impl Tier {
             chunks.len(),
             cell.id
         );
+        Ok(())
+    }
+
+    /// Checks the bytes of chunk `i` of blob `id`, read from L2, against
+    /// the digest stored at its upload (if there is one). A mismatch means
+    /// L2 returned an older or foreign copy of the chunk (for example an
+    /// encrypted chunk of an earlier upload, which still decrypts): an
+    /// error, logged and counted, and the caller must not use the bytes.
+    pub(crate) fn check_chunk(
+        &self,
+        id: BlobId,
+        i: u64,
+        data: &[u8],
+        want: Option<&ChunkHash>,
+    ) -> Result<()> {
+        let Some(want) = want else {
+            return Ok(());
+        };
+        if chunk_digest(data) == *want {
+            return Ok(());
+        }
+        error!("tier: chunk {i} of blob {id} read from L2 does not match the digest of its upload");
+        if let Some(m) = &self.metrics {
+            m.chunk_hash_mismatch(id);
+        }
+        Err(Error::Corrupt(format!(
+            "chunk {i} of blob {id} in L2 does not match its digest"
+        )))
+    }
+
+    /// Checks a whole copy of blob `id` of `size` bytes (a fetch's
+    /// temporary blob) against the digests of its chunks.
+    pub(crate) fn check_copy(&self, id: BlobId, copy: &dyn BlobFile, size: u64) -> Result<()> {
+        let hashes = self.meta.chunk_hashes(id)?;
+        if hashes.is_empty() {
+            return Ok(());
+        }
+        let map = self.meta.chunks(id)?;
+        let mut buf = Vec::new();
+        let mut idx: Vec<u64> = hashes.keys().copied().collect();
+        idx.sort_unstable();
+        for i in idx {
+            if i >= map.count() || map.dirty.get(i) {
+                continue;
+            }
+            let (a, b) = map.geometry.range(i);
+            let (a, b) = (a.min(size), b.min(size));
+            buf.resize((b - a) as usize, 0);
+            read_full(copy, &mut buf, a)?;
+            self.check_chunk(id, i, &buf, hashes.get(&i))?;
+        }
         Ok(())
     }
 
@@ -800,6 +859,7 @@ impl Tier {
         }
         drop(src);
         claim.check()?;
+        let digest = chunk_digest(&buf);
         if fresh {
             // No L2 blob for chunk uploads yet: start a new one. An old
             // one, if any, holds nothing the metadata refers to.
@@ -845,7 +905,7 @@ impl Tier {
         st.map.dirty.set(k, false);
         let seq = self.upload_seq.fetch_add(1, Ordering::SeqCst) + 1;
         st.mem[k as usize].uploaded = seq;
-        if let Err(e) = self.meta.write_chunks(id, &st.map, None) {
+        if let Err(e) = self.meta.write_chunks_hashed(id, &st.map, &[(k, digest)]) {
             // Unknown whether it was written: dirty again in memory, so
             // nothing punches the chunk on this run. L2 has the data, so
             // a clean chunk in the metadata is right either way.
@@ -1189,6 +1249,72 @@ impl Tier {
             *out.entry(self.rule_of(m, id)).or_default() += n;
         }
         Ok(out)
+    }
+}
+
+/// The digest of the plaintext of a chunk ([`ChunkHash`]): the first 16
+/// bytes of its SHA-256.
+pub(crate) fn chunk_digest(data: &[u8]) -> ChunkHash {
+    let full = Sha256::digest(data);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full[..16]);
+    out
+}
+
+/// Computes the digests of the chunks of a blob from its bytes in order,
+/// for a whole-blob upload.
+pub(crate) struct ChunkHasher {
+    geometry: Geometry,
+    /// Chunk being hashed, and where it ends.
+    idx: u64,
+    end: u64,
+    pos: u64,
+    h: Sha256,
+    out: Vec<(u64, ChunkHash)>,
+}
+
+impl ChunkHasher {
+    pub(crate) fn new(geometry: Geometry) -> Self {
+        ChunkHasher {
+            geometry,
+            idx: 0,
+            end: geometry.range(0).1,
+            pos: 0,
+            h: Sha256::new(),
+            out: Vec::new(),
+        }
+    }
+
+    /// The next bytes of the blob.
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let room = (self.end - self.pos) as usize;
+            let n = room.min(data.len());
+            self.h.update(&data[..n]);
+            self.pos += n as u64;
+            data = &data[n..];
+            if self.pos == self.end {
+                self.next_chunk();
+            }
+        }
+    }
+
+    fn next_chunk(&mut self) {
+        let h = std::mem::replace(&mut self.h, Sha256::new());
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&h.finalize()[..16]);
+        self.out.push((self.idx, out));
+        self.idx += 1;
+        self.end = self.geometry.range(self.idx).1;
+    }
+
+    /// The digests of every chunk of the bytes seen so far (the last chunk
+    /// may be short; an empty blob has one empty chunk).
+    pub(crate) fn finish(mut self) -> Vec<(u64, ChunkHash)> {
+        if self.pos > self.geometry.range(self.idx).0 || self.out.is_empty() {
+            self.next_chunk();
+        }
+        self.out
     }
 }
 

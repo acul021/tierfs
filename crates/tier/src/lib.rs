@@ -300,6 +300,16 @@
 //! the old end, which every growth marks dirty (and brings into L1), so the
 //! rewrite never touches a chunk that is read from L2.
 //!
+//! Digests. Every upload stores the digest of each chunk it wrote to L2
+//! (`chunked::chunk_digest`): a chunk upload together with the chunk's
+//! bits (`MetaStore::write_chunks_hashed`), a whole-blob upload before its
+//! flip to clean (`MetaStore::set_chunk_hashes`). A digest describes what
+//! L2 has; it is only used while its chunk is clean. Every whole chunk read
+//! from L2 to land in L1 is checked against it before it is written to L1
+//! (`refill`), and a whole-blob fetch checks its temporary blob before the
+//! commit (`check_copy`). A mismatch is `Error::Corrupt` (`EIO`), logged and
+//! counted. Reads served from L2 directly are not checked.
+//!
 //! Second eviction stage (`punch_pass`). When evicting whole clean blobs
 //! (least recently used first) does not reach `target_free`, the evictor
 //! punches uploaded clean chunks out of L1 files (`BlobFile::punch_hole`):
@@ -718,8 +728,15 @@ fn no_check() -> Result<()> {
     Ok(())
 }
 
-/// Copies the first `len` bytes of `src` to `dst`.
-fn copy_blob(src: &dyn BlobFile, dst: &dyn BlobFile, len: u64, check: Check) -> Result<()> {
+/// Copies the first `len` bytes of `src` to `dst`, showing them to
+/// `seen` in order.
+fn copy_blob(
+    src: &dyn BlobFile,
+    dst: &dyn BlobFile,
+    len: u64,
+    check: Check,
+    seen: &mut dyn FnMut(&[u8]),
+) -> Result<()> {
     let mut buf = vec![0u8; COPY_BUF];
     let mut off = 0u64;
     while off < len {
@@ -732,6 +749,7 @@ fn copy_blob(src: &dyn BlobFile, dst: &dyn BlobFile, len: u64, check: Check) -> 
             )));
         }
         dst.write_at(&buf[..n], off)?;
+        seen(&buf[..n]);
         off += n as u64;
     }
     Ok(())
@@ -740,10 +758,21 @@ fn copy_blob(src: &dyn BlobFile, dst: &dyn BlobFile, len: u64, check: Check) -> 
 /// Copies a whole blob into a new temporary blob of `store` and commits it.
 /// Aborts the temporary blob on any failure. Returns the length.
 fn copy_into(src: &dyn BlobFile, store: &dyn BlobStore, id: BlobId, check: Check) -> Result<u64> {
+    copy_into_seen(src, store, id, check, &mut |_| {})
+}
+
+/// `copy_into` that shows the copied bytes to `seen` in order.
+fn copy_into_seen(
+    src: &dyn BlobFile,
+    store: &dyn BlobStore,
+    id: BlobId,
+    check: Check,
+    seen: &mut dyn FnMut(&[u8]),
+) -> Result<u64> {
     let r = (|| {
         let len = src.len()?;
         let dst = store.create(id)?;
-        copy_blob(src, &*dst, len, check)?;
+        copy_blob(src, &*dst, len, check, seen)?;
         check()?;
         dst.set_len(len)?;
         dst.sync()?;
@@ -2896,6 +2925,9 @@ impl Tier {
             }
             let temp = temp.ok_or_else(|| Error::Other("temp blob gone".into()))?;
             temp.set_len(f.size)?;
+            // Every chunk with a digest must match it before the copy
+            // counts as the blob's L1 copy.
+            self.check_copy(id, &*temp, f.size)?;
             temp.sync()?;
             drop(temp);
             self.l1.commit(id)
@@ -3324,7 +3356,10 @@ impl Tier {
             r => r?,
         };
         let started = Instant::now();
-        let len = copy_into(&*src, l2, id, &|| claim.check())?;
+        let cell = self.chunk_cell(id)?;
+        let geometry = cell.lock().map.geometry;
+        let mut hasher = chunked::ChunkHasher::new(geometry);
+        let len = copy_into_seen(&*src, l2, id, &|| claim.check(), &mut |d| hasher.update(d))?;
         if let Some(m) = &self.metrics {
             // The file may have moved under another rule since it was
             // written: report the upload under its current location.
@@ -3359,6 +3394,17 @@ impl Tier {
                 raced(len);
                 return Ok(false);
             }
+            Err(Error::NotFound) => {
+                drop_copy();
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        }
+        // The digests of what L2 has now, before the blob counts as clean.
+        // They describe the new L2 blob whether or not the flip below
+        // sticks.
+        match self.meta.set_chunk_hashes(id, &hasher.finish()) {
+            Ok(()) => {}
             Err(Error::NotFound) => {
                 drop_copy();
                 return Ok(false);
