@@ -238,6 +238,88 @@
 //! Put L1 on a dedicated filesystem; if that is not possible, set a large
 //! `min_free` and monitor `tierfs_l1_free_bytes`.
 //!
+//! # Chunks
+//!
+//! Every blob has chunk bits in the metadata (`tierfs_core::ChunkMap`, 4 MiB
+//! chunks): `l1`, `l2` and `dirty` per chunk. The engine keeps them in a
+//! `ChunkCell` per blob while someone works on it (module `chunked`), with
+//! what only memory knows: per chunk a write generation, the writes in
+//! progress, a "being brought back" flag, the last write time and the
+//! upload order. Every change of the bits by the engine is persisted under
+//! the cell lock, so the metadata always has at least what memory has;
+//! whole-blob changes (`apply_layers`: fetch, eviction, whole uploads,
+//! repairs) write the metadata first and then reload the cell.
+//!
+//! Invariants: a dirty chunk is in L1, a chunk that is not dirty is in L2,
+//! and L2 is only read where `l2` is set.
+//!
+//! Writes (`begin_write`, `WriteMark::finish`). Under the inode's state
+//! lock, a write first brings the chunks it touches that are not in L1 back
+//! from L2 (into the L1 file in place), then marks them dirty and in L1
+//! and counts itself in their `writing`, persisting the bits before the
+//! data reaches L1 if that changed anything. After the data write it
+//! resizes the bits (new chunks are dirty holes; the chunk that holds the
+//! end of the shorter length becomes dirty), bumps the generations of
+//! every chunk it touched and persists the bits with the write time. A
+//! truncation touches the chunk at its new end the same way.
+//!
+//! Reads. An L1 file of a state is a `MixedFile`: while no chunk of the
+//! blob is out of L1 (`ChunkCell::holes` is 0) it reads the L1 file
+//! directly; otherwise it splits the read by chunk and takes the chunks
+//! without `l1` from L2. A read holds the cell's `punch` lock shared, so a
+//! chunk cannot be punched between its choice and its read. Read-through
+//! data does not land in L1.
+//!
+//! Uploads of single chunks (`upload_chunks`). Files under an
+//! `upload_early` rule are uploaded chunk by chunk, each chunk once it was
+//! not written for `chunk_quiet` (at once while a write waits for space),
+//! also while writers are open and also for pinned files. A tiered blob
+//! that has chunks in L2 already uploads only its dirty chunks, in place
+//! (after `upload_delay`, without writers, as before); a blob without any
+//! chunk in L2 and without the option is uploaded whole into a temporary
+//! L2 blob as before. A chunk upload holds the blob's claim for that chunk
+//! only: it notes the chunk's generation, reads it from L1, sets the length
+//! of the L2 blob to the blob's length, writes the chunk in place (1 MiB
+//! at a time, checking the cancel flag), syncs, and then marks the chunk
+//! clean and in L2 only if its generation is unchanged and no write is in
+//! progress. The first chunk of a blob without L2 copy creates and commits
+//! an empty L2 blob first. Growing an encrypted L2 blob rewrites the
+//! encrypted tail at its old length; that tail lies in the chunk that held
+//! the old end, which every growth marks dirty (and brings into L1), so the
+//! rewrite never touches a chunk that is read from L2.
+//!
+//! Second eviction stage (`punch_pass`). When evicting whole clean blobs
+//! (least recently used first) does not reach `target_free`, the evictor
+//! punches uploaded clean chunks out of L1 files (`BlobFile::punch_hole`):
+//! blobs by their last access, and within a blob the oldest upload first.
+//! A chunk is punched only if it is in L1 and L2, not dirty, has no write
+//! in progress, is not being brought back, and is not the last chunk of
+//! the blob. The evictor holds the blob's claim and the cell's `punch` lock
+//! exclusively (it skips a blob that is being read), clears the `l1` bit in
+//! the metadata, and then punches. The punched bytes come off the blob's
+//! reservation, so they do not count as outstanding again. Pinned blobs are
+//! punched only if every pinning inode has the `upload_early` option.
+//! `ensure_l1` of a blob with punched chunks brings them back in place
+//! instead of fetching the whole blob.
+//!
+//! Backpressure (`wait_for_write_space`). Before it locks anything, a write
+//! checks the effective free space (free minus outstanding reservations).
+//! If it is below `min_free` plus the write, the write wakes the evictor
+//! and the upload workers at once. If the write does not fit at all (and
+//! does not lie inside the blob's reservation), it waits: the upload
+//! workers then upload dirty chunks without waiting for `chunk_quiet`, and
+//! the evictor frees the bytes of the waiting writes on top of its target.
+//! After `write_wait_timeout` the write fails with `ENOSPC`, or with `EIO`
+//! if the last chunk upload failed (L2 is erroring rather than slow).
+//!
+//! Lock order with chunks: a state lock, then the cell table (`chunks`),
+//! then a cell's `st`; the cell table is never held while a cell is locked.
+//! A cell lock may be held across a metadata call, never across L1 or L2
+//! I/O (the punch itself is the exception: one `fallocate`). The `punch`
+//! lock comes before the cell lock; readers take it without a state lock,
+//! and the evictor only tries it. A claim (the `busy` map) comes before
+//! the cell lock.
+//!
 //! # Metrics
 //!
 //! With [`Tier::with_metrics`], the engine reports reads (by layer, with
@@ -257,23 +339,23 @@
 //! final. Only the space comes back late.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use log::{debug, error, info, warn};
 use tierfs_core::{
-    BlobFile, BlobId, BlobStore, Error, Ino, Layer, LayerRole, LayerSpace, LayerUpdate, MetaStore,
-    Released, Result, Space,
+    BlobFile, BlobId, BlobState, BlobStore, Error, Ino, Layer, LayerRole, LayerSpace, LayerUpdate,
+    MetaStore, Released, Result, Space,
 };
 use tierfs_metrics::{Admission, Metrics, RuleLabel};
 
 mod admission;
+mod chunked;
 
 use admission::{AdmitRule, BlobInfo, Episodes, Note, Reason};
+use chunked::ChunkCell;
 
 /// Buffer size for whole-blob copies (upload, fetch, copy on write).
 const COPY_BUF: usize = 1 << 20;
@@ -326,6 +408,11 @@ pub struct TierConfig {
     /// A read never starts a fetch of a blob larger than this fraction of
     /// the L1 filesystem's total size (0 < fraction <= 1).
     pub max_fetch_fraction: f64,
+    /// A chunk of a blob under an `upload_early` rule is uploaded once it
+    /// was not written for this long.
+    pub chunk_quiet: Duration,
+    /// How long a write waits for L1 space before it fails.
+    pub write_wait_timeout: Duration,
 }
 
 /// Number of open handles of one blob.
@@ -393,10 +480,9 @@ struct FileState {
     layer: Layer,
     /// `file` is an L1 file opened for writing.
     writable: bool,
-    /// Metadata already marks `id` dirty for the writers of this state, so a
-    /// data write may go to L1 without marking first. Reset when the last
-    /// writer leaves, because an upload may clean the blob after that.
-    dirty_marked: bool,
+    /// Set together with an L1 `file` (which is a `MixedFile` around it):
+    /// the chunk state of the blob.
+    chunks: Option<Arc<ChunkCell>>,
     /// Bumped on every modification and blob change. Copy on write compares
     /// it to detect writes that happened during its unlocked copy.
     gen: u64,
@@ -427,7 +513,7 @@ impl FileState {
             file: None,
             layer: Layer::L1,
             writable: false,
-            dirty_marked: false,
+            chunks: None,
             gen: 0,
             cow_running: false,
             l2_seen_gen: 0,
@@ -443,7 +529,7 @@ impl FileState {
         self.file = None;
         self.layer = Layer::L1;
         self.writable = false;
-        self.dirty_marked = false;
+        self.chunks = None;
         self.evict_watch = None;
         self.gen += 1;
     }
@@ -463,15 +549,23 @@ impl FileState {
     fn drop_l1_file(&mut self) {
         self.file = None;
         self.writable = false;
+        self.chunks = None;
         self.evict_watch = None;
     }
 
-    /// Uses `file`, an L1 file of the state's blob, with the eviction watch
-    /// taken before the layer check that chose L1.
-    fn set_l1_file(&mut self, file: Arc<dyn BlobFile>, writable: bool, watch: EvictWatch) {
+    /// Uses `file`, an L1 file of the state's blob wrapped with the blob's
+    /// chunk state (`Tier::wrap_l1`), with the eviction watch taken before
+    /// the layer check that chose L1.
+    fn set_l1_file(
+        &mut self,
+        (file, cell): (Arc<dyn BlobFile>, Arc<ChunkCell>),
+        writable: bool,
+        watch: EvictWatch,
+    ) {
         self.file = Some(file);
         self.layer = Layer::L1;
         self.writable = writable;
+        self.chunks = Some(cell);
         self.evict_watch = Some(watch);
         self.l2_last_write = None;
     }
@@ -538,12 +632,40 @@ pub struct Tier {
     /// Threads waiting for `reserving` (tests only).
     #[cfg(test)]
     reserving_waiters: AtomicUsize,
+    /// Eviction passes of the eviction thread (tests only).
+    #[cfg(test)]
+    evict_passes: AtomicUsize,
     /// Bytes of copies on write that passed the space check and are not
     /// committed or discarded yet (see `CowInflight`).
     cow_inflight: AtomicU64,
     /// Serializes `reserve`, so two reservations cannot both pass the space
     /// check with the same free bytes.
     reserving: Mutex<()>,
+    /// Chunk state of the blobs someone works on (see `chunked`). Cells
+    /// without a user are pruned when the table grows.
+    chunks: Mutex<HashMap<BlobId, Arc<ChunkCell>>>,
+    /// Bumped by every whole-blob layer change, so a cell load that
+    /// overlaps one loads again.
+    cells_gen: AtomicU64,
+    /// Numbers the chunk uploads, for the order of the second eviction
+    /// stage.
+    upload_seq: AtomicU64,
+    /// Writes waiting for L1 space. While there are any, early uploads
+    /// ignore `chunk_quiet`.
+    space_waiters: AtomicUsize,
+    /// Bytes the waiting writes need. The evictor frees them on top of
+    /// `target_free`.
+    space_needed: AtomicU64,
+    /// L1 cannot punch holes: the second eviction stage is off.
+    punch_unsupported: AtomicBool,
+    /// Waiting writes sleep on `space_cv` (with `space_mx`).
+    space_mx: Mutex<()>,
+    space_cv: Condvar,
+    /// Last time a write woke the background workers.
+    last_kick: Mutex<Option<Instant>>,
+    /// The last chunk upload failed (not cancelled). A write that times out
+    /// waiting for space then fails with EIO instead of ENOSPC.
+    upload_failing: AtomicBool,
     stop: AtomicBool,
     sleep: Mutex<()>,
     sleep_cv: Condvar,
@@ -1128,7 +1250,19 @@ impl Tier {
             cow_inflight: AtomicU64::new(0),
             #[cfg(test)]
             reserving_waiters: AtomicUsize::new(0),
+            #[cfg(test)]
+            evict_passes: AtomicUsize::new(0),
             reserving: Mutex::new(()),
+            chunks: Mutex::new(HashMap::new()),
+            cells_gen: AtomicU64::new(0),
+            upload_seq: AtomicU64::new(0),
+            space_waiters: AtomicUsize::new(0),
+            space_needed: AtomicU64::new(0),
+            punch_unsupported: AtomicBool::new(false),
+            space_mx: Mutex::new(()),
+            space_cv: Condvar::new(),
+            last_kick: Mutex::new(None),
+            upload_failing: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             sleep: Mutex::new(()),
             sleep_cv: Condvar::new(),
@@ -1191,6 +1325,7 @@ impl Tier {
             let _g = lock(&self.fetch);
             self.fetch_cv.notify_all();
         }
+        self.space_freed();
         let handles: Vec<_> = lock(&self.workers).drain(..).collect();
         for h in handles {
             let name = h.thread().name().unwrap_or("?").to_string();
@@ -1374,6 +1509,11 @@ impl Tier {
         }
         if self.l2.is_none() {
             return Err(Error::NotFound);
+        }
+        // Some chunks punched out of L1: bring those back in place. A
+        // whole fetch would replace the L1 file and its dirty chunks.
+        if let Some(cell) = self.partial_cell(id)? {
+            return self.fill_l1(&cell);
         }
         let mut retried = false;
         loop {
@@ -1582,19 +1722,28 @@ impl Tier {
     }
 
     /// Bytes eviction could free now: eviction candidates without an open
-    /// writer (at most `GAUGE_DIRTY_LIMIT` candidates are looked at). Read
-    /// handles do not keep a blob in L1.
+    /// writer, plus the chunks the second stage may punch out of other
+    /// blobs (at most `GAUGE_DIRTY_LIMIT` candidates of each are looked
+    /// at). Read handles do not keep a blob in L1.
     fn evictable_bytes(&self) -> Result<u64> {
         if self.l2.is_none() {
             return Ok(0);
         }
-        Ok(self
+        let whole: Vec<BlobState> = self
             .meta
             .eviction_candidates(GAUGE_DIRTY_LIMIT)?
-            .iter()
+            .into_iter()
             .filter(|c| self.open_count(c.id).writers == 0)
-            .map(|c| c.size)
-            .sum())
+            .collect();
+        let ids: HashSet<BlobId> = whole.iter().map(|c| c.id).collect();
+        let chunks: u64 = self
+            .meta
+            .punch_candidates(GAUGE_DIRTY_LIMIT)?
+            .iter()
+            .filter(|(c, _)| !ids.contains(&c.id))
+            .map(|(_, n)| *n)
+            .sum();
+        Ok(whole.iter().map(|c| c.size).sum::<u64>() + chunks)
     }
 
     /// The space of each layer, hottest first, for `statfs`
@@ -1756,6 +1905,10 @@ impl Tier {
                 m.set_dirty_bytes(v.iter().map(|b| b.size).sum());
             }
             Err(e) => warn!("tier: gauges dirty_*: {e}"),
+        }
+        match self.dirty_chunks_by_rule(m) {
+            Ok(v) => m.set_chunks_dirty(&v),
+            Err(e) => warn!("tier: gauge chunks_dirty: {e}"),
         }
         m.set_open_handles(self.open_handles());
         m.update_resident_gauges();
@@ -1932,7 +2085,10 @@ impl Tier {
             st.l2_seen_gen = gen;
             return Ok(true);
         }
-        match self.open_l1(st.id, false, bs.size) {
+        match self
+            .open_l1(st.id, false, bs.size)
+            .and_then(|f| self.wrap_l1(st.id, f))
+        {
             Ok(f) => {
                 debug!("tier: handle of {} switched to L1", st.id);
                 st.set_l1_file(f, false, watch);
@@ -2031,9 +2187,14 @@ impl Tier {
         orphaned.sort_unstable();
         orphaned.dedup();
         st.id = new;
-        st.set_l1_file(file, true, watch);
-        // replace_blob records the new blob as dirty.
-        st.dirty_marked = true;
+        match self.wrap_l1(new, file) {
+            Ok(f) => st.set_l1_file(f, true, watch),
+            Err(e) => {
+                // The next access opens the new blob again.
+                warn!("tier: chunk state of new blob {new} unknown: {e}");
+                st.drop_l1_file();
+            }
+        }
         st.gen += 1;
         if let Some(m) = &self.metrics {
             m.l1_resident(new, len, || self.rule_of(m, new));
@@ -2105,6 +2266,7 @@ impl Tier {
             }
         }
         lock(&self.evict_retry).remove(&id);
+        self.drop_cell(id);
         if let Some(m) = &self.metrics {
             m.forget(id);
         }
@@ -2593,7 +2755,7 @@ impl Tier {
                     .check(self)
                     .and_then(|_| self.meta.blob(id))
                     .and_then(|_| {
-                        self.meta.update_layers(
+                        self.apply_layers(
                             id,
                             LayerUpdate {
                                 in_l1: Some(true),
@@ -2902,6 +3064,8 @@ impl Tier {
             if let Err(e) = self.evict_pass() {
                 warn!("tier: eviction pass failed: {e}");
             }
+            #[cfg(test)]
+            self.evict_passes.fetch_add(1, Ordering::SeqCst);
             self.sleep_for(self.cfg.evict_interval);
         }
     }
@@ -2913,16 +3077,51 @@ impl Tier {
             return Ok(0);
         };
         self.repair_all();
+        let mut done = 0;
+        // Blobs under an `upload_early` rule: their quiet chunks, while
+        // writers may still be at work.
+        let early = self.meta.early_upload_candidates(UPLOAD_BATCH)?;
+        let early_ids: HashSet<BlobId> = early.iter().map(|c| c.id).collect();
+        for c in &early {
+            if self.stopping() {
+                break;
+            }
+            match self.upload_chunks(&**l2, c.id, true) {
+                Ok(n) => done += usize::from(n > 0),
+                Err(Error::NotFound) => {}
+                Err(e) => self.upload_failed(c.id, &e),
+            }
+        }
         let quiet = SystemTime::now()
             .checked_sub(self.cfg.upload_delay)
             .unwrap_or(UNIX_EPOCH);
-        let mut done = 0;
         for c in self.meta.upload_candidates(quiet, UPLOAD_BATCH)? {
             if self.stopping() {
                 break;
             }
+            if early_ids.contains(&c.id) {
+                continue;
+            }
             if self.open_count(c.id).writers > 0 {
                 debug!("tier: upload of {} skipped, open for writing", c.id);
+                continue;
+            }
+            // A blob with chunks in L2 already uploads only its dirty
+            // chunks, in place.
+            let in_place = match self.chunk_cell(c.id) {
+                Ok(cell) => cell.lock().map.l2.any(),
+                Err(Error::NotFound) => continue,
+                Err(e) => {
+                    self.upload_failed(c.id, &e);
+                    continue;
+                }
+            };
+            if in_place {
+                match self.upload_chunks(&**l2, c.id, false) {
+                    Ok(n) => done += usize::from(n > 0),
+                    Err(Error::NotFound) => {}
+                    Err(e) => self.upload_failed(c.id, &e),
+                }
                 continue;
             }
             let Some(claim) = self.try_claim(c.id) else {
@@ -2931,16 +3130,18 @@ impl Tier {
             match self.upload_one(&**l2, &claim) {
                 Ok(true) => done += 1,
                 Ok(false) => {}
-                Err(e) => {
-                    warn!("tier: upload of {} failed: {e}", c.id);
-                    if let Some(m) = &self.metrics {
-                        m.relabel(c.id, || self.rule_of(m, c.id));
-                        m.upload_failed(c.id);
-                    }
-                }
+                Err(e) => self.upload_failed(c.id, &e),
             }
         }
         Ok(done)
+    }
+
+    fn upload_failed(&self, id: BlobId, e: &Error) {
+        warn!("tier: upload of {id} failed: {e}");
+        if let Some(m) = &self.metrics {
+            m.relabel(id, || self.rule_of(m, id));
+            m.upload_failed(id);
+        }
     }
 
     /// Streams one blob from L1 to L2. Returns true if the blob was marked
@@ -3006,7 +3207,7 @@ impl Tier {
             in_l2: Some(true),
             dirty: Some(false),
         };
-        if let Err(e) = self.meta.update_layers(id, clean) {
+        if let Err(e) = self.apply_layers(id, clean) {
             // We cannot tell whether the update was applied.
             self.undo_layers(claim, dirty_again);
             return Err(e);
@@ -3053,7 +3254,7 @@ impl Tier {
                 debug!("tier: undo of layer flags of {id} dropped, blob is being deleted");
                 return false;
             }
-            match self.meta.update_layers(id, update) {
+            match self.apply_layers(id, update) {
                 Ok(()) | Err(Error::NotFound) => return true,
                 Err(e) => {
                     warn!("tier: undo of layer flags of {id} failed: {e}");
@@ -3079,7 +3280,7 @@ impl Tier {
         let Some(update) = lock(&self.repair).get(&id).copied() else {
             return true;
         };
-        match self.meta.update_layers(id, update) {
+        match self.apply_layers(id, update) {
             Ok(()) | Err(Error::NotFound) => {
                 lock(&self.repair).remove(&id);
                 if update.in_l1 == Some(true) {
@@ -3108,7 +3309,9 @@ impl Tier {
     /// until it reaches `target_free`. Returns how many blobs were evicted.
     /// Retries failed L1 deletes of earlier passes first.
     fn evict_pass(&self) -> Result<usize> {
-        self.evict_to(self.cfg.min_free, self.cfg.target_free, 0)
+        // Writes that wait for space count as used space.
+        let waiting = self.space_needed.load(Ordering::SeqCst);
+        self.evict_to(self.cfg.min_free, self.cfg.target_free, waiting)
     }
 
     /// Effective L1 free space minus `extra`: what is left after the
@@ -3118,6 +3321,17 @@ impl Tier {
         Ok(free
             .saturating_sub(self.outstanding_reservations())
             .saturating_sub(extra))
+    }
+
+    /// Effective L1 free space (free minus outstanding reservations, never
+    /// below 0) minus `extra`, which may make it negative.
+    fn free_after(&self, extra: u64) -> Result<i128> {
+        let free = self
+            .l1
+            .space()?
+            .free
+            .saturating_sub(self.outstanding_reservations());
+        Ok(i128::from(free) - i128::from(extra))
     }
 
     /// True if `extra` more reserved bytes leave at least `min_free` of
@@ -3139,17 +3353,20 @@ impl Tier {
         }
         self.repair_all();
         self.retry_evict_deletes();
-        let mut free = self.effective_free(extra)?;
-        if free >= trigger {
+        // Signed: `extra` (writes waiting for space) may exceed the free
+        // space, and that deficit must still count as below the trigger.
+        let mut free = self.free_after(extra)?;
+        if free >= i128::from(trigger) {
             return Ok(0);
         }
+        let target_i = i128::from(target);
         info!("tier: effective L1 free {free} below {trigger}, evicting to {target}");
         let mut evicted = 0;
         'rounds: loop {
             let cands = self.meta.eviction_candidates(EVICT_BATCH)?;
             let mut progress = false;
             for c in &cands {
-                if free >= target || self.stopping() {
+                if free >= target_i || self.stopping() {
                     break 'rounds;
                 }
                 if self.open_count(c.id).writers > 0 {
@@ -3163,7 +3380,7 @@ impl Tier {
                     Ok(true) => {
                         evicted += 1;
                         progress = true;
-                        free = self.effective_free(extra)?;
+                        free = self.free_after(extra)?;
                     }
                     Ok(false) => {}
                     Err(e) => warn!("tier: eviction of {} failed: {e}", c.id),
@@ -3173,7 +3390,17 @@ impl Tier {
                 break;
             }
         }
-        if free < target {
+        if evicted > 0 {
+            self.space_freed();
+        }
+        // Second stage: uploaded chunks of blobs that stay in L1.
+        if free < target_i && !self.stopping() {
+            if let Err(e) = self.punch_pass(target, extra) {
+                warn!("tier: punching uploaded chunks failed: {e}");
+            }
+            free = self.free_after(extra)?;
+        }
+        if free < target_i {
             warn!(
                 "tier: effective L1 free {free} still below target after evicting {evicted} blobs"
             );
@@ -3202,7 +3429,7 @@ impl Tier {
             in_l1: Some(true),
             ..Default::default()
         };
-        if let Err(e) = self.meta.update_layers(
+        if let Err(e) = self.apply_layers(
             id,
             LayerUpdate {
                 in_l1: Some(false),
@@ -3420,6 +3647,24 @@ impl Handle {
             // counter, one before it shows in in_l1.
             let watch = tier.evict_watch(id);
             let bs = tier.meta.blob(id)?;
+            if !bs.in_l1 {
+                // Some chunks were punched out of L1 (second eviction
+                // stage): the L1 file serves the others, L2 the rest, and a
+                // write brings back the chunks it touches.
+                if let Some(cell) = tier.partial_cell(id)? {
+                    match tier.l1.open(id, write) {
+                        Ok(f) => {
+                            let wrapped = tier.wrap_l1(id, Arc::from(f))?;
+                            debug_assert!(Arc::ptr_eq(&wrapped.1, &cell));
+                            st.set_l1_file(wrapped, write, watch);
+                            return Ok(st);
+                        }
+                        // Evicted meanwhile: check again.
+                        Err(Error::NotFound) => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
             if !write && !bs.in_l1 && tier.non_fetch_claim_held(id) {
                 // Maybe an eviction in its window: it may still undo the
                 // flip because a writer wrote to the L1 copy, and then L2
@@ -3444,7 +3689,7 @@ impl Handle {
             }
             if bs.in_l1 {
                 match tier.open_l1(id, write, bs.size) {
-                    Ok(f) => st.set_l1_file(f, write, watch),
+                    Ok(f) => st.set_l1_file(tier.wrap_l1(id, f)?, write, watch),
                     // Evicted between the layer check and the open: check
                     // again.
                     Err(Error::NotFound) => continue,
@@ -3542,12 +3787,33 @@ impl Handle {
     /// is not told about every new sharer (only through `share`), so a cached
     /// "not shared" flag could let a writer modify a copy in place. One
     /// indexed metadata read per write is the price of staying correct.
-    fn modify(&self, op: impl FnOnce(&dyn BlobFile) -> Result<u64>) -> Result<()> {
+    ///
+    /// The write touches the bytes `start..end` and, for a truncation, sets
+    /// the length to `new_len`. Before anything is locked, a write that
+    /// needs L1 space waits for it (`Tier::wait_for_write_space`).
+    fn modify(
+        &self,
+        start: u64,
+        end: u64,
+        new_len: Option<u64>,
+        op: impl FnOnce(&dyn BlobFile) -> Result<u64>,
+    ) -> Result<()> {
         if !self.write {
             return Err(Error::Invalid("handle not opened for writing".into()));
         }
+        if end > start {
+            let id = self.blob_id();
+            // A write into chunks punched out of L1 brings them back first.
+            let cell = lock(&self.tier.chunks).get(&id).cloned();
+            let refill = match cell {
+                Some(c) if c.holes.load(Ordering::SeqCst) > 0 => 2 * c.lock().map.geometry.size,
+                _ => 0,
+            };
+            self.tier
+                .wait_for_write_space(id, (end - start).saturating_add(refill), end)?;
+        }
         let mut orphaned = Vec::new();
-        let r = self.modify_inner(op, &mut orphaned);
+        let r = self.modify_inner(start, end, new_len, op, &mut orphaned);
         self.tier.delete_blobs(&orphaned);
         r
     }
@@ -3619,22 +3885,25 @@ impl Handle {
 
     fn modify_inner(
         &self,
+        start: u64,
+        end: u64,
+        new_len: Option<u64>,
         op: impl FnOnce(&dyn BlobFile) -> Result<u64>,
         orphaned: &mut Vec<BlobId>,
     ) -> Result<()> {
         let tier = &*self.tier;
-        let meta = &tier.meta;
         let (mut st, file) = self.private_state(orphaned)?;
-        if !st.dirty_marked {
-            // A crash after the data write must not leave a clean blob
-            // whose L1 copy differs from L2.
-            meta.record_write(st.id, file.len()?, SystemTime::now())?;
-            st.dirty_marked = true;
-        }
+        let cell = match st.chunks.clone() {
+            Some(c) => c,
+            None => tier.chunk_cell(st.id)?,
+        };
+        // Brings the touched chunks into L1 and marks them dirty (persisted
+        // first if that changed anything), see the crate docs on chunks.
+        let mark = tier.begin_write(&cell, &*file, start, end, new_len)?;
         st.gen += 1;
         match op(&*file) {
             Ok(size) => {
-                meta.record_write(st.id, size, SystemTime::now())?;
+                mark.finish(size)?;
                 if let Some(m) = &tier.metrics {
                     let id = st.id;
                     m.l1_resident(id, size, || tier.rule_of(m, id));
@@ -3645,7 +3914,7 @@ impl Handle {
                 // The op may have changed the length partway.
                 match file.len() {
                     Ok(len) => {
-                        if let Err(e2) = meta.record_write(st.id, len, SystemTime::now()) {
+                        if let Err(e2) = mark.finish(len) {
                             warn!("tier: size fix-up of {} failed: {e2}", st.id);
                         }
                     }
@@ -3668,7 +3937,7 @@ impl Handle {
         let end = off
             .checked_add(buf.len() as u64)
             .ok_or_else(|| Error::Invalid("write offset overflow".into()))?;
-        self.modify(|f| {
+        self.modify(off, end, None, |f| {
             f.write_at(buf, off)?;
             // The file length, not a cached size: other states (a handle
             // opened by blob id) may have grown the blob too.
@@ -3679,7 +3948,7 @@ impl Handle {
     /// Truncates or extends the file to `len`. A reservation of the blob
     /// beyond `len` is cut down to `len`.
     pub fn set_len(&self, len: u64) -> Result<()> {
-        self.modify(|f| {
+        self.modify(len, len, Some(len), |f| {
             f.set_len(len)?;
             Ok(len)
         })?;
@@ -3709,9 +3978,6 @@ impl Handle {
         st.handles = st.handles.saturating_sub(1);
         if self.write {
             st.writers = st.writers.saturating_sub(1);
-            if st.writers == 0 {
-                st.dirty_marked = false;
-            }
         }
         let id = st.id;
         self.tier

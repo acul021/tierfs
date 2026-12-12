@@ -1,0 +1,568 @@
+//! Tests of the chunk state: early uploads, the second eviction stage,
+//! reads across L1 and L2, and write backpressure.
+
+use super::*;
+
+const C: u64 = tierfs_core::CHUNK_SIZE;
+const CU: usize = C as usize;
+/// The blob of the early-upload file, inode 7.
+const E: BlobId = BlobId(0xe);
+const EINO: Ino = 7;
+
+fn pattern(n: usize, seed: u8) -> Vec<u8> {
+    (0..n)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed) | 1)
+        .collect()
+}
+
+/// A pinned file under an `upload_early` rule, written with `data` through
+/// the returned writer.
+fn early_file(e: &Env, data: &[u8]) -> Arc<Handle> {
+    e.l1.put(E, b"");
+    e.meta.add_blob(E, 0, true, false, true, 0);
+    e.meta.add_inode(EINO, E, Policy::Pinned);
+    e.meta.set_early(EINO, true);
+    let w = Arc::new(e.tier.open_ino(EINO, true).expect("open"));
+    w.write_at(data, 0).expect("write");
+    w
+}
+
+fn read_range(h: &Handle, off: u64, len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    let mut done = 0;
+    while done < len {
+        let n = h
+            .read_at(&mut buf[done..], off + done as u64)
+            .expect("read");
+        if n == 0 {
+            break;
+        }
+        done += n;
+    }
+    buf.truncate(done);
+    buf
+}
+
+fn bits(b: &tierfs_core::Bits) -> Vec<bool> {
+    (0..b.len()).map(|i| b.get(i)).collect()
+}
+
+/// Counts the data writes to a store.
+fn count_writes(s: &MemStore) -> Arc<AtomicUsize> {
+    let n = Arc::new(AtomicUsize::new(0));
+    let n2 = Arc::clone(&n);
+    *lock(&s.s.on_write) = Some(Box::new(move |_| {
+        n2.fetch_add(1, Ordering::SeqCst);
+    }));
+    n
+}
+
+#[test]
+fn early_upload_writes_chunks_in_place_and_cleans_them() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 1);
+    let _w = early_file(&e, &data);
+    assert_eq!(e.tier.upload_pass().expect("upload"), 1);
+    let map = e.meta.map(E);
+    assert_eq!(map.count(), 4);
+    assert!(map.l2.all() && !map.dirty.any() && map.l1.all());
+    assert_eq!(e.l2.get(E).as_deref(), Some(&data[..]));
+    // Nothing is uploaded twice, and the pinned blob is clean now.
+    assert_eq!(e.tier.upload_pass().expect("upload"), 0);
+    let st = e.meta.state(E);
+    assert!(st.in_l1 && st.in_l2 && !st.dirty);
+}
+
+#[test]
+fn early_upload_waits_for_chunk_quiet() {
+    let mut c = cfg();
+    c.chunk_quiet = Duration::from_secs(3600);
+    let e = env_with(c, true, 1 << 40);
+    let w = early_file(&e, &pattern(2 * CU, 2));
+    assert_eq!(e.tier.upload_pass().expect("upload"), 0);
+    assert!(!e.l2.has(E));
+    drop(w);
+    // A fresh engine knows no chunk writes: the blob's last write, which
+    // is recent, stands in for them.
+    let mk = |quiet: Duration| {
+        let mut c = cfg();
+        c.chunk_quiet = quiet;
+        Tier::new(
+            e.meta.clone() as Arc<dyn MetaStore>,
+            e.l1.clone() as Arc<dyn BlobStore>,
+            Some(e.l2.clone() as Arc<dyn BlobStore>),
+            c,
+        )
+    };
+    assert_eq!(mk(Duration::from_secs(3600)).upload_pass().expect("up"), 0);
+    assert_eq!(mk(Duration::ZERO).upload_pass().expect("upload"), 1);
+    assert!(!e.meta.state(E).dirty);
+}
+
+#[test]
+fn punched_chunks_are_read_from_l2_and_reads_span_both_layers() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 3);
+    let w = early_file(&e, &data);
+    e.tier.upload_pass().expect("upload");
+    // Every chunk but the last one.
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).expect("punch"), 3);
+    let map = e.meta.map(E);
+    assert_eq!(bits(&map.l1), vec![false, false, false, true]);
+    assert_eq!(e.l1.punched(E), 3 * C);
+    let st = e.meta.state(E);
+    assert!(!st.in_l1 && st.in_l2 && !st.dirty);
+    // The L1 file is sparse now; reads still see the data.
+    assert!(e.l1.get(E).expect("l1")[..CU].iter().all(|&b| b == 0));
+    let r = e.tier.open_ino(EINO, false).expect("open reader");
+    for h in [&*w, &r] {
+        assert_eq!(read_range(h, 0, data.len()), data);
+        // Across the boundary of a punched chunk and the chunk in L1.
+        let off = 3 * C - 10;
+        assert_eq!(read_range(h, off, 20), data[3 * CU - 10..3 * CU + 10]);
+    }
+    // A new handle opened after the punch reads both layers too.
+    drop(r);
+    let r = e.tier.open(E, false).expect("open by id");
+    assert_eq!(read_range(&r, C - 5, 10), data[CU - 5..CU + 5]);
+}
+
+#[test]
+fn write_during_a_chunk_upload_keeps_the_chunk_dirty() {
+    let e = env();
+    let data = pattern(2 * CU + 5, 4);
+    let w = early_file(&e, &data);
+    let fired = Arc::new(AtomicBool::new(false));
+    {
+        let (w, fired) = (Arc::clone(&w), Arc::clone(&fired));
+        *lock(&e.l2.s.on_write) = Some(Box::new(move |id| {
+            if id == E && !fired.swap(true, Ordering::SeqCst) {
+                // Chunk 0 is being written to L2 right now.
+                w.write_at(b"XY", 10).expect("write during upload");
+            }
+        }));
+    }
+    e.tier.upload_pass().expect("upload");
+    assert!(fired.load(Ordering::SeqCst));
+    let map = e.meta.map(E);
+    assert_eq!(bits(&map.dirty), vec![true, false, false]);
+    assert!(!map.l2.get(0), "the raced chunk is not marked uploaded");
+    // Not punchable while dirty.
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).expect("punch"), 1);
+    assert_eq!(bits(&e.meta.map(E).l1), vec![true, false, true]);
+    // The next pass uploads it with the new bytes.
+    *lock(&e.l2.s.on_write) = None;
+    e.tier.upload_pass().expect("upload");
+    let mut want = data.clone();
+    want[10..12].copy_from_slice(b"XY");
+    assert_eq!(e.l2.get(E).as_deref(), Some(&want[..]));
+    assert!(!e.meta.map(E).dirty.any());
+}
+
+#[test]
+fn a_write_after_the_upload_dirties_only_its_chunks() {
+    let e = env();
+    let data = pattern(3 * CU - 10, 5);
+    let w = early_file(&e, &data);
+    e.tier.upload_pass().expect("upload");
+    w.write_at(b"Z", C + 1).expect("write");
+    assert_eq!(bits(&e.meta.map(E).dirty), vec![false, true, false]);
+    let writes = count_writes(&e.l2);
+    e.tier.upload_pass().expect("upload");
+    // One chunk, written in 1 MiB pieces.
+    assert_eq!(writes.load(Ordering::SeqCst), CU / COPY_BUF);
+    // A write that grows the file dirties the chunk of the old end (its
+    // encrypted tail in L2 changes) and the new ones.
+    w.write_at(b"tail", 4 * C + 2).expect("grow");
+    assert_eq!(
+        bits(&e.meta.map(E).dirty),
+        vec![false, false, true, true, true]
+    );
+}
+
+#[test]
+fn a_write_into_a_punched_chunk_brings_it_back_first() {
+    let e = env();
+    let data = pattern(3 * CU + 7, 6);
+    let w = early_file(&e, &data);
+    e.tier.upload_pass().expect("upload");
+    e.tier.punch_pass(u64::MAX, 0).expect("punch");
+    w.write_at(b"new", C + 100).expect("write");
+    let map = e.meta.map(E);
+    assert_eq!(bits(&map.l1), vec![false, true, false, true]);
+    assert_eq!(bits(&map.dirty), vec![false, true, false, false]);
+    let mut want = data.clone();
+    want[CU + 100..CU + 103].copy_from_slice(b"new");
+    // L1 has the whole chunk again, not just the written bytes.
+    assert_eq!(&e.l1.get(E).expect("l1")[CU..2 * CU], &want[CU..2 * CU]);
+    // Reads see the new bytes, L2 still has the old ones.
+    assert_eq!(read_range(&w, 0, want.len()), want);
+    assert_eq!(e.l2.get(E).as_deref(), Some(&data[..]));
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(e.l2.get(E).as_deref(), Some(&want[..]));
+}
+
+#[test]
+fn a_reader_never_sees_a_chunk_that_l2_is_still_writing() {
+    let e = env();
+    let data = pattern(2 * CU + 9, 7);
+    let w = early_file(&e, &data);
+    e.tier.upload_pass().expect("upload");
+    e.tier.punch_pass(u64::MAX, 0).expect("punch");
+    // Rewrite chunk 0 completely, then upload it while a reader reads it
+    // in the middle of the L2 write.
+    let new = pattern(CU, 99);
+    w.write_at(&new, 0).expect("rewrite");
+    let r = Arc::new(e.tier.open_ino(EINO, false).expect("reader"));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    {
+        let (r, seen) = (Arc::clone(&r), Arc::clone(&seen));
+        let pieces = Arc::new(AtomicUsize::new(0));
+        *lock(&e.l2.s.on_write) = Some(Box::new(move |_| {
+            // After the first 1 MiB piece: L2 holds a torn chunk 0.
+            if pieces.fetch_add(1, Ordering::SeqCst) == 1 {
+                lock(&seen).push(read_range(&r, 0, 2 * COPY_BUF));
+            }
+        }));
+    }
+    e.tier.upload_pass().expect("upload");
+    let seen = lock(&seen).clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0], new[..2 * COPY_BUF], "read the L1 copy");
+    // A chunk that is in neither layer is an error, never a guess.
+    let mut bad = e.meta.map(E);
+    bad.l1.set(1, false);
+    bad.l2.set(1, false);
+    e.meta.write_chunks(E, &bad, None).expect("break the map");
+    // A new state loads the bits again.
+    let r2 = e.tier.open(E, false).expect("reader");
+    let mut buf = vec![0u8; 16];
+    assert!(matches!(r2.read_at(&mut buf, C), Err(Error::Corrupt(_))));
+}
+
+#[test]
+fn chunks_are_punched_only_after_their_upload_was_synced() {
+    let e = env();
+    let data = pattern(3 * CU, 8);
+    let _w = early_file(&e, &data);
+    e.l2.s.fail_sync.store(true, Ordering::SeqCst);
+    // The early upload fails at the sync of its first chunk.
+    e.tier.upload_pass().expect("pass");
+    let map = e.meta.map(E);
+    assert!(!map.l2.any() && map.dirty.all());
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).expect("punch"), 0);
+    assert_eq!(e.l1.punched(E), 0);
+    e.l2.s.fail_sync.store(false, Ordering::SeqCst);
+    e.tier.upload_pass().expect("pass");
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).expect("punch"), 2);
+}
+
+#[test]
+fn a_lost_bit_update_leaves_the_chunk_dirty_and_it_is_uploaded_again() {
+    let e = env();
+    let data = pattern(2 * CU, 9);
+    let w = early_file(&e, &data);
+    drop(w);
+    // The data reaches L2, the bit update does not (a crash right there).
+    e.meta.fail_write_chunks.store(true, Ordering::SeqCst);
+    assert!(e.tier.upload_pass().is_ok());
+    assert_eq!(e.l2.get(E).as_deref().map(<[u8]>::len), Some(2 * CU));
+    e.meta.fail_write_chunks.store(false, Ordering::SeqCst);
+    assert!(e.meta.map(E).dirty.all());
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).expect("punch"), 0);
+    // After a restart (a new engine on the same metadata) the persisted
+    // bits decide: everything is uploaded again.
+    let t2 = Tier::new(
+        e.meta.clone() as Arc<dyn MetaStore>,
+        e.l1.clone() as Arc<dyn BlobStore>,
+        Some(e.l2.clone() as Arc<dyn BlobStore>),
+        cfg(),
+    );
+    assert_eq!(t2.upload_pass().expect("upload"), 1);
+    assert!(!e.meta.map(E).dirty.any());
+}
+
+#[test]
+fn restart_reads_through_the_persisted_bitmap() {
+    let e = env();
+    let data = pattern(3 * CU + 7, 10);
+    let w = early_file(&e, &data);
+    e.tier.upload_pass().expect("upload");
+    e.tier.punch_pass(u64::MAX, 0).expect("punch");
+    w.write_at(b"dirty", 5).expect("write");
+    drop(w);
+    let mut want = data.clone();
+    want[5..10].copy_from_slice(b"dirty");
+    // No shutdown: the cells, generations and upload order are lost.
+    let t2 = Tier::new(
+        e.meta.clone() as Arc<dyn MetaStore>,
+        e.l1.clone() as Arc<dyn BlobStore>,
+        Some(e.l2.clone() as Arc<dyn BlobStore>),
+        cfg(),
+    );
+    let r = t2.open_ino(EINO, false).expect("open");
+    assert_eq!(read_range(&r, 0, want.len()), want);
+    let writes = count_writes(&e.l2);
+    assert_eq!(t2.upload_pass().expect("upload"), 1);
+    assert_eq!(writes.load(Ordering::SeqCst), CU / COPY_BUF, "only chunk 0");
+    assert_eq!(e.l2.get(E).as_deref(), Some(&want[..]));
+}
+
+#[test]
+fn a_fully_uploaded_pinned_blob_is_clean_after_a_move_to_a_tiered_path() {
+    let e = env();
+    let data = pattern(2 * CU + 1, 11);
+    let w = early_file(&e, &data);
+    e.tier.upload_pass().expect("upload");
+    drop(w);
+    // The move: the inode becomes tiered without the early option.
+    e.meta.add_inode(EINO, E, Policy::Tiered);
+    e.meta.set_early(EINO, false);
+    let writes = count_writes(&e.l2);
+    assert_eq!(e.tier.upload_pass().expect("upload"), 0);
+    assert_eq!(writes.load(Ordering::SeqCst), 0, "no upload again");
+    // Clean and in L2: the first eviction stage takes it whole.
+    assert_eq!(e.tier.evict_to(u64::MAX, u64::MAX, 0).expect("evict"), 1);
+    assert!(!e.l1.has(E));
+    let r = e.tier.open_ino(EINO, false).expect("open");
+    assert_eq!(read_all(&r, data.len() + 1), data);
+}
+
+#[test]
+fn after_a_move_to_a_tiered_path_only_the_remaining_chunks_upload() {
+    let e = env();
+    let data = pattern(3 * CU, 12);
+    let w = early_file(&e, &data);
+    e.tier.upload_pass().expect("upload");
+    w.write_at(b"late", 2 * C + 1).expect("write");
+    drop(w);
+    e.meta.add_inode(EINO, E, Policy::Tiered);
+    e.meta.set_early(EINO, false);
+    let writes = count_writes(&e.l2);
+    assert_eq!(e.tier.upload_pass().expect("upload"), 1);
+    assert_eq!(writes.load(Ordering::SeqCst), CU / COPY_BUF, "one chunk");
+    let mut want = data.clone();
+    want[2 * CU + 1..2 * CU + 5].copy_from_slice(b"late");
+    assert_eq!(e.l2.get(E).as_deref(), Some(&want[..]));
+    assert!(!e.meta.state(E).dirty);
+}
+
+#[test]
+fn ensure_l1_brings_punched_chunks_back_in_place() {
+    let e = env();
+    let data = pattern(3 * CU + 3, 13);
+    let w = early_file(&e, &data);
+    e.tier.upload_pass().expect("upload");
+    e.tier.punch_pass(u64::MAX, 0).expect("punch");
+    // A dirty chunk that a whole fetch would overwrite.
+    w.write_at(b"keep", 3 * C).expect("write");
+    let mut want = data.clone();
+    want[3 * CU..3 * CU + 3].copy_from_slice(&b"keep"[..3]);
+    want.push(b'p');
+    e.tier.ensure_l1(E).expect("ensure_l1");
+    let map = e.meta.map(E);
+    assert!(map.l1.all());
+    assert_eq!(bits(&map.dirty), vec![false, false, false, true]);
+    assert_eq!(e.l1.get(E).as_deref(), Some(&want[..]));
+    assert!(lock(&e.l1.s.tmp).is_empty(), "no whole fetch");
+    assert!(e.meta.state(E).in_l1);
+}
+
+#[test]
+fn punching_takes_the_chunks_out_of_the_reservation() {
+    let e = env();
+    let data = pattern(4 * CU, 14);
+    let w = early_file(&e, &data);
+    // 8 chunks reserved, 4 written: 4 outstanding.
+    e.tier.reserve(E, 8 * C).expect("reserve");
+    assert_eq!(e.tier.outstanding_reservations(), 4 * C);
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).expect("punch"), 3);
+    // Without the shrink the punched chunks would count as outstanding
+    // again and eat the space they just freed.
+    assert_eq!(e.meta.reservation(E).expect("reservation"), 5 * C);
+    e.tier.invalidate_outstanding();
+    assert_eq!(e.tier.outstanding_reservations(), 4 * C);
+    drop(w);
+}
+
+#[test]
+fn delete_during_an_early_upload_cancels_it() {
+    let e = env();
+    let data = pattern(2 * CU, 15);
+    let w = early_file(&e, &data);
+    drop(w);
+    let deleter: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+    {
+        let tier = Arc::downgrade(&e.tier);
+        let meta = Arc::clone(&e.meta);
+        let deleter = Arc::clone(&deleter);
+        let fired = AtomicBool::new(false);
+        *lock(&e.l2.s.on_write) = Some(Box::new(move |_| {
+            if fired.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let tier = tier.upgrade().expect("tier");
+            let orphan = meta.remove_inode(EINO);
+            let t2 = Arc::clone(&tier);
+            *lock(&deleter) = Some(std::thread::spawn(move || t2.delete_blobs(&[orphan])));
+            // Wait until the delete has cancelled the upload's claim.
+            let start = Instant::now();
+            while !lock(&tier.busy)
+                .get(&E)
+                .is_some_and(|b| b.cancel.load(Ordering::SeqCst))
+            {
+                assert!(start.elapsed() < Duration::from_secs(5), "no cancel");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }));
+    }
+    // The upload stops at its next piece; the pass itself goes on.
+    e.tier.upload_pass().expect("upload pass");
+    let t = lock(&deleter).take().expect("delete started");
+    t.join().expect("delete");
+    assert!(!e.l2.has(E), "the L2 blob is gone");
+    assert!(!e.l1.has(E), "the L1 blob is gone");
+    assert!(lock(&e.l2.s.tmp).is_empty());
+}
+
+#[test]
+fn chunk_metrics_count_early_uploads_and_punches() {
+    let (e, m) = metrics_env();
+    let data = pattern(3 * CU, 16);
+    let _w = early_file(&e, &data);
+    e.tier.upload_pass().expect("upload");
+    e.tier.punch_pass(u64::MAX, 0).expect("punch");
+    assert!(has_line(
+        &m,
+        "tierfs_chunks_uploaded_early_total{rule=\"default\"} 3"
+    ));
+    assert!(has_line(
+        &m,
+        "tierfs_chunks_punched_total{rule=\"default\"} 2"
+    ));
+    let up = format!("tierfs_upload_bytes_total{{rule=\"default\"}} {}", 3 * C);
+    assert!(has_line(&m, &up));
+}
+
+/// An engine with worker threads, a small L1 and a pinned early file that
+/// fills most of it.
+fn pressed_env(l1_total: u64, timeout: Duration) -> (Env, Arc<Metrics>) {
+    let mut c = cfg();
+    c.min_free = 0;
+    c.target_free = C;
+    // Only the pressure of a waiting write uploads early.
+    c.chunk_quiet = Duration::from_secs(3600);
+    c.upload_workers = 1;
+    c.fetch_workers = 1;
+    c.write_wait_timeout = timeout;
+    metrics_env_with(c, l1_total)
+}
+
+#[test]
+fn a_write_waits_for_space_until_chunks_are_uploaded_and_punched() {
+    let (e, m) = pressed_env(3 * C + C / 2, Duration::from_secs(20));
+    let data = pattern(3 * CU, 17);
+    let w = early_file(&e, &data);
+    e.tier.start().expect("start");
+    // Needs a whole chunk; half a chunk is free.
+    let started = Instant::now();
+    w.write_at(&pattern(CU, 18), 3 * C)
+        .expect("write after waiting");
+    let waited = started.elapsed();
+    e.tier.shutdown();
+    assert!(waited < Duration::from_secs(20));
+    let map = e.meta.map(E);
+    assert!(
+        map.l2.get(0) && !map.l1.get(0),
+        "chunk 0 uploaded and punched"
+    );
+    assert!(has_line(
+        &m,
+        "tierfs_write_wait_seconds_count{rule=\"default\"} 1"
+    ));
+    assert!(has_line(
+        &m,
+        "tierfs_write_wait_timeouts_total{rule=\"default\"} 0"
+    ));
+    let mut want = data.clone();
+    want.extend_from_slice(&pattern(CU, 18));
+    assert_eq!(read_range(&w, 0, want.len()), want);
+}
+
+#[test]
+fn a_waiting_write_times_out_with_enospc_when_l2_hangs() {
+    let (e, m) = pressed_env(3 * C + C / 2, Duration::from_millis(300));
+    let data = pattern(3 * CU, 19);
+    let w = early_file(&e, &data);
+    let (hung_tx, hung_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    {
+        let hung = Mutex::new(Some(hung_tx));
+        let release = Mutex::new(release_rx);
+        *lock(&e.l2.s.on_write) = Some(Box::new(move |_| {
+            if let Some(tx) = lock(&hung).take() {
+                tx.send(()).ok();
+                lock(&release).recv().ok();
+            }
+        }));
+    }
+    e.tier.start().expect("start");
+    let r = w.write_at(&pattern(CU, 20), 3 * C);
+    assert!(matches!(r, Err(Error::NoSpace)), "{r:?}");
+    hung_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the upload reached L2");
+    assert!(has_line(
+        &m,
+        "tierfs_write_wait_timeouts_total{rule=\"default\"} 1"
+    ));
+    release_tx.send(()).ok();
+    e.tier.shutdown();
+    // The failed write changed nothing.
+    assert_eq!(e.meta.state(E).size, 3 * C);
+}
+
+#[test]
+fn a_waiting_write_fails_with_eio_when_uploads_fail() {
+    let (e, _m) = pressed_env(3 * C + C / 2, Duration::from_millis(300));
+    let w = early_file(&e, &pattern(3 * CU, 21));
+    e.l2.s.fail_writes.store(true, Ordering::SeqCst);
+    e.tier.start().expect("start");
+    let r = w.write_at(&pattern(CU, 22), 3 * C);
+    e.tier.shutdown();
+    match r {
+        Err(Error::Io(io)) => assert_eq!(io.raw_os_error(), Some(libc::EIO)),
+        other => panic!("expected EIO, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_write_below_min_free_wakes_the_workers_at_once() {
+    let mut c = cfg();
+    c.min_free = 1 << 40;
+    c.target_free = 1 << 40;
+    c.evict_interval = Duration::from_secs(3600);
+    c.upload_delay = Duration::from_secs(3600);
+    c.chunk_quiet = Duration::ZERO;
+    let e = env_with(c, true, 1 << 30);
+    let w = early_file(&e, &pattern(2 * CU + 1, 23));
+    e.tier.start().expect("start");
+    let wait_passes = |n: usize| {
+        let start = Instant::now();
+        while e.tier.evict_passes.load(Ordering::SeqCst) < n {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "no eviction pass {n}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // The first pass runs at start, the next one only an hour later
+    // unless a write wakes the evictor.
+    wait_passes(1);
+    std::thread::sleep(Duration::from_millis(50));
+    w.write_at(b"x", 0).expect("write");
+    wait_passes(2);
+    e.tier.shutdown();
+}

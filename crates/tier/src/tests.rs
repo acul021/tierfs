@@ -2,13 +2,15 @@
 //! `MetaStore`.
 
 use super::*;
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
 use std::time::Instant;
 use tierfs_core::{
-    Attr, BlobState, DirEntry, NewNode, Policy, PolicyResolver, Released, SetAttr, Space,
+    Attr, BlobState, ChunkMap, DirEntry, Geometry, NewNode, Policy, PolicyResolver, Released,
+    SetAttr, Space,
 };
 
 // ---------------------------------------------------------------------------
@@ -49,6 +51,13 @@ struct Shared {
     fail_space: AtomicBool,
     /// Runs at the start of every `space` while set.
     on_space: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Punched ranges `start -> end` per data buffer (by address). They
+    /// take no space; a write into one allocates it again.
+    punched: Mutex<HashMap<usize, BTreeMap<u64, u64>>>,
+    /// `sync` fails while set.
+    fail_sync: AtomicBool,
+    /// Number of `set_len` calls.
+    set_lens: AtomicUsize,
 }
 
 type WriteHook = Box<dyn Fn(BlobId) + Send + Sync>;
@@ -82,6 +91,9 @@ impl MemStore {
                 fail_read_at: Mutex::new(None),
                 fail_space: AtomicBool::new(false),
                 on_space: Mutex::new(None),
+                punched: Mutex::new(HashMap::new()),
+                fail_sync: AtomicBool::new(false),
+                set_lens: AtomicUsize::new(0),
             }),
         })
     }
@@ -93,6 +105,15 @@ impl MemStore {
     }
     fn has(&self, id: BlobId) -> bool {
         lock(&self.s.committed).contains_key(&id)
+    }
+    /// Punched bytes of the committed blob `id`.
+    fn punched(&self, id: BlobId) -> u64 {
+        let Some(d) = lock(&self.s.committed).get(&id).cloned() else {
+            return 0;
+        };
+        lock(&self.s.punched)
+            .get(&(Arc::as_ptr(&d) as usize))
+            .map_or(0, |m| m.iter().map(|(a, b)| b - a).sum())
     }
     fn reads(&self) -> usize {
         self.s.reads.load(Ordering::SeqCst)
@@ -172,9 +193,15 @@ impl BlobFile for MemFile {
             d.resize(end, 0);
         }
         d[offset as usize..end].copy_from_slice(buf);
+        drop(d);
+        if let Some(m) = lock(&self.s.punched).get_mut(&(Arc::as_ptr(&self.data) as usize)) {
+            let (a, b) = (offset, end as u64);
+            m.retain(|&s, &mut e| e <= a || s >= b);
+        }
         Ok(())
     }
     fn set_len(&self, len: u64) -> Result<()> {
+        self.s.set_lens.fetch_add(1, Ordering::SeqCst);
         lock(&self.data).resize(len as usize, 0);
         Ok(())
     }
@@ -182,6 +209,21 @@ impl BlobFile for MemFile {
         Ok(lock(&self.data).len() as u64)
     }
     fn sync(&self) -> Result<()> {
+        if self.s.fail_sync.load(Ordering::SeqCst) {
+            return Err(Error::Other("injected sync failure".into()));
+        }
+        Ok(())
+    }
+    fn punch_hole(&self, offset: u64, len: u64) -> Result<()> {
+        let mut d = lock(&self.data);
+        let a = (offset as usize).min(d.len());
+        let b = (offset.saturating_add(len) as usize).min(d.len());
+        d[a..b].fill(0);
+        drop(d);
+        lock(&self.s.punched)
+            .entry(Arc::as_ptr(&self.data) as usize)
+            .or_default()
+            .insert(a as u64, b as u64);
         Ok(())
     }
 }
@@ -246,11 +288,18 @@ impl BlobStore for MemStore {
         // Temporary blobs take space too, like files in a real `tmp/`.
         let committed = lock(&self.s.committed);
         let tmp = lock(&self.s.tmp);
+        let punched = lock(&self.s.punched);
         let used: u64 = committed
             .values()
             .chain(tmp.values())
-            .map(|d| lock(d).len() as u64)
+            .map(|d| {
+                let holes: u64 = punched
+                    .get(&(Arc::as_ptr(d) as usize))
+                    .map_or(0, |m| m.iter().map(|(a, b)| b - a).sum());
+                (lock(d).len() as u64).saturating_sub(holes)
+            })
             .sum();
+        drop(punched);
         drop(tmp);
         drop(committed);
         Ok(Space {
@@ -260,6 +309,14 @@ impl BlobStore for MemStore {
     }
     fn list(&self) -> Result<Vec<BlobId>> {
         Ok(lock(&self.s.committed).keys().copied().collect())
+    }
+    fn allocated(&self, id: BlobId) -> Result<u64> {
+        let d = lock(&self.s.committed)
+            .get(&id)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        let len = lock(&d).len() as u64;
+        Ok(len.saturating_sub(self.punched(id)))
     }
 }
 
@@ -275,9 +332,48 @@ struct MetaInner {
     names: HashMap<Ino, PathBuf>,
     /// Reservations; entries of deleted blobs are ignored.
     reserved: HashMap<BlobId, u64>,
+    /// Chunk bits of the blobs. The flags in `blobs` follow from them.
+    maps: HashMap<BlobId, ChunkMap>,
+    /// Inodes under an `upload_early` rule.
+    early: HashSet<Ino>,
 }
 
 impl MetaInner {
+    /// The chunk map of `id`, uniform from the flags if it has none yet.
+    fn map_mut(&mut self, id: BlobId) -> Option<&mut ChunkMap> {
+        let b = self.blobs.get(&id)?;
+        let fresh = ChunkMap::uniform(b.size, Geometry::DEFAULT, b.in_l1, b.in_l2, b.dirty);
+        Some(self.maps.entry(id).or_insert(fresh))
+    }
+
+    /// Sets the flags and size of `id` from its chunk map.
+    fn sync(&mut self, id: BlobId) {
+        let Some(map) = self.maps.get(&id) else {
+            return;
+        };
+        let (size, l1, l2, dirty) = (map.size, map.in_l1(), map.in_l2(), map.is_dirty());
+        if let Some(b) = self.blobs.get_mut(&id) {
+            b.size = size;
+            b.in_l1 = l1;
+            b.in_l2 = l2;
+            b.dirty = dirty;
+        }
+    }
+
+    /// Some inode that uses `id` is under an `upload_early` rule.
+    fn early_blob(&self, id: BlobId) -> bool {
+        self.inodes
+            .iter()
+            .any(|(ino, (b, _))| *b == id && self.early.contains(ino))
+    }
+
+    /// Some inode pins `id` without the `upload_early` option.
+    fn strictly_pinned(&self, id: BlobId) -> bool {
+        self.inodes
+            .iter()
+            .any(|(ino, (b, p))| *b == id && *p == Policy::Pinned && !self.early.contains(ino))
+    }
+
     fn recount(&mut self) {
         for b in self.blobs.values_mut() {
             b.refs = 0;
@@ -313,6 +409,8 @@ struct FakeMeta {
     after_blob: Mutex<Option<(BlobId, Hook)>>,
     /// Like `after_blob`, but only on the thread with this name.
     after_blob_on: Mutex<Option<(BlobId, String, Hook)>>,
+    /// `write_chunks` fails without a change while set.
+    fail_write_chunks: AtomicBool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -346,7 +444,21 @@ impl FakeMeta {
                 last_write: t(0),
             },
         );
+        s.maps.remove(&id);
         s.recount();
+    }
+    /// Marks inode `ino` as under an `upload_early` rule.
+    fn set_early(&self, ino: Ino, early: bool) {
+        let mut s = lock(&self.s);
+        if early {
+            s.early.insert(ino);
+        } else {
+            s.early.remove(&ino);
+        }
+    }
+    /// The chunk map of `id`.
+    fn map(&self, id: BlobId) -> ChunkMap {
+        lock(&self.s).map_mut(id).expect("blob").clone()
     }
     fn add_inode(&self, ino: Ino, id: BlobId, policy: Policy) {
         let mut s = lock(&self.s);
@@ -490,6 +602,7 @@ impl MetaStore for FakeMeta {
                 last_write: now,
             },
         );
+        s.maps.remove(&new);
         let e = s.inodes.get_mut(&ino).ok_or(Error::NotFound)?;
         let old = e.0;
         e.0 = new;
@@ -512,16 +625,8 @@ impl MetaStore for FakeMeta {
         }
         {
             let mut s = lock(&self.s);
-            let b = s.blobs.get_mut(&id).ok_or(Error::NotFound)?;
-            if let Some(v) = u.in_l1 {
-                b.in_l1 = v;
-            }
-            if let Some(v) = u.in_l2 {
-                b.in_l2 = v;
-            }
-            if let Some(v) = u.dirty {
-                b.dirty = v;
-            }
+            s.map_mut(id).ok_or(Error::NotFound)?.apply(u);
+            s.sync(id);
         }
         if let Some(h) = &hook {
             h(id, u, Phase::After).ok();
@@ -530,11 +635,64 @@ impl MetaStore for FakeMeta {
     }
     fn record_write(&self, id: BlobId, size: u64, now: SystemTime) -> Result<()> {
         let mut s = lock(&self.s);
-        let b = s.blobs.get_mut(&id).ok_or(Error::NotFound)?;
-        b.size = size;
-        b.dirty = true;
-        b.last_write = now;
+        let map = s.map_mut(id).ok_or(Error::NotFound)?;
+        map.resize(size);
+        for i in 0..map.count() {
+            if map.l1.get(i) {
+                map.dirty.set(i, true);
+            }
+        }
+        s.sync(id);
+        s.blobs.get_mut(&id).ok_or(Error::NotFound)?.last_write = now;
         Ok(())
+    }
+    fn chunks(&self, id: BlobId) -> Result<ChunkMap> {
+        if self.fail_blob.load(Ordering::SeqCst) {
+            return Err(Error::Other("injected blob failure".into()));
+        }
+        lock(&self.s).map_mut(id).cloned().ok_or(Error::NotFound)
+    }
+    fn write_chunks(&self, id: BlobId, map: &ChunkMap, write: Option<SystemTime>) -> Result<()> {
+        if self.fail_write_chunks.load(Ordering::SeqCst) {
+            return Err(Error::Other("injected write_chunks failure".into()));
+        }
+        let mut s = lock(&self.s);
+        if !s.blobs.contains_key(&id) {
+            return Err(Error::NotFound);
+        }
+        s.maps.insert(id, map.clone());
+        s.sync(id);
+        if let Some(now) = write {
+            s.blobs.get_mut(&id).ok_or(Error::NotFound)?.last_write = now;
+        }
+        Ok(())
+    }
+    fn early_upload_candidates(&self, limit: usize) -> Result<Vec<BlobState>> {
+        let s = lock(&self.s);
+        let mut v: Vec<_> = s
+            .blobs
+            .values()
+            .filter(|b| b.dirty && s.early_blob(b.id))
+            .cloned()
+            .collect();
+        v.sort_by_key(|b| b.last_write);
+        v.truncate(limit);
+        Ok(v)
+    }
+    fn punch_candidates(&self, limit: usize) -> Result<Vec<(BlobState, u64)>> {
+        let s = lock(&self.s);
+        let mut v: Vec<_> = s
+            .blobs
+            .values()
+            .filter(|b| !s.strictly_pinned(b.id))
+            .filter_map(|b| {
+                let n = s.maps.get(&b.id)?.punchable_bytes();
+                (n > 0).then(|| (b.clone(), n))
+            })
+            .collect();
+        v.sort_by_key(|(b, _)| b.last_access);
+        v.truncate(limit);
+        Ok(v)
     }
     fn record_access(&self, id: BlobId, now: SystemTime) -> Result<()> {
         self.accesses.fetch_add(1, Ordering::SeqCst);
@@ -548,7 +706,10 @@ impl MetaStore for FakeMeta {
         let mut v: Vec<_> = s
             .blobs
             .values()
-            .filter(|b| b.refs > b.pinned_refs && b.dirty && b.in_l1 && b.last_write <= quiet_since)
+            .filter(|b| {
+                let l1 = b.in_l1 || s.maps.get(&b.id).is_some_and(|m| m.l1.any());
+                b.refs > b.pinned_refs && b.dirty && l1 && b.last_write <= quiet_since
+            })
             .cloned()
             .collect();
         v.sort_by_key(|b| b.last_write);
@@ -645,6 +806,8 @@ fn cfg() -> TierConfig {
         admit_window: Duration::from_secs(1800),
         admit_bytes: 0,
         max_fetch_fraction: 1.0,
+        chunk_quiet: Duration::ZERO,
+        write_wait_timeout: Duration::from_secs(5),
     }
 }
 
@@ -4006,3 +4169,5 @@ fn failed_l2_reopen_fails_the_read_instead_of_serving_old_bytes() {
     lock(&e.l2.s.committed).insert(A, saved);
     assert_eq!(read_all(&r, 16), b"NEWhed");
 }
+
+mod chunks;

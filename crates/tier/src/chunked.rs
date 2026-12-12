@@ -1,0 +1,1041 @@
+//! The chunk state of blobs in memory, and the parts of the engine that
+//! work on single chunks: the write path's marking and refilling, reads
+//! that span L1 and L2, the uploads of single chunks, and the second
+//! eviction stage that punches uploaded chunks out of L1. See the crate
+//! docs ("Chunks") for the model and the lock order.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::time::{Duration, Instant, SystemTime};
+
+use log::{debug, info, warn};
+use tierfs_core::{BlobFile, BlobId, BlobStore, ChunkMap, Error, LayerUpdate, Result};
+
+use crate::{lock, read_full, Claim, Tier, COPY_BUF};
+
+/// Most chunk cells kept without a user before the table is pruned.
+const CELL_PRUNE_AT: usize = 1024;
+
+/// What only memory knows about a chunk.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ChunkMem {
+    /// Bumped after every write that touched the chunk, and on a resize
+    /// that touched it. An upload marks the chunk clean only if the value
+    /// is the one it saw before it read the chunk.
+    pub(crate) gen: u64,
+    /// Writes between their marking and their end (`WriteMark`).
+    pub(crate) writing: u32,
+    /// A thread copies the chunk from L2 into L1 right now.
+    pub(crate) filling: bool,
+    /// Last write of the chunk. `None`: not written since the cell was
+    /// loaded; the blob's `last_write` stands in.
+    pub(crate) last_write: Option<Instant>,
+    /// Upload sequence number, for the order of the second eviction stage
+    /// (oldest upload first). 0: uploaded before the cell was loaded.
+    pub(crate) uploaded: u64,
+}
+
+pub(crate) struct ChunkState {
+    pub(crate) map: ChunkMap,
+    pub(crate) mem: Vec<ChunkMem>,
+}
+
+impl ChunkState {
+    fn fit_mem(&mut self) {
+        let n = self.map.count() as usize;
+        self.mem.resize(n, ChunkMem::default());
+    }
+}
+
+/// The chunk state of one blob, shared by everyone who works on it.
+///
+/// `st` is held across the metadata call that persists a change, so memory
+/// and metadata change together. Every change of the bits by the engine
+/// goes through it.
+pub(crate) struct ChunkCell {
+    pub(crate) id: BlobId,
+    pub(crate) st: Mutex<ChunkState>,
+    /// Signalled when a chunk's `filling` ends.
+    pub(crate) cv: Condvar,
+    /// Chunks not in L1. Reads take the plain L1 path while it is 0.
+    pub(crate) holes: AtomicU64,
+    /// Reads of the blob's L1 file hold it shared; punching holds it
+    /// exclusively, so a punch never lands between a read's choice of L1
+    /// and its read.
+    pub(crate) punch: RwLock<()>,
+    /// The blob's `last_write` when the cell was loaded, for chunks without
+    /// a write since.
+    pub(crate) loaded_last_write: SystemTime,
+}
+
+impl ChunkCell {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, ChunkState> {
+        lock(&self.st)
+    }
+
+    fn set_holes(&self, st: &ChunkState) {
+        self.holes.store(st.map.holes(), Ordering::SeqCst);
+    }
+}
+
+/// An L1 file of a blob seen through its chunk state: reads take chunks
+/// that are not in L1 from L2. Everything else goes to the L1 file.
+pub(crate) struct MixedFile {
+    tier: std::sync::Weak<Tier>,
+    pub(crate) cell: Arc<ChunkCell>,
+    pub(crate) l1: Arc<dyn BlobFile>,
+    l2: Mutex<Option<Arc<dyn BlobFile>>>,
+}
+
+impl MixedFile {
+    fn l2_file(&self) -> Result<Arc<dyn BlobFile>> {
+        let mut g = lock(&self.l2);
+        if let Some(f) = g.as_ref() {
+            return Ok(Arc::clone(f));
+        }
+        let tier = self
+            .tier
+            .upgrade()
+            .ok_or_else(|| Error::Other("tier engine dropped".into()))?;
+        let l2 = tier.l2.as_ref().ok_or(Error::NotFound)?;
+        let f: Arc<dyn BlobFile> = Arc::from(l2.open(self.cell.id, false)?);
+        *g = Some(Arc::clone(&f));
+        Ok(f)
+    }
+
+    /// The read with chunks from both layers. The caller holds `punch`.
+    fn read_mixed(&self, buf: &mut [u8], off: u64) -> Result<usize> {
+        // Runs of (start, end, from L1), chosen under the chunk lock.
+        let runs: Vec<(u64, u64, bool)> = {
+            let st = self.cell.lock();
+            let size = st.map.size;
+            if off >= size || buf.is_empty() {
+                return Ok(0);
+            }
+            let end = off.saturating_add(buf.len() as u64).min(size);
+            let mut runs: Vec<(u64, u64, bool)> = Vec::new();
+            let g = st.map.geometry;
+            let mut pos = off;
+            while pos < end {
+                let i = g.index(pos);
+                let (_, ce) = g.range(i);
+                let stop = ce.min(end);
+                let in_l1 = st.map.l1.get(i);
+                if !in_l1 && !st.map.l2.get(i) {
+                    return Err(Error::Corrupt(format!(
+                        "blob {}: chunk {i} is in neither layer",
+                        self.cell.id
+                    )));
+                }
+                match runs.last_mut() {
+                    Some(r) if r.2 == in_l1 && r.1 == pos => r.1 = stop,
+                    _ => runs.push((pos, stop, in_l1)),
+                }
+                pos = stop;
+            }
+            runs
+        };
+        let mut done = 0usize;
+        for (s, e, from_l1) in runs {
+            let a = (s - off) as usize;
+            let b = (e - off) as usize;
+            let f = if from_l1 {
+                Arc::clone(&self.l1)
+            } else {
+                self.l2_file()?
+            };
+            let n = f.read_at(&mut buf[a..b], s)?;
+            done = a + n;
+            if n < b - a {
+                break;
+            }
+        }
+        Ok(done)
+    }
+}
+
+impl BlobFile for MixedFile {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
+        let _g = self.cell.punch.read().unwrap_or_else(|e| e.into_inner());
+        if self.cell.holes.load(Ordering::SeqCst) == 0 {
+            return self.l1.read_at(buf, offset);
+        }
+        self.read_mixed(buf, offset)
+    }
+    fn write_at(&self, buf: &[u8], offset: u64) -> Result<()> {
+        self.l1.write_at(buf, offset)
+    }
+    fn set_len(&self, len: u64) -> Result<()> {
+        self.l1.set_len(len)
+    }
+    fn len(&self) -> Result<u64> {
+        self.l1.len()
+    }
+    fn sync(&self) -> Result<()> {
+        self.l1.sync()
+    }
+    fn punch_hole(&self, offset: u64, len: u64) -> Result<()> {
+        self.l1.punch_hole(offset, len)
+    }
+}
+
+/// The chunks a write marked dirty before its data reached L1. Ends the
+/// write when dropped: bumps the generations (a write may have reached
+/// L1 even if the caller failed) and drops the write counts.
+pub(crate) struct WriteMark<'a> {
+    tier: &'a Tier,
+    cell: Arc<ChunkCell>,
+    touched: Vec<u64>,
+    done: bool,
+}
+
+impl WriteMark<'_> {
+    /// Records the write with the blob's length after it: resizes the
+    /// bits, marks the touched and new chunks, and persists them with the
+    /// write time.
+    pub(crate) fn finish(mut self, size: u64) -> Result<()> {
+        self.done = true;
+        let now = Instant::now();
+        let mut st = self.cell.lock();
+        let old_count = st.map.count();
+        let old_size = st.map.size;
+        st.map.resize(size);
+        st.fit_mem();
+        let mut bump: BTreeSet<u64> = self.touched.iter().copied().collect();
+        if size != old_size {
+            bump.insert(ChunkMap::boundary(st.map.geometry, old_size, size));
+            bump.extend(old_count..st.map.count());
+        }
+        for &i in &self.touched {
+            if let Some(m) = st.mem.get_mut(i as usize) {
+                m.writing = m.writing.saturating_sub(1);
+            }
+        }
+        for i in bump {
+            if let Some(m) = st.mem.get_mut(i as usize) {
+                m.gen += 1;
+                m.last_write = Some(now);
+            }
+        }
+        self.cell.set_holes(&st);
+        let r = self
+            .tier
+            .meta
+            .write_chunks(self.cell.id, &st.map, Some(SystemTime::now()));
+        drop(st);
+        if r.is_ok() {
+            self.tier.chunk_written();
+        }
+        r
+    }
+}
+
+impl Drop for WriteMark<'_> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let mut st = self.cell.lock();
+        for &i in &self.touched {
+            if let Some(m) = st.mem.get_mut(i as usize) {
+                m.writing = m.writing.saturating_sub(1);
+                m.gen += 1;
+            }
+        }
+    }
+}
+
+/// What one chunk upload did.
+enum ChunkUpload {
+    /// The chunk is clean now.
+    Clean(u64),
+    /// Written during the upload, or not dirty any more: stays as it is.
+    Skipped,
+}
+
+impl Tier {
+    // -- cells ---------------------------------------------------------------
+
+    /// The chunk cell of `id`, loaded from the metadata if no one has it.
+    /// The load runs without the table lock; a layer change that overlaps
+    /// it (`apply_layers` bumps `cells_gen`) makes it load again.
+    pub(crate) fn chunk_cell(&self, id: BlobId) -> Result<Arc<ChunkCell>> {
+        loop {
+            let gen = {
+                let table = lock(&self.chunks);
+                if let Some(c) = table.get(&id) {
+                    return Ok(Arc::clone(c));
+                }
+                self.cells_gen.load(Ordering::SeqCst)
+            };
+            let map = self.meta.chunks(id)?;
+            let loaded_last_write = self
+                .meta
+                .blob(id)
+                .map(|b| b.last_write)
+                .unwrap_or_else(|_| SystemTime::now());
+            let mut table = lock(&self.chunks);
+            if let Some(c) = table.get(&id) {
+                return Ok(Arc::clone(c));
+            }
+            if self.cells_gen.load(Ordering::SeqCst) != gen {
+                continue;
+            }
+            let st = ChunkState {
+                mem: vec![ChunkMem::default(); map.count() as usize],
+                map,
+            };
+            let cell = Arc::new(ChunkCell {
+                id,
+                holes: AtomicU64::new(st.map.holes()),
+                st: Mutex::new(st),
+                cv: Condvar::new(),
+                punch: RwLock::new(()),
+                loaded_last_write,
+            });
+            if table.len() >= CELL_PRUNE_AT {
+                table.retain(|_, c| Arc::strong_count(c) > 1);
+            }
+            table.insert(id, Arc::clone(&cell));
+            return Ok(cell);
+        }
+    }
+
+    /// Reloads the bits of a cell from the metadata, which has every change
+    /// the engine made (it persists under the cell lock) and possibly more.
+    pub(crate) fn refresh_cell(&self, cell: &ChunkCell) -> Result<()> {
+        let mut st = cell.lock();
+        let map = self.meta.chunks(cell.id)?;
+        if map != st.map {
+            st.map = map;
+            st.fit_mem();
+            cell.set_holes(&st);
+        }
+        Ok(())
+    }
+
+    /// Forgets the cell of a deleted blob.
+    pub(crate) fn drop_cell(&self, id: BlobId) {
+        lock(&self.chunks).remove(&id);
+    }
+
+    /// Applies a whole-blob layer change to the metadata, then reloads the
+    /// cell of the blob, if it has one. No lock is held across the metadata
+    /// call. Every change the engine makes to a cell is persisted under the
+    /// cell lock, so the reload loses nothing.
+    pub(crate) fn apply_layers(&self, id: BlobId, update: LayerUpdate) -> Result<()> {
+        let r = self.meta.update_layers(id, update);
+        self.cells_gen.fetch_add(1, Ordering::SeqCst);
+        let cell = lock(&self.chunks).get(&id).cloned();
+        if let Some(cell) = cell {
+            match self.refresh_cell(&cell) {
+                Ok(()) | Err(Error::NotFound) => {}
+                Err(e) => warn!("tier: reloading the chunk state of {id} failed: {e}"),
+            }
+        }
+        r
+    }
+
+    /// The L1 file `file` of blob `id` wrapped with the blob's chunk state.
+    pub(crate) fn wrap_l1(
+        &self,
+        id: BlobId,
+        file: Arc<dyn BlobFile>,
+    ) -> Result<(Arc<dyn BlobFile>, Arc<ChunkCell>)> {
+        let cell = self.chunk_cell(id)?;
+        self.refresh_cell(&cell)?;
+        let mixed = MixedFile {
+            tier: self.this.clone(),
+            cell: Arc::clone(&cell),
+            l1: file,
+            l2: Mutex::new(None),
+        };
+        Ok((Arc::new(mixed), cell))
+    }
+
+    /// The cell of `id` if some but not all of its chunks are in L1 (after
+    /// a reload from the metadata).
+    pub(crate) fn partial_cell(&self, id: BlobId) -> Result<Option<Arc<ChunkCell>>> {
+        let cell = self.chunk_cell(id)?;
+        self.refresh_cell(&cell)?;
+        let partial = cell.lock().map.l1.any();
+        Ok(partial.then_some(cell))
+    }
+
+    // -- writes --------------------------------------------------------------
+
+    /// Prepares a write of the bytes `start..end` (empty for a pure length
+    /// change) that changes the length to `new_size` (or leaves it, for
+    /// `None`): brings the touched chunks that are not in L1 back from L2
+    /// into `l1`, then marks every touched chunk dirty and in L1, persisted
+    /// before the data reaches L1 if anything changed. The caller holds the
+    /// inode's state lock.
+    pub(crate) fn begin_write(
+        &self,
+        cell: &Arc<ChunkCell>,
+        l1: &dyn BlobFile,
+        start: u64,
+        end: u64,
+        new_size: Option<u64>,
+    ) -> Result<WriteMark<'_>> {
+        loop {
+            let mut st = cell.lock();
+            let g = st.map.geometry;
+            let old = st.map.size;
+            let count = st.map.count();
+            let mut touched: BTreeSet<u64> = BTreeSet::new();
+            if let Some((a, b)) = g.span(start, end) {
+                touched.extend((a..=b).filter(|&i| i < count));
+            }
+            let target = new_size.unwrap_or(old.max(end));
+            if target != old {
+                let b = ChunkMap::boundary(g, old, target);
+                if b < count {
+                    touched.insert(b);
+                }
+            }
+            if touched
+                .iter()
+                .any(|&i| st.mem.get(i as usize).is_some_and(|m| m.filling))
+            {
+                // Another thread brings a chunk back right now.
+                drop(cell.cv.wait(st).unwrap_or_else(|e| e.into_inner()));
+                continue;
+            }
+            let missing: Vec<u64> = touched
+                .iter()
+                .copied()
+                .filter(|&i| !st.map.l1.get(i))
+                .collect();
+            if !missing.is_empty() {
+                for &i in &missing {
+                    st.mem[i as usize].filling = true;
+                }
+                drop(st);
+                let r = self.refill(cell, l1, &missing);
+                st = cell.lock();
+                for &i in &missing {
+                    if let Some(m) = st.mem.get_mut(i as usize) {
+                        m.filling = false;
+                    }
+                }
+                cell.cv.notify_all();
+                r?;
+                // The chunks are marked below in the same critical
+                // section, so nothing can punch them again in between.
+                for &i in &missing {
+                    st.map.l1.set(i, true);
+                }
+                cell.set_holes(&st);
+            }
+            let count = st.map.count();
+            let changed =
+                !missing.is_empty() || touched.iter().any(|&i| i < count && !st.map.dirty.get(i));
+            for &i in &touched {
+                if i < count {
+                    st.map.dirty.set(i, true);
+                    st.mem[i as usize].writing += 1;
+                }
+            }
+            let mark = WriteMark {
+                tier: self,
+                cell: Arc::clone(cell),
+                touched: touched.into_iter().filter(|&i| i < count).collect(),
+                done: false,
+            };
+            if changed {
+                // A crash after the data write must not leave a clean chunk
+                // whose L1 copy differs from L2.
+                if let Err(e) = self.meta.write_chunks(cell.id, &st.map, None) {
+                    drop(st);
+                    drop(mark);
+                    return Err(e);
+                }
+            }
+            return Ok(mark);
+        }
+    }
+
+    /// Copies chunks that are not in L1 from L2 into the L1 file. The
+    /// caller marked them `filling`. Takes the space check of a write
+    /// into account: the caller waited for the space before.
+    fn refill(&self, cell: &ChunkCell, l1: &dyn BlobFile, chunks: &[u64]) -> Result<()> {
+        let l2 = self.l2.as_ref().ok_or(Error::NotFound)?;
+        let src = l2.open(cell.id, false)?;
+        let ranges: Vec<(u64, u64)> = {
+            let st = cell.lock();
+            chunks.iter().map(|&i| st.map.chunk_range(i)).collect()
+        };
+        let mut buf = Vec::new();
+        for (a, b) in ranges {
+            let mut off = a;
+            while off < b {
+                let n = (b - off).min(COPY_BUF as u64) as usize;
+                buf.resize(n, 0);
+                read_full(&*src, &mut buf, off)?;
+                l1.write_at(&buf, off)?;
+                off += n as u64;
+            }
+        }
+        debug!(
+            "tier: brought {} chunks of blob {} back into L1",
+            chunks.len(),
+            cell.id
+        );
+        Ok(())
+    }
+
+    /// Brings every chunk of a partly evicted blob back into L1 (for
+    /// `ensure_l1`). The chunks stay clean. `Error::NoSpace` if they do not
+    /// fit.
+    pub(crate) fn fill_l1(&self, cell: &Arc<ChunkCell>) -> Result<()> {
+        let id = cell.id;
+        let missing_bytes: u64 = {
+            let st = cell.lock();
+            (0..st.map.count())
+                .filter(|&i| !st.map.l1.get(i))
+                .map(|i| {
+                    let (a, b) = st.map.chunk_range(i);
+                    b - a
+                })
+                .sum()
+        };
+        {
+            let _serial = self.lock_reserving();
+            self.make_room(missing_bytes)?;
+        }
+        let l1: Arc<dyn BlobFile> = Arc::from(self.l1.open(id, true)?);
+        loop {
+            let mut st = cell.lock();
+            if st.mem.iter().any(|m| m.filling) {
+                drop(cell.cv.wait(st).unwrap_or_else(|e| e.into_inner()));
+                continue;
+            }
+            let missing: Vec<u64> = (0..st.map.count()).filter(|&i| !st.map.l1.get(i)).collect();
+            if missing.is_empty() {
+                return Ok(());
+            }
+            for &i in &missing {
+                st.mem[i as usize].filling = true;
+            }
+            drop(st);
+            let r = self.refill(cell, &*l1, &missing);
+            let mut st = cell.lock();
+            for &i in &missing {
+                if let Some(m) = st.mem.get_mut(i as usize) {
+                    m.filling = false;
+                }
+            }
+            cell.cv.notify_all();
+            r?;
+            for &i in &missing {
+                st.map.l1.set(i, true);
+            }
+            cell.set_holes(&st);
+            self.meta.write_chunks(id, &st.map, None)?;
+            self.fetch_gen.fetch_add(1, Ordering::SeqCst);
+            info!(
+                "tier: brought {} chunks of blob {id} back into L1",
+                missing.len()
+            );
+            return Ok(());
+        }
+    }
+
+    // -- chunk uploads -------------------------------------------------------
+
+    /// Uploads the dirty chunks of blob `id` into its L2 blob in place, one
+    /// claim per chunk. With `early`, only chunks not written for
+    /// `chunk_quiet` (all of them while a write waits for space). Returns
+    /// the number of chunks it made clean.
+    pub(crate) fn upload_chunks(&self, l2: &dyn BlobStore, id: BlobId, early: bool) -> Result<u64> {
+        let started = Instant::now();
+        let cell = self.chunk_cell(id)?;
+        self.refresh_cell(&cell)?;
+        let pressed = self.space_waiters.load(Ordering::SeqCst) > 0;
+        let quiet = if early && !pressed {
+            self.cfg.chunk_quiet
+        } else {
+            Duration::ZERO
+        };
+        let since_load = SystemTime::now()
+            .duration_since(cell.loaded_last_write)
+            .unwrap_or_default();
+        let now = Instant::now();
+        let todo: Vec<u64> = {
+            let st = cell.lock();
+            let mut v: Vec<(Instant, u64)> = (0..st.map.count())
+                .filter(|&i| st.map.dirty.get(i) && st.map.l1.get(i))
+                .filter_map(|i| {
+                    let m = st.mem[i as usize];
+                    let age = match m.last_write {
+                        Some(t) => now.duration_since(t),
+                        None => since_load,
+                    };
+                    (age >= quiet && m.writing == 0).then(|| (m.last_write.unwrap_or(now), i))
+                })
+                .collect();
+            // Oldest write first, so a waiting writer gets space soonest.
+            v.sort();
+            v.into_iter().map(|(_, i)| i).collect()
+        };
+        if todo.is_empty() {
+            return Ok(0);
+        }
+        if let Some(m) = &self.metrics {
+            m.relabel(id, || self.rule_of(m, id));
+        }
+        let mut l1: Option<Arc<dyn BlobFile>> = None;
+        let mut l2f: Option<Box<dyn BlobFile>> = None;
+        let mut cleaned = 0u64;
+        for k in todo {
+            if self.stopping() {
+                break;
+            }
+            let Some(claim) = self.try_claim(id) else {
+                debug!("tier: chunk upload of {id} stopped, the blob is busy");
+                break;
+            };
+            // Deleted between two chunks: nothing to upload any more.
+            self.meta.blob(id)?;
+            let r = self.upload_chunk(&claim, &cell, &mut l1, &mut l2f, l2, k);
+            drop(claim);
+            match r {
+                Ok(ChunkUpload::Clean(bytes)) => {
+                    cleaned += 1;
+                    self.upload_failing
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(m) = &self.metrics {
+                        m.chunk_uploaded(id, bytes, early);
+                    }
+                    // Uploaded chunks may be punched now.
+                    if self.space_waiters.load(Ordering::SeqCst) > 0 {
+                        self.kick();
+                    }
+                }
+                Ok(ChunkUpload::Skipped) => {}
+                Err(e) => {
+                    if !matches!(e, Error::NotFound) && !self.stopping() {
+                        self.upload_failing
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if cleaned > 0 {
+            let dirty = cell.lock().map.is_dirty();
+            if !dirty && !early {
+                if let Some(m) = &self.metrics {
+                    m.upload(id, 0, started.elapsed(), false);
+                }
+            }
+            debug!("tier: uploaded {cleaned} chunks of blob {id}");
+        }
+        Ok(cleaned)
+    }
+
+    /// Uploads chunk `k` under the blob's claim. See the crate docs
+    /// ("Uploads of single chunks").
+    fn upload_chunk(
+        &self,
+        claim: &Claim<'_>,
+        cell: &ChunkCell,
+        l1: &mut Option<Arc<dyn BlobFile>>,
+        l2f: &mut Option<Box<dyn BlobFile>>,
+        l2: &dyn BlobStore,
+        k: u64,
+    ) -> Result<ChunkUpload> {
+        let id = cell.id;
+        let (gen, size, fresh, (a, b)) = {
+            let st = cell.lock();
+            if k >= st.map.count() || !st.map.dirty.get(k) || !st.map.l1.get(k) {
+                return Ok(ChunkUpload::Skipped);
+            }
+            (
+                st.mem[k as usize].gen,
+                st.map.size,
+                !st.map.l2.any(),
+                st.map.chunk_range(k),
+            )
+        };
+        claim.check()?;
+        let src = match l1 {
+            Some(f) => Arc::clone(f),
+            None => {
+                let f: Arc<dyn BlobFile> = match self.l1.open(id, false) {
+                    Err(Error::NotFound) if size == 0 => {
+                        self.create_empty_l1(id)?;
+                        Arc::from(self.l1.open(id, false)?)
+                    }
+                    r => Arc::from(r?),
+                };
+                *l1 = Some(Arc::clone(&f));
+                f
+            }
+        };
+        let mut buf = vec![0u8; (b - a) as usize];
+        let mut got = 0;
+        while got < buf.len() {
+            let n = src.read_at(&mut buf[got..], a + got as u64)?;
+            if n == 0 {
+                // L1 is shorter than the metadata says (a write in
+                // progress): the rest reads as zeros, and the write keeps
+                // the chunk dirty.
+                break;
+            }
+            got += n;
+        }
+        claim.check()?;
+        if l2f.is_none() {
+            if fresh {
+                // No chunk in L2 yet: start a new L2 blob. An old one, if
+                // any, holds nothing the metadata refers to.
+                let f = l2.create(id)?;
+                let r = f.sync();
+                drop(f);
+                if let Err(e) = r.and_then(|()| l2.commit(id)) {
+                    if let Err(e2) = l2.abort(id) {
+                        warn!("tier: abort of L2 temp blob {id} failed: {e2}");
+                    }
+                    return Err(e);
+                }
+            }
+            *l2f = Some(l2.open(id, true)?);
+        }
+        let dst = l2f.as_ref().ok_or(Error::NotFound)?;
+        // The length first: growing the L2 blob rewrites the encrypted
+        // tail at its old length, which lies in a chunk that is dirty (see
+        // the crate docs). The chunk write then never grows it.
+        if dst.len()? != size {
+            dst.set_len(size)?;
+        }
+        let mut off = 0usize;
+        while off < buf.len() {
+            claim.check()?;
+            let n = (buf.len() - off).min(COPY_BUF);
+            dst.write_at(&buf[off..off + n], a + off as u64)?;
+            off += n;
+        }
+        dst.sync()?;
+        let mut st = cell.lock();
+        let unchanged = k < st.map.count()
+            && st.mem[k as usize].gen == gen
+            && st.mem[k as usize].writing == 0
+            && st.map.dirty.get(k);
+        if !unchanged {
+            debug!("tier: chunk {k} of blob {id} was written during its upload, stays dirty");
+            if let Some(m) = &self.metrics {
+                m.upload(id, 0, Duration::ZERO, true);
+            }
+            return Ok(ChunkUpload::Skipped);
+        }
+        st.map.l2.set(k, true);
+        st.map.dirty.set(k, false);
+        let seq = self.upload_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        st.mem[k as usize].uploaded = seq;
+        if let Err(e) = self.meta.write_chunks(id, &st.map, None) {
+            // Unknown whether it was written: dirty again in memory, so
+            // nothing punches the chunk on this run. L2 has the data, so
+            // a clean chunk in the metadata is right either way.
+            st.map.dirty.set(k, true);
+            return Err(e);
+        }
+        Ok(ChunkUpload::Clean(b - a))
+    }
+
+    // -- second eviction stage -------------------------------------------------
+
+    /// Punches uploaded clean chunks out of L1 until the effective free
+    /// space (minus `extra`) reaches `target`: blobs by their last access,
+    /// oldest first, and within a blob the oldest upload first. Returns the
+    /// number of chunks punched.
+    pub(crate) fn punch_pass(&self, target: u64, extra: u64) -> Result<u64> {
+        if self.punch_unsupported.load(Ordering::SeqCst) {
+            return Ok(0);
+        }
+        let target = i128::from(target);
+        let mut free = self.free_after(extra)?;
+        if free >= target {
+            return Ok(0);
+        }
+        let mut punched = 0u64;
+        for (c, _) in self.meta.punch_candidates(crate::EVICT_BATCH)? {
+            if free >= target || self.stopping() {
+                break;
+            }
+            let Some(claim) = self.try_claim(c.id) else {
+                continue;
+            };
+            match self.punch_blob(&claim, target, extra, &mut free) {
+                Ok(n) => punched += n,
+                Err(e) => warn!("tier: punching chunks of {} failed: {e}", c.id),
+            }
+        }
+        if punched > 0 {
+            info!("tier: punched {punched} uploaded chunks out of L1");
+            self.space_freed();
+        }
+        Ok(punched)
+    }
+
+    fn punch_blob(
+        &self,
+        claim: &Claim<'_>,
+        target: i128,
+        extra: u64,
+        free: &mut i128,
+    ) -> Result<u64> {
+        let id = claim.id;
+        let cell = self.chunk_cell(id)?;
+        self.refresh_cell(&cell)?;
+        // Readers in the middle of a read keep the blob for this pass.
+        let Ok(_excl) = cell.punch.try_write() else {
+            debug!("tier: chunks of {id} not punched, reads in progress");
+            return Ok(0);
+        };
+        let order: Vec<u64> = {
+            let st = cell.lock();
+            let mut v: Vec<(u64, u64)> = (0..st.map.count())
+                .filter(|&i| st.map.punchable(i))
+                .map(|i| (st.mem[i as usize].uploaded, i))
+                .collect();
+            v.sort();
+            v.into_iter().map(|(_, i)| i).collect()
+        };
+        if order.is_empty() {
+            return Ok(0);
+        }
+        let file = self.l1.open(id, true)?;
+        if let Some(m) = &self.metrics {
+            m.relabel(id, || self.rule_of(m, id));
+        }
+        let mut n = 0u64;
+        let mut freed: Vec<(u64, u64)> = Vec::new();
+        for k in order {
+            if *free >= target || self.stopping() {
+                break;
+            }
+            claim.check()?;
+            let mut st = cell.lock();
+            let m = st.mem[k as usize];
+            if !st.map.punchable(k) || m.writing > 0 || m.filling {
+                continue;
+            }
+            // Out of L1 in the metadata first: after a crash between the
+            // two steps the chunk is read from L2, which has it.
+            st.map.l1.set(k, false);
+            if let Err(e) = self.meta.write_chunks(id, &st.map, None) {
+                st.map.l1.set(k, true);
+                return Err(e);
+            }
+            cell.set_holes(&st);
+            let (a, b) = st.map.chunk_range(k);
+            if let Err(e) = file.punch_hole(a, b - a) {
+                if matches!(e, Error::Unsupported) {
+                    // Nothing was punched: the chunk is still in L1, and
+                    // no other chunk of this L1 can be punched either.
+                    st.map.l1.set(k, true);
+                    if self.meta.write_chunks(id, &st.map, None).is_err() {
+                        st.map.l1.set(k, false);
+                    }
+                    cell.set_holes(&st);
+                    warn!("tier: L1 cannot punch holes, the second eviction stage is off");
+                    self.punch_unsupported.store(true, Ordering::SeqCst);
+                    break;
+                }
+                // The chunk stays out of L1 (L2 has it); its space is lost
+                // until the blob leaves L1.
+                warn!("tier: punching chunk {k} of {id} failed: {e}");
+                continue;
+            }
+            drop(st);
+            freed.push((a, b));
+            n += 1;
+            if let Some(m) = &self.metrics {
+                m.chunk_punched(id);
+            }
+            *free = self.free_after(extra)?;
+        }
+        self.shrink_reservation(id, &freed);
+        Ok(n)
+    }
+
+    /// Takes the punched ranges out of the blob's reservation: their bytes
+    /// were allocated and counted as such, and the reservation must not
+    /// claim them again now that they are free.
+    fn shrink_reservation(&self, id: BlobId, freed: &[(u64, u64)]) {
+        if freed.is_empty() {
+            return;
+        }
+        for _ in 0..4 {
+            let cur = match self.meta.reservation(id) {
+                Ok(n) => n,
+                Err(_) => return,
+            };
+            if cur == 0 {
+                return;
+            }
+            let overlap: u64 = freed
+                .iter()
+                .map(|&(a, b)| b.min(cur).saturating_sub(a))
+                .sum();
+            if overlap == 0 {
+                return;
+            }
+            match self.meta.set_reservation_if(id, cur, cur - overlap) {
+                Ok(true) => {
+                    self.invalidate_outstanding();
+                    return;
+                }
+                Ok(false) => continue,
+                Err(e) => {
+                    warn!("tier: shrinking the reservation of {id} failed: {e}");
+                    return;
+                }
+            }
+        }
+    }
+
+    // -- backpressure ----------------------------------------------------------
+
+    /// Waits until L1 has room for a write of `need` bytes to blob `id`:
+    /// the effective free space (free minus outstanding reservations) must
+    /// hold it. A write inside the blob's reservation (`reserved_end`)
+    /// needs no check. Wakes the evictor and the uploader when free space
+    /// is below `min_free`. Fails after `write_wait_timeout` with
+    /// `Error::NoSpace`, or with an I/O error if chunk uploads to L2 are
+    /// failing.
+    pub(crate) fn wait_for_write_space(&self, id: BlobId, need: u64, end: u64) -> Result<()> {
+        if self.l2.is_none() {
+            return Ok(());
+        }
+        let free = self.effective_free(0)?;
+        if free < self.cfg.min_free.saturating_add(need) {
+            self.kick();
+        }
+        if free >= need {
+            return Ok(());
+        }
+        if end <= self.reservation_of(id).unwrap_or(0) {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let deadline = started + self.cfg.write_wait_timeout;
+        self.space_waiters.fetch_add(1, Ordering::SeqCst);
+        self.space_needed.fetch_add(need, Ordering::SeqCst);
+        let _waiting = Waiting(self, need);
+        info!("tier: write of {need} bytes to blob {id} waits for L1 space");
+        loop {
+            self.kick();
+            if self.effective_free(0)? >= need {
+                self.report_wait(id, started.elapsed(), false);
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline || self.stopping() {
+                self.report_wait(id, started.elapsed(), true);
+                warn!(
+                    "tier: write of {need} bytes to blob {id} gave up after waiting {:?} for L1 space",
+                    started.elapsed()
+                );
+                if self.upload_failing.load(Ordering::SeqCst) {
+                    return Err(Error::Io(std::io::Error::from_raw_os_error(libc::EIO)));
+                }
+                return Err(Error::NoSpace);
+            }
+            let g = lock(&self.space_mx);
+            let wait = (deadline - now).min(SPACE_POLL);
+            drop(
+                self.space_cv
+                    .wait_timeout(g, wait)
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+        }
+    }
+
+    fn report_wait(&self, id: BlobId, waited: Duration, timed_out: bool) {
+        if let Some(m) = &self.metrics {
+            m.write_waited(self.rule_of(m, id), waited, timed_out);
+        }
+    }
+
+    /// Wakes the writers that wait for space.
+    pub(crate) fn space_freed(&self) {
+        let _g = lock(&self.space_mx);
+        self.space_cv.notify_all();
+    }
+
+    /// Wakes the evictor and the upload workers now, at most every
+    /// `KICK_INTERVAL`.
+    pub(crate) fn kick(&self) {
+        {
+            let mut last = lock(&self.last_kick);
+            if last.is_some_and(|t| t.elapsed() < KICK_INTERVAL) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let _g = lock(&self.sleep);
+        self.sleep_cv.notify_all();
+    }
+
+    /// A write recorded new dirty chunks: nothing to do unless writers
+    /// wait, which the upload workers then serve first.
+    pub(crate) fn chunk_written(&self) {
+        if self.space_waiters.load(Ordering::SeqCst) > 0 {
+            self.kick();
+        }
+    }
+
+    /// Dirty chunks per rule over the blobs that are uploaded, for the
+    /// `chunks_dirty` gauge.
+    pub(crate) fn dirty_chunks_by_rule(
+        &self,
+        m: &tierfs_metrics::Metrics,
+    ) -> Result<HashMap<tierfs_metrics::RuleLabel, u64>> {
+        let all = SystemTime::now() + Duration::from_secs(100 * 365 * 24 * 3600);
+        let mut ids: Vec<BlobId> = self
+            .meta
+            .upload_candidates(all, crate::GAUGE_DIRTY_LIMIT)?
+            .into_iter()
+            .map(|b| b.id)
+            .collect();
+        ids.extend(
+            self.meta
+                .early_upload_candidates(crate::GAUGE_DIRTY_LIMIT)?
+                .into_iter()
+                .map(|b| b.id),
+        );
+        ids.sort_unstable();
+        ids.dedup();
+        let mut out: HashMap<tierfs_metrics::RuleLabel, u64> = HashMap::new();
+        for id in ids.into_iter().take(DIRTY_GAUGE_BLOBS) {
+            let n = match self.meta.chunks(id) {
+                Ok(map) => map.dirty_chunks(),
+                Err(_) => continue,
+            };
+            *out.entry(self.rule_of(m, id)).or_default() += n;
+        }
+        Ok(out)
+    }
+}
+
+/// How often a waiting write checks the free space again.
+const SPACE_POLL: Duration = Duration::from_millis(50);
+/// Least time between two wake-ups of the background workers by writes.
+const KICK_INTERVAL: Duration = Duration::from_millis(20);
+/// Most blobs the `chunks_dirty` gauge looks at.
+const DIRTY_GAUGE_BLOBS: usize = 10_000;
+
+/// Counts a waiting writer in `space_waiters`, and its bytes in
+/// `space_needed`, until dropped.
+struct Waiting<'a>(&'a Tier, u64);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.space_waiters.fetch_sub(1, Ordering::SeqCst);
+        self.0.space_needed.fetch_sub(self.1, Ordering::SeqCst);
+    }
+}
