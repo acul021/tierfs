@@ -1481,6 +1481,15 @@ fn a_delete_without_a_durable_commit_is_retried_by_the_evictor() {
     assert!(lock(&e.tier.delete_retry).is_empty());
 }
 
+/// Waits until a delete has cancelled the claim of `id`.
+fn wait_cancelled(e: &Env, id: BlobId) {
+    wait_until("the claim is cancelled", || {
+        lock(&e.tier.busy)
+            .get(&id)
+            .is_some_and(|h| h.cancel.load(Ordering::SeqCst))
+    });
+}
+
 #[test]
 fn delete_cancels_upload_promptly() {
     let e = env();
@@ -1497,19 +1506,20 @@ fn delete_cancels_upload_promptly() {
     let orphan = e.meta.remove_inode(2);
     let tier = Arc::clone(&e.tier);
     let deleter = std::thread::spawn(move || tier.delete_blobs(&[orphan]));
-    std::thread::sleep(Duration::from_millis(50));
+    wait_cancelled(&e, A);
     assert!(
         !deleter.is_finished(),
         "delete waits for the upload to give up"
     );
 
-    let t0 = Instant::now();
+    let before = e.l1.read_bytes();
     resume.send(()).expect("resume");
     deleter.join().expect("join");
+    // The copy stops at its next piece, not after all 64 MiB.
+    let read = e.l1.read_bytes() - before;
     assert!(
-        t0.elapsed() < Duration::from_millis(1000),
-        "delete returned after {:?}",
-        t0.elapsed()
+        read <= 4 << 20,
+        "the upload read {read} bytes after the delete"
     );
     assert_eq!(uploader.join().expect("join"), 0);
     assert!(!e.l1.has(A));
@@ -1551,21 +1561,22 @@ fn delete_cancels_fetch_promptly() {
     let orphan = e.meta.remove_inode(2);
     let tier = Arc::clone(&e.tier);
     let deleter = std::thread::spawn(move || tier.delete_blobs(&[orphan]));
-    std::thread::sleep(Duration::from_millis(50));
+    wait_cancelled(&e, A);
     assert!(
         !deleter.is_finished(),
         "delete waits for the fetch to give up"
     );
 
-    let t0 = Instant::now();
+    let before = e.l2.read_bytes();
     resume.send(()).expect("resume");
     let fetched = fetcher.join().expect("join");
     assert!(matches!(fetched, Err(Error::NotFound)), "{fetched:?}");
     deleter.join().expect("join");
+    // The copy stops at its next piece, not after all 64 MiB.
+    let read = e.l2.read_bytes() - before;
     assert!(
-        t0.elapsed() < Duration::from_millis(1000),
-        "fetch and delete returned after {:?}",
-        t0.elapsed()
+        read <= 4 << 20,
+        "the fetch read {read} bytes after the delete"
     );
     assert!(!e.l1.has(A), "no L1 leak");
     assert!(lock(&e.l1.s.tmp).is_empty(), "L1 temp blob aborted");
@@ -2778,9 +2789,10 @@ fn layer_spaces_do_not_wait_for_a_hanging_l2() {
     // L2 hangs: statfs answers at once and reports L1 alone.
     let tier = e.tier.clone();
     let (vtx, vrx) = mpsc::channel();
+    // Without the fix the call hangs until L2 answers: any bound tells.
     within(
         "layer_spaces",
-        Duration::from_millis(500),
+        Duration::from_secs(10),
         Box::new(move || vtx.send(tier.layer_spaces().expect("spaces")).unwrap()),
     );
     let v = vrx.recv().unwrap();

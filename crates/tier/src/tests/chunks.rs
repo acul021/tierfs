@@ -540,6 +540,11 @@ fn a_waiting_write_fails_with_eio_when_uploads_fail() {
     let (e, _m) = pressed_env(3 * C + C / 2, Duration::from_millis(300));
     let w = early_file(&e, &pattern(3 * CU, 21));
     e.l2.s.fail_writes.store(true, Ordering::SeqCst);
+    // An upload fails before the write waits, so the outcome does not
+    // depend on whether a worker gets to fail one within the timeout.
+    let l2 = e.tier.l2.clone().expect("l2");
+    assert!(e.tier.upload_chunks(&*l2, E, false).is_err());
+    assert!(e.tier.upload_failing.load(Ordering::SeqCst));
     e.tier.start().expect("start");
     let r = w.write_at(&pattern(CU, 22), 3 * C);
     e.tier.shutdown();
