@@ -14,6 +14,7 @@ use log::{debug, error, info, warn};
 use sha2::{Digest, Sha256};
 use tierfs_core::{
     BlobFile, BlobId, BlobStore, ChunkHash, ChunkMap, Error, Geometry, LayerUpdate, Result,
+    CHUNK_ALIGN,
 };
 
 use crate::{lock, read_full, Claim, Tier, COPY_BUF};
@@ -96,11 +97,13 @@ pub(crate) struct ChunkCell {
     /// and its read.
     pub(crate) punch: RwLock<()>,
     /// Reads that take chunks from L2 (a `MixedFile`, or the `L2File` of a
-    /// handle that reads the blob from L2) hold it shared; a chunk upload that
-    /// rewrites a chunk already in L2 in place, or changes the length of
-    /// the L2 blob, holds it exclusively while it writes, so no read sees a
-    /// mix of the old and the new bytes. Reads of L1 alone and uploads of
-    /// chunks new to L2 at an unchanged length do not take it.
+    /// handle that reads the blob from L2) hold it shared; a chunk upload
+    /// that changes L2 bytes a read may take holds it exclusively while it
+    /// changes them (not while it syncs), so no read sees a mix of the old
+    /// and the new bytes: when it rewrites a chunk with the `l2` bit in
+    /// place, or changes the length of the L2 blob and that rewrites the
+    /// encrypted tail inside such a chunk. Reads of L1 alone and other
+    /// uploads do not take it.
     pub(crate) rewrite: RwLock<()>,
     /// The blob's `last_write` when the cell was loaded, for chunks without
     /// a write since.
@@ -1196,6 +1199,28 @@ impl Tier {
         Ok(cleaned)
     }
 
+    /// The `rewrite` lock of `cell`, exclusively. Waits for the reads from
+    /// L2 in progress, without blocking: it gives up when the claim is
+    /// cancelled or the engine stops, so a slow read does not keep the
+    /// claim from a delete.
+    fn lock_rewrite<'c>(
+        &self,
+        claim: &Claim<'_>,
+        cell: &'c ChunkCell,
+    ) -> Result<std::sync::RwLockWriteGuard<'c, ()>> {
+        let mut delay = Duration::from_millis(1);
+        loop {
+            match cell.rewrite.try_write() {
+                Ok(g) => return Ok(g),
+                Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            claim.check()?;
+            std::thread::sleep(delay);
+            delay = (delay * 2).min(Duration::from_millis(50));
+        }
+    }
+
     /// Uploads chunk `k` under the blob's claim. See the crate docs
     /// ("Uploads of single chunks").
     ///
@@ -1285,14 +1310,27 @@ impl Tier {
         }
         let dst = l2.open(id, true)?;
         let old_len = dst.len()?;
-        // Readers may take this chunk from L2 (its `l2` bit is set), or
-        // the chunk that holds the old end, whose encrypted tail a length
-        // change rewrites: they must see the old bytes or the new ones,
-        // not a mix. Only one worker uploads the chunks of a blob, and
-        // whole-blob jobs need the claim, so neither the bit nor the
-        // length changes after the check.
-        let _rewrite = (!fresh && (in_l2 || old_len != size))
-            .then(|| cell.rewrite.write().unwrap_or_else(|e| e.into_inner()));
+        // Readers take from L2 only chunks with the `l2` bit. They must see
+        // the old bytes or the new ones of such a chunk, not a mix: this
+        // chunk if it has the bit, and the chunk that holds the shorter of
+        // the two lengths if it has the bit and a length change rewrites
+        // its encrypted tail (the 64 KiB piece that holds that end, unless
+        // the end is on a piece boundary). Only one worker uploads the
+        // chunks of a blob, and whole-blob jobs need the claim, so neither
+        // the bits nor the length change after the check.
+        let tail_read = {
+            let short = old_len.min(size);
+            old_len != size && short % CHUNK_ALIGN != 0 && {
+                let st = cell.lock();
+                let t = st.map.geometry.index(short - 1);
+                t < st.map.count() && st.map.l2.get(t)
+            }
+        };
+        let mut rewrite = if !fresh && (in_l2 || tail_read) {
+            Some(self.lock_rewrite(claim, cell)?)
+        } else {
+            None
+        };
         // The length first: growing the L2 blob rewrites the encrypted
         // tail at its old length, which lies in a chunk that is dirty (see
         // the crate docs). The chunk write then never grows it.
@@ -1318,8 +1356,9 @@ impl Tier {
             dst.write_at(&buf[off..off + n], a + off as u64)?;
             off += n;
         }
+        // The bytes are in place: readers may go on while they are synced.
+        drop(rewrite.take());
         dst.sync()?;
-        drop(_rewrite);
         let mut st = cell.lock();
         let unchanged = k < st.map.count()
             && st.mem[k as usize].gen == gen
