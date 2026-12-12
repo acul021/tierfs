@@ -511,6 +511,14 @@ fn touched_chunks(map: &ChunkMap, start: u64, end: u64, new_size: Option<u64>) -
     touched
 }
 
+/// What `fill_chunks` did, with the number of chunks it copied.
+enum Filled {
+    /// Every chunk the pick chose is in L1.
+    Done(usize),
+    /// Stopped for a length change of another thread (only with a claim).
+    Yielded(usize),
+}
+
 /// What one chunk upload did.
 enum ChunkUpload {
     /// The chunk is clean now.
@@ -965,15 +973,6 @@ impl Tier {
         Ok(())
     }
 
-    /// Brings every chunk of a partly evicted blob back into L1 (for
-    /// `ensure_l1`, and for an admitted read of the blob). The chunks stay
-    /// clean. `Error::NoSpace` if they do not fit.
-    ///
-    /// Holds the blob's claim while it copies, so no eviction deletes the
-    /// L1 file under it (a reader that started the fill keeps no writer
-    /// registered). Returns false, doing nothing, if no chunk of the blob
-    /// is in L1 any more once it has the claim (it was evicted whole): the
-    /// caller fetches the whole blob then.
     /// Brings the chunks that a write of `start..end` (with the length
     /// `new_size` after it, see `begin_write`) touches and that were punched
     /// out of L1 back from L2, before the write takes the inode's state
@@ -984,6 +983,9 @@ impl Tier {
     /// L1 at all (the write fetches it whole). If the evictor punches a
     /// chunk again before the write locks the state, `begin_write` brings it
     /// back once more, then under the lock.
+    ///
+    /// Holds no claim and no state lock, so it waits for a length change
+    /// of the blob before each chunk.
     pub(crate) fn prefill(
         &self,
         id: BlobId,
@@ -1010,7 +1012,9 @@ impl Tier {
             return Ok(());
         }
         let l1 = self.l1.open(id, true)?;
-        let n = self.fill_chunks(&cell, &*l1, pick)?;
+        let n = match self.fill_chunks(&cell, &*l1, None, pick)? {
+            Filled::Done(n) | Filled::Yielded(n) => n,
+        };
         self.count_refills(id, Refill::Write, n);
         Ok(())
     }
@@ -1020,13 +1024,21 @@ impl Tier {
     /// before the next. Between two chunks it lets go of the cell, so a
     /// length change waits for one chunk copy at most, and goes first.
     /// Waits while a chosen chunk is being brought back by another thread.
-    /// Copies each chunk at most once. Returns how many it copied.
+    /// Copies each chunk at most once.
+    ///
+    /// With `claim` (the caller holds the blob's claim), it never waits for
+    /// a length change: the thread that holds one may wait for the claim
+    /// (its write brings the blob into L1 first, `ensure_l1`). It returns
+    /// `Filled::Yielded` instead, and the caller lets go of the claim and
+    /// waits. Its wait for another thread's chunk copy gives up when the
+    /// claim is cancelled or the engine stops.
     fn fill_chunks(
         &self,
         cell: &ChunkCell,
         l1: &dyn BlobFile,
+        claim: Option<&Claim<'_>>,
         pick: impl Fn(&ChunkState) -> Vec<u64>,
-    ) -> Result<usize> {
+    ) -> Result<Filled> {
         let me = std::thread::current().id();
         let mut done: BTreeSet<u64> = BTreeSet::new();
         loop {
@@ -1035,6 +1047,9 @@ impl Tier {
             // `ChunkState::resizing`. A thread's own hold does not count:
             // its length change comes after this fill.
             if st.resize_owner != Some(me) && (st.resizing || st.resize_waiting > 0) {
+                if claim.is_some() {
+                    return Ok(Filled::Yielded(done.len()));
+                }
                 drop(cell.cv.wait(st).unwrap_or_else(|e| e.into_inner()));
                 continue;
             }
@@ -1043,14 +1058,23 @@ impl Tier {
                 .filter(|i| !done.contains(i))
                 .collect();
             if missing.is_empty() {
-                return Ok(done.len());
+                return Ok(Filled::Done(done.len()));
             }
             let free = missing
                 .iter()
                 .copied()
                 .find(|&i| !st.mem.get(i as usize).is_some_and(|m| m.filling));
             let Some(i) = free else {
-                drop(cell.cv.wait(st).unwrap_or_else(|e| e.into_inner()));
+                // Another thread copies the chunk; it holds no claim and
+                // waits for nothing this thread holds.
+                drop(
+                    cell.cv
+                        .wait_timeout(st, crate::FETCH_WAIT)
+                        .unwrap_or_else(|e| e.into_inner()),
+                );
+                if let Some(c) = claim {
+                    c.check()?;
+                }
                 continue;
             };
             st.mem[i as usize].filling = true;
@@ -1071,27 +1095,55 @@ impl Tier {
         }
     }
 
+    /// Brings every chunk of a partly evicted blob back into L1 (for
+    /// `ensure_l1`, and for an admitted read of the blob). The chunks stay
+    /// clean. `Error::NoSpace` if they do not fit.
+    ///
+    /// Holds the blob's claim while it copies, so no eviction deletes the
+    /// L1 file under it (a reader that started the fill keeps no writer
+    /// registered). Returns false, doing nothing, if no chunk of the blob
+    /// is in L1 any more once it has the claim (it was evicted whole): the
+    /// caller fetches the whole blob then. If a length change of another
+    /// thread holds the cell or waits for it, it lets go of the claim,
+    /// waits for the length change without it, and starts over.
     pub(crate) fn fill_l1(&self, cell: &Arc<ChunkCell>) -> Result<bool> {
         let id = cell.id;
-        let _inflight = {
-            let _serial = self.lock_reserving();
-            let missing = cell.missing_bytes();
-            self.make_room(missing)?;
-            // Counted as in flight until the chunks are in L1, like the
-            // missing chunks of a fetch.
-            crate::CowInflight::new(self, missing)
-        };
-        let _claim = self.claim_wait(id);
-        self.refresh_cell(cell)?;
-        if !cell.lock().map.l1.any() {
-            return Ok(false);
-        }
-        let l1 = self.l1.open(id, true)?;
-        let n = self.fill_chunks(cell, &*l1, |st| {
+        let pick = |st: &ChunkState| -> Vec<u64> {
             (0..st.map.count())
                 .filter(|&i| !st.map.l1.get(i) && !st.map.dirty.get(i))
                 .collect()
-        })?;
+        };
+        let mut n = 0;
+        loop {
+            let filled = {
+                let _inflight = {
+                    let _serial = self.lock_reserving();
+                    let missing = cell.missing_bytes();
+                    self.make_room(missing)?;
+                    // Counted as in flight until the chunks are in L1, like
+                    // the missing chunks of a fetch.
+                    crate::CowInflight::new(self, missing)
+                };
+                let claim = self.claim_wait(id);
+                self.refresh_cell(cell)?;
+                if !cell.lock().map.l1.any() {
+                    return Ok(false);
+                }
+                let l1 = self.l1.open(id, true)?;
+                self.fill_chunks(cell, &*l1, Some(&claim), pick)?
+            };
+            match filled {
+                Filled::Done(k) => {
+                    n += k;
+                    break;
+                }
+                Filled::Yielded(k) => {
+                    n += k;
+                    // Without the claim: the length change may need it.
+                    cell.wait_resizes();
+                }
+            }
+        }
         self.count_refills(id, Refill::Fill, n);
         if n > 0 {
             self.fetch_gen.fetch_add(1, Ordering::SeqCst);

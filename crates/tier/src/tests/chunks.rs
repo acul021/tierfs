@@ -2090,3 +2090,92 @@ fn an_upload_waiting_for_a_read_from_l2_observes_a_cancelled_claim() {
     assert_eq!(uploader.join().unwrap().expect("upload pass"), 0);
     assert!(e.meta.map(E).dirty.get(0));
 }
+
+/// A fill under the blob's claim (the fetch worker's `fill_l1` of an
+/// admitted read) does not wait for a length change: the thread that holds
+/// the length change may need the claim itself to bring the blob into L1
+/// (`ensure_l1` of the truncating write).
+#[test]
+fn a_fill_under_the_claim_lets_a_length_change_take_the_claim() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 2);
+    punched_tiered_file(&e, &data);
+    let r = e.tier.open_ino(EINO, false).expect("open");
+    assert_eq!(read_range(&r, C, 10), data[CU..CU + 10]);
+    assert!(lock(&e.tier.fills).contains(&E));
+    let cell = e.tier.chunk_cell(E).expect("cell");
+    // The fetch worker runs the queued fill and copies its first chunk.
+    let (started, resume) = e.l2.arm_gate(E);
+    let worker = {
+        let tier = Arc::clone(&e.tier);
+        std::thread::spawn(move || tier.background_fetch(E))
+    };
+    started.recv().expect("first chunk of the fill");
+    assert!(e.tier.non_fetch_claim_held(E));
+    // A truncating thread waits for that chunk, holds the cell, then
+    // brings the blob into L1.
+    let (done_tx, done) = mpsc::channel();
+    let truncation = {
+        let tier = Arc::clone(&e.tier);
+        let cell = Arc::clone(&cell);
+        std::thread::spawn(move || {
+            let hold = cell.hold_resize();
+            let r = tier.ensure_l1(E);
+            drop(hold);
+            done_tx.send(()).ok();
+            r
+        })
+    };
+    await_resize_waiter(&e, E, &truncation);
+    resume.send(()).expect("resume");
+    let finished = done.recv_timeout(Duration::from_secs(10)).is_ok();
+    assert!(
+        finished,
+        "the length change and the fill wait for each other"
+    );
+    truncation.join().unwrap().expect("ensure_l1");
+    worker.join().unwrap().expect("fill");
+    assert!(e.meta.map(E).l1.all());
+    assert_eq!(e.l1.get(E).as_deref(), Some(&data[..]));
+}
+
+/// A fill under the blob's claim that waits for another thread's copy of a
+/// chunk gives up its wait once a delete cancels the claim.
+#[test]
+fn a_fill_waiting_for_another_copy_observes_a_cancelled_claim() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 3);
+    punched_tiered_file(&e, &data);
+    let w = Arc::new(e.tier.open_ino(EINO, true).expect("open"));
+    // A write into chunk 1 copies it back without a claim, and stalls.
+    let (started, resume) = e.l2.arm_gate(E);
+    let writer = {
+        let w = Arc::clone(&w);
+        std::thread::spawn(move || w.write_at(b"x", C + 5))
+    };
+    started.recv().expect("copy of chunk 1");
+    // The fill copies chunks 0 and 2 and waits for chunk 1.
+    let filler = {
+        let tier = Arc::clone(&e.tier);
+        std::thread::spawn(move || tier.ensure_l1(E))
+    };
+    let t0 = Instant::now();
+    while bits(&e.meta.map(E).l1) != vec![true, false, true, true] {
+        assert!(t0.elapsed() < Duration::from_secs(10), "no fill ran");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let (tx, done) = mpsc::channel();
+    let canceller = {
+        let tier = Arc::clone(&e.tier);
+        std::thread::spawn(move || {
+            drop(tier.claim_cancel(E));
+            tx.send(()).ok();
+        })
+    };
+    let cancelled = done.recv_timeout(Duration::from_secs(10)).is_ok();
+    resume.send(()).ok();
+    canceller.join().unwrap();
+    assert!(cancelled, "the fill kept its claim while it waited");
+    assert!(matches!(filler.join().unwrap(), Err(Error::NotFound)));
+    writer.join().unwrap().expect("write");
+}

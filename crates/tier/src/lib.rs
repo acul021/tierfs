@@ -285,12 +285,14 @@
 //! before it locks the state until it is recorded: it waits for the running
 //! fills, and new fills wait for it. Fills copy one chunk at a time and
 //! check for a waiting truncation before each, so the wait is one chunk
-//! copy at most. Nothing waits for a truncation under the state lock (its
-//! holder may wait for that lock): a write that needs a fill while one
-//! holds or waits, or a truncation that could not take its hold before the
-//! lock (its blob changed by a copy on write), drops the state lock, waits,
-//! and starts over (`Begin::Retry`). Otherwise a shrink under a fill would get stale
-//! bytes written past its new end, and a shrink and regrow would drop the
+//! copy at most. Nothing waits for a truncation under the state lock or
+//! under the blob's claim (its holder may wait for either): `fill_l1`,
+//! which copies under the claim, lets go of the claim before it waits for
+//! the truncation and then starts over. A write that needs a fill while
+//! one holds or waits, or a truncation that could not take its hold before
+//! the lock (its blob changed by a copy on write), drops the state lock,
+//! waits, and starts over (`Begin::Retry`). Otherwise a shrink under a
+//! fill would get stale bytes written past its new end, and a shrink and regrow would drop the
 //! fill's marks, so a write into the regrown chunk would be overwritten by
 //! the fill. Growth by a write needs no hold: it touches the chunk at the
 //! old end, so it waits for a fill of that chunk like any write.
