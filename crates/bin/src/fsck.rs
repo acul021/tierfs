@@ -13,7 +13,9 @@
 //! It opens the database read-only and changes nothing, so it is safe to
 //! run while the filesystem is mounted. Its results are only exact while it
 //! is not: uploads, fetches, evictions and deletions in progress show up as
-//! transient differences.
+//! transient differences. A copy listed as wasted space may be one that a
+//! fetch or upload in progress is about to mark, so the report says so on
+//! those lines, and warns at the top when the filesystem is mounted.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -36,7 +38,8 @@ pub struct Report {
     /// store does not (or there is no L2 store).
     pub l2_missing: Vec<BlobId>,
     /// Non-empty blobs with a chunk that the metadata places in neither
-    /// layer.
+    /// layer. A dirty chunk of a blob whose L1 file exists does not count:
+    /// the L1 file has it (`dirty_unmarked`).
     pub no_copy: Vec<BlobId>,
     /// Blobs with a dirty chunk that the metadata does not place in L1, and
     /// no L1 file: the only current copy of the chunk is gone. (While
@@ -87,8 +90,24 @@ impl Report {
             && self.corrupt.is_empty()
     }
 
-    /// Writes the report as text, one problem per line.
-    pub fn print(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+    /// Writes the report as text, one problem per line. `mounted`: a tierfs
+    /// instance serves the database right now (it holds the lock file).
+    pub fn print(&self, out: &mut impl std::io::Write, mounted: bool) -> std::io::Result<()> {
+        if mounted {
+            writeln!(
+                out,
+                "WARNING: the filesystem is mounted. Uploads, fetches, evictions and \
+                 deletes in progress show up as differences below. Delete nothing \
+                 based on this report; run fsck again after the unmount."
+            )?;
+        }
+        let wasted = if mounted {
+            "wasted space only if found again while unmounted; do not delete it now"
+        } else {
+            "wasted space; only valid while the filesystem is not mounted"
+        };
+        let l1_unmarked = format!("in L1 but not marked in L1 ({wasted})");
+        let l2_unmarked = format!("in L2 but not marked in L2 ({wasted})");
         writeln!(out, "{} blobs known to the metadata", self.known)?;
         let sections = [
             ("in L1 but unknown to the metadata", &self.l1_unknown),
@@ -105,14 +124,8 @@ impl Report {
                  (the next mount marks it; do not delete the L1 file)",
                 &self.dirty_unmarked,
             ),
-            (
-                "in L1 but not marked in L1 (wasted space)",
-                &self.l1_unmarked,
-            ),
-            (
-                "in L2 but not marked in L2 (wasted space)",
-                &self.l2_unmarked,
-            ),
+            (l1_unmarked.as_str(), &self.l1_unmarked),
+            (l2_unmarked.as_str(), &self.l2_unmarked),
             (
                 "in L1 but not marked in L1, and L2 lacks some chunk \
                  (the L1 file may hold the only copy; keep it)",
@@ -238,7 +251,10 @@ pub fn fsck(
         if l2_any && !in_l2.contains(id) {
             r.l2_missing.push(*id);
         }
-        if map.size > 0 && (0..map.count()).any(|i| !map.l1.get(i) && !map.l2.get(i)) {
+        let in_l1_file = |i: u64| map.dirty.get(i) && in_l1.contains(id);
+        if map.size > 0
+            && (0..map.count()).any(|i| !map.l1.get(i) && !map.l2.get(i) && !in_l1_file(i))
+        {
             r.no_copy.push(*id);
         }
         if (0..map.count()).any(|i| map.dirty.get(i) && !map.l1.get(i)) {
@@ -400,7 +416,7 @@ mod tests {
         assert_eq!(r.dirty_lost, vec![gone_id]);
         assert!(!r.is_clean());
         let mut out = Vec::new();
-        r.print(&mut out).unwrap();
+        r.print(&mut out, false).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains(&stray1.to_hex()));
     }
@@ -504,9 +520,70 @@ mod tests {
         assert!(r.l1_unmarked.is_empty(), "not wasted space");
         assert!(!r.is_clean());
         let mut out = Vec::new();
-        r.print(&mut out).unwrap();
+        r.print(&mut out, false).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("do not delete the L1 file"), "{text}");
+    }
+
+    #[test]
+    fn a_dirty_chunk_only_in_the_l1_file_is_not_in_neither_layer() {
+        let d1 = tempfile::tempdir().unwrap();
+        let d2 = tempfile::tempdir().unwrap();
+        let l1 = LocalDirStore::new(d1.path()).unwrap();
+        let l2 = LocalDirStore::new(d2.path()).unwrap();
+        let m = SqliteMeta::open_in_memory(Policy::Tiered).unwrap();
+        let chunk = tierfs_core::CHUNK_SIZE;
+        let f = file(&m, ROOT_INO, "f");
+        let id = m.blob_of(f).unwrap();
+        m.record_write(id, 2 * chunk, std::time::SystemTime::now())
+            .unwrap();
+        // Chunk 1 was never uploaded, is dirty and lost its l1 bit; the L1
+        // file has it.
+        let mut map = m.chunks(id).unwrap();
+        map.l2.set(0, true);
+        map.dirty.set(0, false);
+        map.l1.fill(false);
+        m.write_chunks(id, &map, None).unwrap();
+        put(&l1, id, b"newest");
+        put(&l2, id, b"older");
+        let r = fsck(&m, &l1, Some(&l2)).unwrap();
+        assert_eq!(r.dirty_unmarked, vec![id]);
+        assert!(r.no_copy.is_empty(), "{r:?}");
+        // Without the L1 file the chunk is gone.
+        l1.delete(id).unwrap();
+        let r = fsck(&m, &l1, Some(&l2)).unwrap();
+        assert_eq!(r.no_copy, vec![id]);
+        assert_eq!(r.dirty_lost, vec![id]);
+    }
+
+    #[test]
+    fn wasted_space_is_reported_as_valid_only_while_unmounted() {
+        let r = Report {
+            known: 2,
+            l1_unmarked: vec![BlobId(1)],
+            l2_unmarked: vec![BlobId(2)],
+            ..Report::default()
+        };
+        let text = |mounted: bool| {
+            let mut out = Vec::new();
+            r.print(&mut out, mounted).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let unmounted = text(false);
+        assert!(!unmounted.contains("WARNING"), "{unmounted}");
+        for l in unmounted.lines().filter(|l| l.contains("wasted space")) {
+            assert!(
+                l.contains("only valid while the filesystem is not mounted"),
+                "{l}"
+            );
+        }
+        assert_eq!(unmounted.matches("only valid while").count(), 2);
+        let mounted = text(true);
+        assert!(
+            mounted.starts_with("WARNING: the filesystem is mounted"),
+            "{mounted}"
+        );
+        assert_eq!(mounted.matches("do not delete it now").count(), 2);
     }
 
     #[test]
@@ -544,7 +621,7 @@ mod tests {
         assert_eq!(r.l2_unmarked_keep, vec![b_id]);
         assert!(r.l2_unmarked.is_empty(), "{r:?}");
         let mut out = Vec::new();
-        r.print(&mut out).unwrap();
+        r.print(&mut out, false).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("may hold the only copy"), "{text}");
         // With the other layer complete, the unmarked copies are wasted.
@@ -687,7 +764,7 @@ mod tests {
         assert!(r.l1_unknown.is_empty(), "a corrupt blob is still known");
         assert!(!r.is_clean());
         let mut out = Vec::new();
-        r.print(&mut out).unwrap();
+        r.print(&mut out, false).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("corrupt chunk state"), "{text}");
         assert!(text.contains(&bad.to_string()), "{text}");

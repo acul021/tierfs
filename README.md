@@ -189,7 +189,10 @@ and must be kept. It exits with 0
 if everything matches, 1 if it found problems, and 2 on errors (for example
 a missing database). It opens the database read-only and needs no key, so it
 is safe to run while the filesystem is mounted, but only exact while it is
-not: work in progress shows up as transient differences.
+not: work in progress shows up as transient differences. If a daemon holds
+`<db>.lock`, the report starts with a warning, and the wasted-space lists
+say not to delete anything; delete wasted copies only after a run on the
+unmounted filesystem.
 
 Logs go to stderr. `RUST_LOG` sets the level (`info` by default).
 

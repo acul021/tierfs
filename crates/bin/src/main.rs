@@ -19,7 +19,9 @@
 //!
 //! The daemon holds an exclusive `flock` on `<db>.lock` for its lifetime
 //! and refuses to start if another process holds it: one instance per
-//! database, L1 and L2. `fsck` only reads and does not take the lock.
+//! database, L1 and L2. `fsck` only reads and does not take the lock. It
+//! checks whether a daemon holds it, with a shared `flock` that it drops at
+//! once, and warns in its report if so.
 //!
 //! SIGINT, SIGTERM and SIGHUP unmount through fuser, which always detaches
 //! lazily (`umount2(MNT_DETACH)` as root, `fusermount3 -u -z` otherwise):
@@ -150,7 +152,8 @@ fn run_fsck(config: &Path) -> Result<bool> {
     // Read-only: fsck never changes the database, also while it is mounted.
     let meta = SqliteMeta::open_read_only(&cfg.db)?;
     let report = fsck::fsck(&meta, &l1, l2.as_ref().map(|s| s as &dyn BlobStore))?;
-    report.print(&mut std::io::stdout().lock())?;
+    let mounted = instance_running(&cfg.db)?;
+    report.print(&mut std::io::stdout().lock(), mounted)?;
     Ok(report.is_clean())
 }
 
@@ -365,6 +368,34 @@ fn lock_instance(db: &Path) -> Result<std::fs::File> {
         return Err(Error::Other(format!("locking {}: {e}", path.display())));
     }
     Ok(file)
+}
+
+/// True if a tierfs instance holds the lock file of the database `db`
+/// (`lock_instance`): the filesystem is mounted. Probes with a shared
+/// `flock` and drops it at once; creates nothing. A daemon that starts
+/// during the probe fails to take its lock and refuses to start.
+fn instance_running(db: &Path) -> Result<bool> {
+    use std::os::fd::AsRawFd;
+    let path = lock_path(db);
+    let file = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(Error::Other(format!(
+                "opening lock file {}: {e}",
+                path.display()
+            )))
+        }
+    };
+    // SAFETY: flock on a file descriptor we own; closing it drops the lock.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+        return Ok(false);
+    }
+    let e = std::io::Error::last_os_error();
+    if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+        return Ok(true);
+    }
+    Err(Error::Other(format!("probing {}: {e}", path.display())))
 }
 
 fn run_mount(config: &Path) -> Result<()> {
@@ -582,6 +613,20 @@ mod tests {
         drop(SqliteMeta::open(&db, tierfs_core::Policy::Tiered).unwrap());
         assert!(run_fsck(&cfg).unwrap());
         drop(first);
+        drop(lock_instance(&db).unwrap());
+    }
+
+    #[test]
+    fn fsck_sees_a_running_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.sqlite");
+        assert!(!instance_running(&db).unwrap());
+        assert!(!dir.path().join("meta.sqlite.lock").exists());
+        let held = lock_instance(&db).unwrap();
+        assert!(instance_running(&db).unwrap());
+        drop(held);
+        assert!(!instance_running(&db).unwrap());
+        // The probe leaves the lock free.
         drop(lock_instance(&db).unwrap());
     }
 
