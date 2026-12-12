@@ -68,10 +68,11 @@ print_restart_steps() {
      the newer binary, now $PREV:
        $PREV fsck --config <config>
      Only if its last line says \"safe now\": move the migrated database
-     aside (<db>, and <db>-wal and <db>-shm if they exist) and copy
-     <db>.v1.bak to <db>. Otherwise do not start the previous binary on
-     the migrated database: swap the newer one back in with a second
-     --rollback, or fix the problem forward. See Rollback in the README.
+     aside (<db>, and <db>-wal and <db>-shm if they exist) and copy the
+     backup that tierfs fsck names (<db>.v2.bak or <db>.v1.bak) to <db>.
+     Otherwise do not start the previous binary on the migrated database:
+     swap the newer one back in with a second --rollback, or fix the
+     problem forward. See Rollback in the README.
 "
     fi
     cat <<EOF
@@ -152,8 +153,9 @@ rollback() {
     cat <<EOF
 
 The metadata database was not touched. If the newer version migrated it,
-the previous binary refuses it, and restoring the copy <db>.v1.bak is only
-safe if nothing changed since the upgrade. Step 4 below checks that,
+the previous binary refuses it, and restoring the copy that tierfs fsck
+names (<db>.v2.bak after an upgrade from 0.2.x, <db>.v1.bak from older
+releases) is only safe if nothing changed since the upgrade. Step 4 below checks that,
 between the stop and the start.
 EOF
     print_restart_steps rollback
