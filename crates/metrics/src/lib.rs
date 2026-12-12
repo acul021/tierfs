@@ -1188,6 +1188,12 @@ impl Metrics {
         }
     }
 
+    /// The rule label of a tracked blob, as its entry has it (see
+    /// [`Metrics::relabel`]). `None` for an untracked blob.
+    pub fn tracked_rule(&self, id: BlobId) -> Option<RuleLabel> {
+        self.coverage.rule_of(id)
+    }
+
     /// Blob `id` was deleted: drop its coverage and eviction records.
     pub fn forget(&self, id: BlobId) {
         self.coverage.forget(id);

@@ -425,7 +425,8 @@ pub trait MetaStore: Send + Sync {
     /// whose uploaded chunks were punched counts), in L2, not dirty; least
     /// recently accessed first.
     fn eviction_candidates(&self, limit: usize) -> Result<Vec<BlobState>>;
-    /// Sum of sizes of blobs in L1.
+    /// Bytes of blobs in L1: the whole size of a blob in L1, the bytes of
+    /// the chunks still in L1 of a blob with punched chunks.
     fn l1_bytes(&self) -> Result<u64>;
 
     // -- chunks --
@@ -489,6 +490,26 @@ pub trait MetaStore: Send + Sync {
     fn touch_write(&self, id: BlobId, now: SystemTime) -> Result<()> {
         let map = self.chunks(id)?;
         self.write_chunks(id, &map, Some(now))
+    }
+    /// Dirty blobs that are uploaded (a tiered inode or one with the
+    /// `upload_early` option uses them), oldest write first, each with its
+    /// number of dirty chunks: for the `chunks_dirty` gauge. The default
+    /// reads the chunk bits of every upload candidate.
+    fn dirty_chunk_counts(&self, limit: usize) -> Result<Vec<(BlobId, u64)>> {
+        let all = SystemTime::now() + std::time::Duration::from_secs(100 * 365 * 24 * 3600);
+        let mut ids: Vec<BlobId> = self
+            .upload_candidates(all, limit)?
+            .into_iter()
+            .chain(self.early_upload_candidates(limit)?)
+            .map(|b| b.id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.truncate(limit);
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| Some((id, self.chunks(id).ok()?.dirty_chunks())))
+            .collect())
     }
     /// Dirty blobs that an inode with the `upload_early` option uses,
     /// oldest write first. Their chunks are uploaded while the blob is

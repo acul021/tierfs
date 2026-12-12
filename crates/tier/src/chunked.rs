@@ -1287,33 +1287,18 @@ impl Tier {
     }
 
     /// Dirty chunks per rule over the blobs that are uploaded, for the
-    /// `chunks_dirty` gauge.
+    /// `chunks_dirty` gauge: one metadata query. The rule of a blob is the
+    /// one its metrics entry has (set when it was written, fetched,
+    /// uploaded or evicted), so a move since then shows at its next
+    /// upload; only blobs without an entry cost a path lookup.
     pub(crate) fn dirty_chunks_by_rule(
         &self,
         m: &tierfs_metrics::Metrics,
     ) -> Result<HashMap<tierfs_metrics::RuleLabel, u64>> {
-        let all = SystemTime::now() + Duration::from_secs(100 * 365 * 24 * 3600);
-        let mut ids: Vec<BlobId> = self
-            .meta
-            .upload_candidates(all, crate::GAUGE_DIRTY_LIMIT)?
-            .into_iter()
-            .map(|b| b.id)
-            .collect();
-        ids.extend(
-            self.meta
-                .early_upload_candidates(crate::GAUGE_DIRTY_LIMIT)?
-                .into_iter()
-                .map(|b| b.id),
-        );
-        ids.sort_unstable();
-        ids.dedup();
         let mut out: HashMap<tierfs_metrics::RuleLabel, u64> = HashMap::new();
-        for id in ids.into_iter().take(DIRTY_GAUGE_BLOBS) {
-            let n = match self.meta.chunks(id) {
-                Ok(map) => map.dirty_chunks(),
-                Err(_) => continue,
-            };
-            *out.entry(self.rule_of(m, id)).or_default() += n;
+        for (id, n) in self.meta.dirty_chunk_counts(crate::GAUGE_DIRTY_LIMIT)? {
+            let rule = m.tracked_rule(id).unwrap_or_else(|| self.rule_of(m, id));
+            *out.entry(rule).or_default() += n;
         }
         Ok(out)
     }
@@ -1408,8 +1393,6 @@ impl Drop for Uploading<'_> {
 const SPACE_POLL: Duration = Duration::from_millis(50);
 /// Least time between two wake-ups of the background workers by writes.
 const KICK_INTERVAL: Duration = Duration::from_millis(20);
-/// Most blobs the `chunks_dirty` gauge looks at.
-const DIRTY_GAUGE_BLOBS: usize = 10_000;
 
 /// L1 space taken by a write in progress (`Tier::write_granted`), given
 /// back when dropped.

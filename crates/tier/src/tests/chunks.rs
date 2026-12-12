@@ -1157,3 +1157,20 @@ fn a_write_brings_punched_chunks_back_without_the_state_lock() {
     want[CU + 1] = b'x';
     assert_eq!(read_range(&r, 0, want.len()), want);
 }
+
+#[test]
+fn the_gauges_count_dirty_chunks_and_only_the_l1_part_of_punched_blobs() {
+    let (e, m) = metrics_env_with(cfg(), 1 << 40);
+    let data = pattern(3 * CU + 1000, 8);
+    let w = early_file(&e, &data);
+    e.tier.update_gauges();
+    assert!(has_line(&m, "tierfs_chunks_dirty{rule=\"default\"} 4"));
+    e.tier.upload_pass().unwrap();
+    w.write_at(b"x", 5).unwrap();
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).unwrap(), 2);
+    e.tier.update_gauges();
+    assert!(has_line(&m, "tierfs_chunks_dirty{rule=\"default\"} 1"));
+    // Chunks 1 and 2 are punched: chunk 0 and the last chunk stay.
+    let used = format!("tierfs_l1_used_bytes {}", C + 1000);
+    assert!(has_line(&m, &used), "{used}");
+}

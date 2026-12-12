@@ -970,7 +970,11 @@ fn write_chunks_stores_bits_and_derives_flags() {
     let st = m.blob(id).unwrap();
     assert!(!st.in_l1 && !st.in_l2 && st.dirty);
     assert_eq!(st.last_write, t(5));
-    assert_eq!(m.l1_bytes().unwrap(), 3 * MB4 + 1, "partial blobs count");
+    assert_eq!(
+        m.l1_bytes().unwrap(),
+        2 * MB4 + 1,
+        "partial blobs count without their punched chunks"
+    );
 
     // All uploaded: clean and in L2, but not in L1.
     for i in 0..4 {
@@ -1384,4 +1388,33 @@ fn chunk_hashes_are_stored_with_the_bits_and_go_with_the_chunks() {
         .query_row("SELECT COUNT(*) FROM chunk_hashes", [], |r| r.get(0))
         .unwrap();
     assert_eq!(n, 0);
+}
+
+#[test]
+fn dirty_chunk_counts_of_uploaded_blobs() {
+    let m = meta();
+    let r = EarlyRules;
+    let inbox = mkdir(&m, ROOT_INO, "in");
+    let hold = mkdir(&m, ROOT_INO, "hold");
+    let a = mkfile(&m, inbox, "a", Policy::Pinned);
+    let h = mkfile(&m, hold, "h", Policy::Pinned);
+    let t1 = mkfile(&m, ROOT_INO, "t", Policy::Tiered);
+    m.retag(ROOT_INO, &r).unwrap();
+    let (aid, hid, tid) = (
+        m.blob_of(a).unwrap(),
+        m.blob_of(h).unwrap(),
+        m.blob_of(t1).unwrap(),
+    );
+    m.record_write(aid, 3 * MB4, t(1)).unwrap();
+    m.record_write(hid, 3 * MB4, t(2)).unwrap();
+    m.record_write(tid, 2 * MB4, t(3)).unwrap();
+    let mut map = m.chunks(aid).unwrap();
+    map.l2.set(0, true);
+    map.dirty.set(0, false);
+    m.write_chunks(aid, &map, None).unwrap();
+    // The pinned blob without the early option is never uploaded.
+    assert_eq!(m.dirty_chunk_counts(10).unwrap(), vec![(aid, 2), (tid, 2)]);
+    assert_eq!(m.dirty_chunk_counts(1).unwrap(), vec![(aid, 2)]);
+    uploaded(&m, tid);
+    assert_eq!(m.dirty_chunk_counts(10).unwrap(), vec![(aid, 2)]);
 }

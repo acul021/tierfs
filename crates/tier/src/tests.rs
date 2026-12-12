@@ -781,11 +781,14 @@ impl MetaStore for FakeMeta {
         Ok(v)
     }
     fn l1_bytes(&self) -> Result<u64> {
-        Ok(lock(&self.s)
-            .blobs
+        let s = lock(&self.s);
+        Ok(s.blobs
             .values()
-            .filter(|b| b.in_l1)
-            .map(|b| b.size)
+            .map(|b| match s.maps.get(&b.id) {
+                Some(m) => m.l1_bytes(),
+                None if b.in_l1 => b.size,
+                None => 0,
+            })
             .sum())
     }
     fn set_reservation(&self, id: BlobId, bytes: u64) -> Result<()> {

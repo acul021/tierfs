@@ -363,6 +363,18 @@ impl ChunkMap {
     pub fn dirty_chunks(&self) -> u64 {
         self.dirty.count_ones()
     }
+
+    /// Bytes of the chunks the L1 file holds: those with the `l1` bit, and
+    /// dirty ones (see the docs of the tier engine on the eviction window).
+    pub fn l1_bytes(&self) -> u64 {
+        (0..self.count())
+            .filter(|&i| self.l1.get(i) || self.dirty.get(i))
+            .map(|i| {
+                let (s, e) = self.chunk_range(i);
+                e - s
+            })
+            .sum()
+    }
 }
 
 #[cfg(test)]
@@ -479,6 +491,7 @@ mod tests {
         assert!(!m.punchable(2));
         assert_eq!(m.punchable_bytes(), M);
         assert_eq!(m.holes(), 1);
+        assert_eq!(m.l1_bytes(), 2 * M + 1);
         assert!(m.l1_partial());
     }
 }

@@ -18,8 +18,10 @@
 //!   the rows of chunks a shrink removed go with the shrink. A separate
 //!   table, so the frequent updates of the bits do not rewrite the digests.
 //!   The layer flags `in_l1`, `in_l2` and `dirty`, and the helper columns
-//!   `l1_part` (some but not all chunks in L1) and `punchable` (bytes of
-//!   chunks that may be punched out of L1), are derived from the bitmaps
+//!   `l1_part` (some but not all chunks in L1), `punchable` (bytes of
+//!   chunks that may be punched out of L1), `l1_size` (bytes of the chunks
+//!   in L1) and `dirty_chunks` (number of dirty chunks), are derived from
+//!   the bitmaps
 //!   whenever they change, so the queries stay plain column filters.
 //!
 //! Every change of the bits goes through one function (`store_map`) and
@@ -101,7 +103,9 @@ CREATE TABLE blobs (
     chunk_l2     BLOB NOT NULL DEFAULT x'',
     chunk_dirty  BLOB NOT NULL DEFAULT x'',
     l1_part      INTEGER NOT NULL DEFAULT 0,
-    punchable    INTEGER NOT NULL DEFAULT 0
+    punchable    INTEGER NOT NULL DEFAULT 0,
+    l1_size      INTEGER NOT NULL DEFAULT 0,
+    dirty_chunks INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 
 CREATE TABLE inodes (
@@ -144,7 +148,7 @@ const SCHEMA_V2_INDEXES: &str = "
 CREATE INDEX blobs_upload ON blobs(last_write) WHERE dirty = 1;
 CREATE INDEX blobs_evict ON blobs(last_access)
     WHERE (in_l1 = 1 OR l1_part = 1) AND in_l2 = 1 AND dirty = 0;
-CREATE INDEX blobs_l1 ON blobs(size) WHERE in_l1 = 1 OR l1_part = 1;
+CREATE INDEX blobs_l1 ON blobs(l1_size) WHERE in_l1 = 1 OR l1_part = 1;
 CREATE INDEX blobs_punch ON blobs(last_access) WHERE punchable > 0;
 CREATE INDEX inodes_early ON inodes(blob) WHERE early = 1;
 ";
@@ -159,6 +163,8 @@ ALTER TABLE blobs ADD COLUMN chunk_l2 BLOB NOT NULL DEFAULT x'';
 ALTER TABLE blobs ADD COLUMN chunk_dirty BLOB NOT NULL DEFAULT x'';
 ALTER TABLE blobs ADD COLUMN l1_part INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE blobs ADD COLUMN punchable INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE blobs ADD COLUMN l1_size INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE blobs ADD COLUMN dirty_chunks INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE inodes ADD COLUMN early INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE chunk_hashes (
     blob BLOB NOT NULL REFERENCES blobs(id) ON DELETE CASCADE,
@@ -573,7 +579,8 @@ fn store_map(c: &Connection, id: BlobId, map: &ChunkMap) -> R<usize> {
         .prepare_cached(
             "UPDATE blobs SET size = ?2, chunk_size = ?3, chunk_offset = ?4,
                 chunk_l1 = ?5, chunk_l2 = ?6, chunk_dirty = ?7,
-                in_l1 = ?8, in_l2 = ?9, dirty = ?10, l1_part = ?11, punchable = ?12
+                in_l1 = ?8, in_l2 = ?9, dirty = ?10, l1_part = ?11, punchable = ?12,
+                l1_size = ?13, dirty_chunks = ?14
              WHERE id = ?1",
         )?
         .execute(params![
@@ -589,6 +596,8 @@ fn store_map(c: &Connection, id: BlobId, map: &ChunkMap) -> R<usize> {
             map.is_dirty(),
             map.l1_partial(),
             size_i64(map.punchable_bytes())?,
+            size_i64(map.l1_bytes())?,
+            size_i64(map.dirty_chunks())?,
         ])?;
     // Digests of chunks that a shrink removed.
     c.prepare_cached("DELETE FROM chunk_hashes WHERE blob = ?1 AND idx >= ?2")?
@@ -1532,7 +1541,7 @@ impl MetaStore for SqliteMeta {
         self.read(|c| {
             let n: i64 = c
                 .prepare_cached(
-                    "SELECT COALESCE(SUM(size), 0) FROM blobs WHERE in_l1 = 1 OR l1_part = 1",
+                    "SELECT COALESCE(SUM(l1_size), 0) FROM blobs WHERE in_l1 = 1 OR l1_part = 1",
                 )?
                 .query_row([], |r| r.get(0))?;
             Ok(i64_u64(n))
@@ -1628,6 +1637,27 @@ impl MetaStore for SqliteMeta {
             c.prepare_cached("UPDATE inodes SET mtime = ?2, ctime = ?2 WHERE blob = ?1")?
                 .execute(params![&id_bytes(id)[..], now])?;
             Ok(())
+        })
+    }
+
+    fn dirty_chunk_counts(&self, limit: usize) -> Result<Vec<(BlobId, u64)>> {
+        self.read(|c| {
+            let rows = c
+                .prepare_cached(
+                    "SELECT b.id, b.dirty_chunks FROM blobs b
+                     WHERE b.dirty = 1
+                       AND EXISTS (SELECT 1 FROM inodes i
+                                   WHERE i.blob = b.id AND (i.policy = 1 OR i.early = 1))
+                     ORDER BY b.last_write, b.id LIMIT ?1",
+                )?
+                .query_map([limit_i64(limit)], |r| {
+                    Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, i64>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows
+                .into_iter()
+                .map(|(id, n)| (id_from(id), i64_u64(n)))
+                .collect())
         })
     }
 
