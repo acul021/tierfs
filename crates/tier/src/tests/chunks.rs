@@ -848,3 +848,99 @@ fn the_second_stage_checks_the_blob_again_before_it_punches() {
     assert_eq!(e.l1.punched(E), 0);
     drop(w);
 }
+
+/// A clean tiered `upload_early` file with its first three chunks punched
+/// and no open handle.
+fn punched_tiered_file(e: &Env, data: &[u8]) {
+    let w = tiered_early(e);
+    w.write_at(data, 0).unwrap();
+    e.tier.upload_pass().unwrap();
+    // Stage 1 skips the blob (open writer), stage 2 punches it.
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).unwrap(), 3);
+    drop(w);
+    let st = e.meta.state(E);
+    assert!(!st.dirty && st.in_l2 && !st.in_l1);
+}
+
+#[test]
+fn the_first_stage_evicts_a_partly_punched_clean_blob_whole() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 1);
+    punched_tiered_file(&e, &data);
+    assert_eq!(e.tier.evict_to(u64::MAX, u64::MAX, 0).unwrap(), 1);
+    assert!(!e.l1.has(E), "L1 still holds {:?}", e.l1.allocated(E));
+    assert!(!e.meta.map(E).l1.any());
+    // It reads back from L2.
+    let r = e.tier.open_ino(EINO, false).expect("open");
+    assert_eq!(read_range(&r, 0, data.len()), data);
+}
+
+#[test]
+fn an_admitted_read_of_a_partly_punched_blob_fills_only_the_missing_chunks() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 2);
+    punched_tiered_file(&e, &data);
+    let r = e.tier.open_ino(EINO, false).expect("open");
+    let before = e.l2.read_bytes();
+    // `admit_bytes` is 0: the first read from L2 admits the blob.
+    assert_eq!(read_range(&r, C, 10), data[CU..CU + 10]);
+    assert!(lock(&e.tier.fills).contains(&E));
+    e.tier.background_fetch(E).expect("fill");
+    let map = e.meta.map(E);
+    assert!(map.l1.all() && !map.dirty.any());
+    assert_eq!(e.l1.get(E).as_deref(), Some(&data[..]));
+    // The read and the three punched chunks crossed L2, the chunk that was
+    // in L1 did not.
+    assert_eq!(e.l2.read_bytes() - before, 10 + 3 * C);
+    // Reads come from L1 now.
+    let reads = e.l2.reads();
+    assert_eq!(read_range(&r, 0, data.len()), data);
+    assert_eq!(e.l2.reads(), reads);
+}
+
+#[test]
+fn a_read_of_a_partly_punched_blob_that_is_not_admitted_fills_nothing() {
+    let mut c = cfg();
+    c.admit_bytes = 1 << 40;
+    let e = env_with(c, true, 1 << 40);
+    let data = pattern(3 * CU + 1000, 3);
+    punched_tiered_file(&e, &data);
+    let r = e.tier.open_ino(EINO, false).expect("open");
+    assert_eq!(read_range(&r, 0, data.len()), data);
+    assert!(!lock(&e.tier.fills).contains(&E));
+    assert_eq!(bits(&e.meta.map(E).l1), vec![false, false, false, true]);
+}
+
+#[test]
+fn filling_punched_chunks_waits_for_the_claim_of_the_blob() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 4);
+    punched_tiered_file(&e, &data);
+    // An evictor holds the claim.
+    let claim = e.tier.try_claim(E).expect("claim");
+    let t = {
+        let tier = Arc::clone(&e.tier);
+        std::thread::spawn(move || tier.ensure_l1(E))
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!t.is_finished());
+    assert_eq!(bits(&e.meta.map(E).l1), vec![false, false, false, true]);
+    drop(claim);
+    t.join().expect("join").expect("ensure_l1");
+    assert!(e.meta.map(E).l1.all());
+    assert_eq!(e.l1.get(E).as_deref(), Some(&data[..]));
+}
+
+#[test]
+fn ensure_l1_fetches_a_blob_that_left_l1_whole_while_it_waited() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 5);
+    punched_tiered_file(&e, &data);
+    let cell = e.tier.partial_cell(E).expect("cell").expect("partial");
+    // Evicted whole between the check and the claim.
+    assert_eq!(e.tier.evict_to(u64::MAX, u64::MAX, 0).unwrap(), 1);
+    assert!(!e.tier.fill_l1(&cell).expect("fill"));
+    e.tier.ensure_l1(E).expect("ensure_l1");
+    assert!(e.meta.state(E).in_l1);
+    assert_eq!(e.l1.get(E).as_deref(), Some(&data[..]));
+}

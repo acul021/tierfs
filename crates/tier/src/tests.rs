@@ -741,7 +741,10 @@ impl MetaStore for FakeMeta {
         let mut v: Vec<_> = s
             .blobs
             .values()
-            .filter(|b| b.pinned_refs == 0 && b.in_l1 && b.in_l2 && !b.dirty)
+            .filter(|b| {
+                let l1 = b.in_l1 || s.maps.get(&b.id).is_some_and(|m| m.l1.any());
+                b.pinned_refs == 0 && l1 && b.in_l2 && !b.dirty
+            })
             .cloned()
             .collect();
         v.sort_by_key(|b| b.last_access);

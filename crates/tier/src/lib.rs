@@ -271,7 +271,11 @@
 //! directly; otherwise it splits the read by chunk and takes the chunks
 //! without `l1` from L2. A read holds the cell's `punch` lock shared, so a
 //! chunk cannot be punched between its choice and its read. Read-through
-//! data does not land in L1.
+//! data does not land in L1. Reads from L2 of such a blob go through the
+//! episode map like reads of a blob not in L1 (`admit_partial`), with the
+//! same size and space checks (the space of the missing chunks); an
+//! admission queues a fill of the missing chunks (`fill_l1`) for a fetch
+//! worker instead of a whole fetch, which would replace dirty chunks.
 //!
 //! Uploads of single chunks (`upload_chunks`). Files under an
 //! `upload_early` rule are uploaded chunk by chunk, each chunk once it was
@@ -309,7 +313,11 @@
 //! pinned inode without the option uses (`MetaStore::punch_allowed`, checked
 //! again under the claim before every chunk).
 //! `ensure_l1` of a blob with punched chunks brings them back in place
-//! instead of fetching the whole blob.
+//! instead of fetching the whole blob (`fill_l1`, under the blob's claim, so
+//! no eviction deletes the L1 file meanwhile; if the blob left L1 whole by
+//! then, it is fetched). The first stage takes blobs with punched chunks as
+//! well once they are clean (`in_l1 = 1 OR l1_part = 1` in the candidate
+//! query) and evicts them whole.
 //!
 //! Backpressure (`wait_for_write_space`). Before it locks anything, a write
 //! checks the effective free space (free minus outstanding reservations).
@@ -618,6 +626,9 @@ pub struct Tier {
     /// Blobs whose L1 delete failed after eviction cleared `in_l1`. The next
     /// eviction pass retries them.
     evict_retry: Mutex<HashSet<BlobId>>,
+    /// Blobs with punched chunks whose fill an admitted read queued (see
+    /// `admit_partial`). A fetch worker runs it.
+    fills: Mutex<HashSet<BlobId>>,
     /// Layer flag fixes that could not be written before shutdown (the undo
     /// of an optimistic flip). Applied before the blob is used again.
     repair: Mutex<HashMap<BlobId, LayerUpdate>>,
@@ -1140,6 +1151,16 @@ struct BusyEntry {
     starting: bool,
 }
 
+/// Why a read admits its blob, from `Tier::note_read`.
+struct Admitted {
+    reason: Reason,
+    /// Size of the blob.
+    size: u64,
+    rule: RuleLabel,
+    /// The time of the read in the episode map.
+    now: Instant,
+}
+
 /// What `Tier::admit_read` decided.
 enum Admit {
     /// The fetch to read through: admitted now, or started by another
@@ -1246,6 +1267,7 @@ impl Tier {
             fetch_cv: Condvar::new(),
             files: Mutex::new(HashMap::new()),
             evict_retry: Mutex::new(HashSet::new()),
+            fills: Mutex::new(HashSet::new()),
             repair: Mutex::new(HashMap::new()),
             fetch_gen: AtomicU64::new(0),
             episodes,
@@ -1520,9 +1542,12 @@ impl Tier {
             return Err(Error::NotFound);
         }
         // Some chunks punched out of L1: bring those back in place. A
-        // whole fetch would replace the L1 file and its dirty chunks.
+        // whole fetch would replace the L1 file and its dirty chunks. If
+        // the blob left L1 whole meanwhile, fetch it.
         if let Some(cell) = self.partial_cell(id)? {
-            return self.fill_l1(&cell);
+            if self.fill_l1(&cell)? {
+                return Ok(());
+            }
         }
         let mut retried = false;
         loop {
@@ -2563,23 +2588,14 @@ impl Tier {
     /// fetch of the whole blob if the read admits it and the space checks
     /// pass. See the crate docs on admission.
     fn admit_read(&self, id: BlobId, off: u64, len: u64) -> Admit {
-        let now = self.episode_now();
-        let first = lock(&self.episodes).note(id, now, off, len, None);
-        let note = match first {
-            Note::NeedInfo => match self.blob_info(id) {
-                Ok(info) => lock(&self.episodes).note(id, now, off, len, Some(info)),
-                Err(e) => {
-                    debug!("tier: blob state of {id} for admission: {e}");
-                    return Admit::No(None);
-                }
-            },
-            n => n,
-        };
-        let Note::Done { rule, size, admit } = note else {
-            return Admit::No(None);
-        };
-        let rule_out = self.metrics.as_ref().map(|_| rule);
-        let Some(reason) = admit else {
+        let (rule_out, admitted) = self.note_read(id, off, len);
+        let Some(Admitted {
+            reason,
+            size,
+            rule,
+            now,
+        }) = admitted
+        else {
             return Admit::No(rule_out);
         };
         let _serial = self.lock_reserving();
@@ -2642,6 +2658,96 @@ impl Tier {
                 Admit::No(rule_out)
             }
         }
+    }
+
+    /// Records a read of `len` bytes at `off` of blob `id` from L2 in the
+    /// episode map. Returns the rule label for the read metrics (`None`
+    /// without metrics) and, if the read admits the blob, why.
+    fn note_read(&self, id: BlobId, off: u64, len: u64) -> (Option<RuleLabel>, Option<Admitted>) {
+        let now = self.episode_now();
+        let first = lock(&self.episodes).note(id, now, off, len, None);
+        let note = match first {
+            Note::NeedInfo => match self.blob_info(id) {
+                Ok(info) => lock(&self.episodes).note(id, now, off, len, Some(info)),
+                Err(e) => {
+                    debug!("tier: blob state of {id} for admission: {e}");
+                    return (None, None);
+                }
+            },
+            n => n,
+        };
+        let Note::Done { rule, size, admit } = note else {
+            return (None, None);
+        };
+        let rule_out = self.metrics.as_ref().map(|_| rule);
+        let admitted = admit.map(|reason| Admitted {
+            reason,
+            size,
+            rule,
+            now,
+        });
+        (rule_out, admitted)
+    }
+
+    /// A read of a blob with chunks punched out of L1 took `len` bytes at
+    /// `off` from L2. It counts in the episode map like a read of a blob
+    /// that is not in L1 at all, and an admission queues a fill of the
+    /// missing chunks for a fetch worker (`fill_l1`), not a whole fetch:
+    /// the chunks in L1 may be dirty. The size check uses the blob's size,
+    /// the space check the bytes of the missing chunks.
+    pub(crate) fn admit_partial(&self, cell: &ChunkCell, off: u64, len: u64) {
+        let id = cell.id;
+        let (_, admitted) = self.note_read(id, off, len);
+        let Some(Admitted {
+            reason,
+            size,
+            rule,
+            now,
+        }) = admitted
+        else {
+            return;
+        };
+        let missing = cell.missing_bytes();
+        let _serial = self.lock_reserving();
+        let check = (|| {
+            if reason != Reason::Pinned && self.too_large_to_fetch(size)? {
+                return Ok(Some(Admission::DeniedSize));
+            }
+            match self.make_room(missing) {
+                Ok(()) => Ok(None),
+                Err(Error::NoSpace) => Ok(Some(Admission::DeniedSpace)),
+                Err(e) => Err(e),
+            }
+        })();
+        let denied = match check {
+            Ok(d) => d,
+            Err(e) => {
+                warn!("tier: space check for a fill of {id} failed: {e}");
+                lock(&self.episodes).denied(id, now);
+                return;
+            }
+        };
+        let decision = match (denied, reason) {
+            (Some(d), _) => d,
+            (None, Reason::Episodes) => Admission::Episodes,
+            (None, Reason::Bytes) => Admission::Bytes,
+            (None, Reason::Pinned) => Admission::Pinned,
+        };
+        if let Some(m) = &self.metrics {
+            m.fetch_admission(decision, rule);
+        }
+        if denied.is_some() {
+            debug!(
+                "tier: fill of blob {id} ({missing} bytes) denied: {}",
+                decision.as_str()
+            );
+            lock(&self.episodes).denied(id, now);
+            return;
+        }
+        debug!("tier: fill of blob {id} admitted: {}", decision.as_str());
+        lock(&self.episodes).admitted(id);
+        lock(&self.fills).insert(id);
+        self.queue_fetch(id);
     }
 
     /// Creates the fetch of the claimed blob: opens it in L2 and creates
@@ -2996,6 +3102,13 @@ impl Tier {
     /// being fetched anyway (readers queue it on every read).
     fn background_fetch(&self, id: BlobId) -> Result<()> {
         let Some(f) = self.current_fetch(id) else {
+            if lock(&self.fills).remove(&id) {
+                // An admitted read of a blob with punched chunks.
+                return match self.partial_cell(id)? {
+                    Some(cell) => self.fill_l1(&cell).map(|_| ()),
+                    None => Ok(()),
+                };
+            }
             debug!("tier: queued fetch of {id} has ended or never started");
             return Ok(());
         };
@@ -3439,7 +3552,10 @@ impl Tier {
             return Ok(false);
         }
         let st = self.meta.blob(id)?;
-        if !st.in_l1 || !st.in_l2 || st.dirty || st.is_pinned() {
+        // A blob with punched chunks (`in_l1` false, the rest in L1) goes
+        // whole as well.
+        let in_l1 = st.in_l1 || (!st.dirty && self.meta.chunks(id)?.l1.any());
+        if !in_l1 || !st.in_l2 || st.dirty || st.is_pinned() {
             return Ok(false);
         }
         let back = LayerUpdate {

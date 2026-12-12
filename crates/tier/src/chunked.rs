@@ -86,6 +86,19 @@ impl ChunkCell {
     fn set_holes(&self, st: &ChunkState) {
         self.holes.store(st.map.holes(), Ordering::SeqCst);
     }
+
+    /// Bytes of the chunks that are neither in L1 nor dirty: what bringing
+    /// the blob back into L1 copies.
+    pub(crate) fn missing_bytes(&self) -> u64 {
+        let st = self.lock();
+        (0..st.map.count())
+            .filter(|&i| !st.map.l1.get(i) && !st.map.dirty.get(i))
+            .map(|i| {
+                let (a, b) = st.map.chunk_range(i);
+                b - a
+            })
+            .sum()
+    }
 }
 
 /// An L1 file of a blob seen through its chunk state: reads take chunks
@@ -114,13 +127,14 @@ impl MixedFile {
     }
 
     /// The read with chunks from both layers. The caller holds `punch`.
-    fn read_mixed(&self, buf: &mut [u8], off: u64) -> Result<usize> {
+    /// Returns the bytes read and how many of them came from L2.
+    fn read_mixed(&self, buf: &mut [u8], off: u64) -> Result<(usize, u64)> {
         // Runs of (start, end, from L1), chosen under the chunk lock.
         let runs: Vec<(u64, u64, bool)> = {
             let st = self.cell.lock();
             let size = st.map.size;
             if off >= size || buf.is_empty() {
-                return Ok(0);
+                return Ok((0, 0));
             }
             let end = off.saturating_add(buf.len() as u64).min(size);
             let mut runs: Vec<(u64, u64, bool)> = Vec::new();
@@ -150,6 +164,7 @@ impl MixedFile {
             runs
         };
         let mut done = 0usize;
+        let mut from_l2 = 0u64;
         for (s, e, from_l1) in runs {
             let a = (s - off) as usize;
             let b = (e - off) as usize;
@@ -160,21 +175,35 @@ impl MixedFile {
             };
             let n = f.read_at(&mut buf[a..b], s)?;
             done = a + n;
+            if !from_l1 {
+                from_l2 += n as u64;
+            }
             if n < b - a {
                 break;
             }
         }
-        Ok(done)
+        Ok((done, from_l2))
     }
 }
 
 impl BlobFile for MixedFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
-        let _g = self.cell.punch.read().unwrap_or_else(|e| e.into_inner());
-        if self.cell.holes.load(Ordering::SeqCst) == 0 {
-            return self.l1.read_at(buf, offset);
+        let (n, from_l2) = {
+            let _g = self.cell.punch.read().unwrap_or_else(|e| e.into_inner());
+            if self.cell.holes.load(Ordering::SeqCst) == 0 {
+                return self.l1.read_at(buf, offset);
+            }
+            self.read_mixed(buf, offset)?
+        };
+        // Reads from L2 count toward the admission of the blob, like reads
+        // of a blob that is not in L1 at all. Without the `punch` lock: the
+        // admission may run an eviction pass.
+        if from_l2 > 0 {
+            if let Some(tier) = self.tier.upgrade() {
+                tier.admit_partial(&self.cell, offset, from_l2);
+            }
         }
-        self.read_mixed(buf, offset)
+        Ok(n)
     }
     fn write_at(&self, buf: &[u8], offset: u64) -> Result<()> {
         self.l1.write_at(buf, offset)
@@ -563,23 +592,28 @@ impl Tier {
     }
 
     /// Brings every chunk of a partly evicted blob back into L1 (for
-    /// `ensure_l1`). The chunks stay clean. `Error::NoSpace` if they do not
-    /// fit.
-    pub(crate) fn fill_l1(&self, cell: &Arc<ChunkCell>) -> Result<()> {
+    /// `ensure_l1`, and for an admitted read of the blob). The chunks stay
+    /// clean. `Error::NoSpace` if they do not fit.
+    ///
+    /// Holds the blob's claim while it copies, so no eviction deletes the
+    /// L1 file under it (a reader that started the fill keeps no writer
+    /// registered). Returns false, doing nothing, if no chunk of the blob
+    /// is in L1 any more once it has the claim (it was evicted whole): the
+    /// caller fetches the whole blob then.
+    pub(crate) fn fill_l1(&self, cell: &Arc<ChunkCell>) -> Result<bool> {
         let id = cell.id;
-        let missing_bytes: u64 = {
-            let st = cell.lock();
-            (0..st.map.count())
-                .filter(|&i| !st.map.l1.get(i) && !st.map.dirty.get(i))
-                .map(|i| {
-                    let (a, b) = st.map.chunk_range(i);
-                    b - a
-                })
-                .sum()
-        };
-        {
+        let _inflight = {
             let _serial = self.lock_reserving();
-            self.make_room(missing_bytes)?;
+            let missing = cell.missing_bytes();
+            self.make_room(missing)?;
+            // Counted as in flight until the chunks are in L1, like the
+            // missing chunks of a fetch.
+            crate::CowInflight::new(self, missing)
+        };
+        let _claim = self.claim_wait(id);
+        self.refresh_cell(cell)?;
+        if !cell.lock().map.l1.any() {
+            return Ok(false);
         }
         let l1: Arc<dyn BlobFile> = Arc::from(self.l1.open(id, true)?);
         loop {
@@ -592,7 +626,7 @@ impl Tier {
                 .filter(|&i| !st.map.l1.get(i) && !st.map.dirty.get(i))
                 .collect();
             if missing.is_empty() {
-                return Ok(());
+                return Ok(true);
             }
             for &i in &missing {
                 st.mem[i as usize].filling = true;
@@ -617,7 +651,7 @@ impl Tier {
                 "tier: brought {} chunks of blob {id} back into L1",
                 missing.len()
             );
-            return Ok(());
+            return Ok(true);
         }
     }
 

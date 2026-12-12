@@ -420,7 +420,9 @@ pub trait MetaStore: Send + Sync {
     /// refs > pinned_refs (at least one Tiered reference), dirty, in L1,
     /// last_write <= `quiet_since`; oldest write first.
     fn upload_candidates(&self, quiet_since: SystemTime, limit: usize) -> Result<Vec<BlobState>>;
-    /// pinned_refs == 0, in L1 and L2, not dirty; least recently accessed first.
+    /// pinned_refs == 0, with every chunk or some chunks in L1 (a blob
+    /// whose uploaded chunks were punched counts), in L2, not dirty; least
+    /// recently accessed first.
     fn eviction_candidates(&self, limit: usize) -> Result<Vec<BlobState>>;
     /// Sum of sizes of blobs in L1.
     fn l1_bytes(&self) -> Result<u64>;

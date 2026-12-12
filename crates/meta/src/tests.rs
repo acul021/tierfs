@@ -739,6 +739,31 @@ fn eviction_candidates_query() {
     )
     .unwrap();
     assert_eq!(ids(m.eviction_candidates(10).unwrap()), vec![pid, bid]);
+
+    // A blob with punched chunks and the rest in L1 is evicted whole.
+    m.record_write(aid, 2 * MB4 + 1, t(1)).unwrap();
+    uploaded(&m, aid);
+    let mut map = m.chunks(aid).unwrap();
+    map.l1.set(0, false);
+    m.write_chunks(aid, &map, None).unwrap();
+    assert!(!m.blob(aid).unwrap().in_l1);
+    assert_eq!(ids(m.eviction_candidates(10).unwrap()), vec![pid, aid, bid]);
+    // Not while a chunk is dirty.
+    map.dirty.set(2, true);
+    m.write_chunks(aid, &map, None).unwrap();
+    assert_eq!(ids(m.eviction_candidates(10).unwrap()), vec![pid, bid]);
+    // The query uses the partial index.
+    let c = m.conn().unwrap();
+    let plan: String = c
+        .query_row(
+            "EXPLAIN QUERY PLAN SELECT id FROM blobs b
+             WHERE (b.in_l1 = 1 OR b.l1_part = 1) AND b.in_l2 = 1 AND b.dirty = 0
+             ORDER BY b.last_access",
+            [],
+            |r| r.get(3),
+        )
+        .unwrap();
+    assert!(plan.contains("blobs_evict"), "{plan}");
 }
 
 #[test]
@@ -1200,6 +1225,18 @@ fn migrates_a_version_1_database() {
         vec![BlobId(100), BlobId(103)]
     );
     assert_eq!(ids(m.eviction_candidates(10).unwrap()), vec![BlobId(101)]);
+    {
+        // The eviction index of version 1 was replaced.
+        let c = m.conn().unwrap();
+        let sql: String = c
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'blobs_evict'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(sql.contains("l1_part"), "{sql}");
+    }
     // A tiered clean blob with three chunks has chunks 0 and 1 punchable,
     // but only files under an `upload_early` rule lose chunks.
     assert!(m.punch_candidates(10).unwrap().is_empty());

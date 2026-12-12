@@ -123,13 +123,14 @@ CREATE TABLE dentries (
 ) WITHOUT ROWID;
 CREATE INDEX dentries_ino ON dentries(ino);
 
-CREATE INDEX blobs_evict ON blobs(last_access) WHERE in_l1 = 1 AND in_l2 = 1 AND dirty = 0;
 CREATE INDEX blobs_reserved ON blobs(reserved) WHERE reserved > 0;
 ";
 
 /// Indexes of version 2 (also created by the migration from version 1).
 const SCHEMA_V2_INDEXES: &str = "
 CREATE INDEX blobs_upload ON blobs(last_write) WHERE dirty = 1;
+CREATE INDEX blobs_evict ON blobs(last_access)
+    WHERE (in_l1 = 1 OR l1_part = 1) AND in_l2 = 1 AND dirty = 0;
 CREATE INDEX blobs_l1 ON blobs(size) WHERE in_l1 = 1 OR l1_part = 1;
 CREATE INDEX blobs_punch ON blobs(last_access) WHERE punchable > 0;
 CREATE INDEX inodes_early ON inodes(blob) WHERE early = 1;
@@ -147,6 +148,7 @@ ALTER TABLE blobs ADD COLUMN l1_part INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE blobs ADD COLUMN punchable INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE inodes ADD COLUMN early INTEGER NOT NULL DEFAULT 0;
 DROP INDEX blobs_upload;
+DROP INDEX blobs_evict;
 DROP INDEX blobs_l1;
 ";
 
@@ -1480,7 +1482,7 @@ impl MetaStore for SqliteMeta {
             let rows = c
                 .prepare_cached(&format!(
                     "{BLOB_SELECT}
-                     WHERE b.in_l1 = 1 AND b.in_l2 = 1 AND b.dirty = 0
+                     WHERE (b.in_l1 = 1 OR b.l1_part = 1) AND b.in_l2 = 1 AND b.dirty = 0
                        AND NOT EXISTS (SELECT 1 FROM inodes i WHERE i.blob = b.id AND i.policy = 0)
                      ORDER BY b.last_access, b.id LIMIT ?1"
                 ))?

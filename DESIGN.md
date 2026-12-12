@@ -224,8 +224,11 @@ the header covers it.
 Reads. A read of a file whose chunks are all in L1 reads the L1 file. If
 some chunks were punched out of L1, the read is split by chunk: chunks in
 L1 come from the L1 file, the others from L2. Data read from L2 this way
-does not land in L1. Writes into a punched chunk copy it back from L2
-first.
+does not land in L1, but the reads count toward the admission of the file
+like reads of a file that is not in L1 at all (see "Reads, uploads and
+fetches"). An admitted file is not fetched whole: a fetch worker copies
+only its missing chunks back into the L1 file, since the chunks in L1 may
+be newer than L2. Writes into a punched chunk copy it back from L2 first.
 
 ## Eviction
 
@@ -272,6 +275,9 @@ pass. The punched bytes come off the blob's `fallocate` reservation, so they
 do not count as outstanding again. A fetch for a write or for a pinned
 inode (`ensure_l1`) of a blob with punched chunks copies those chunks back
 into the L1 file in place; a whole fetch would replace the dirty chunks.
+It holds the blob's claim while it copies. Once a punched blob is clean,
+it is a candidate of the first stage again, which evicts the rest of its
+L1 copy whole.
 
 ## Write backpressure
 
@@ -443,9 +449,10 @@ The draft has these known gaps, collected from the crate docs:
 - SMB servers may refuse to replace or delete a file that is still open
   somewhere. tierfs closes its L2 handles on a blob before it re-uploads or
   deletes it, but other clients of the same share can still cause errors.
-- A fetch brings a whole blob back into L1. The second eviction stage
-  keeps the last chunk of a blob in L1, so a blob that was punched keeps up
-  to 4 MiB in L1 until it is evicted whole or deleted.
+- The second eviction stage keeps the last chunk of a blob in L1. Once the
+  blob is clean and has no writer, the first stage evicts what is left of
+  it whole; until then up to 4 MiB of it, and chunks whose punch failed,
+  stay in L1.
 - Reads served partly from L2 by a blob with punched chunks count as L1
   reads in the metrics.
 - The pin thread brings every punched chunk of a pinned blob back into L1
