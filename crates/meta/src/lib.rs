@@ -774,6 +774,55 @@ fn migrate_v1(c: &Connection) -> R<()> {
     Ok(())
 }
 
+/// The path of the copy that `backup_v1` makes of the database at `db`.
+pub fn v1_backup_path(db: &Path) -> PathBuf {
+    let mut p = db.as_os_str().to_owned();
+    p.push(".v1.bak");
+    PathBuf::from(p)
+}
+
+/// Copies the version 1 database at `db` to `v1_backup_path(db)` before
+/// the migration, for a rollback to the previous binary. `VACUUM INTO`
+/// writes a consistent copy (with what the WAL holds) into a temporary
+/// file, which is synced and then renamed over an older copy; the
+/// directory is synced last. Any error stops the migration.
+fn backup_v1(c: &Connection, db: &Path) -> R<()> {
+    let bak = v1_backup_path(db);
+    let mut tmp = bak.clone().into_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let io = |what: &str, p: &Path, e: std::io::Error| {
+        Error::Other(format!(
+            "cannot back up the metadata database before its migration to schema \
+             version {SCHEMA_VERSION}: {what} {}: {e}",
+            p.display()
+        ))
+    };
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return fail(io("removing", &tmp, e)),
+        _ => {}
+    }
+    let Some(name) = tmp.to_str() else {
+        return fail(Error::Other(format!(
+            "cannot back up the metadata database to {}: the path is not UTF-8",
+            tmp.display()
+        )));
+    };
+    c.execute("VACUUM INTO ?1", [name])?;
+    std::fs::File::open(&tmp)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| io("syncing", &tmp, e))?;
+    std::fs::rename(&tmp, &bak).map_err(|e| io("renaming to", &bak, e))?;
+    let dir = match bak.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| io("syncing", dir, e))?;
+    Ok(())
+}
+
 /// Deletes the blob row if no inode references it any more, and records it
 /// as orphaned.
 fn drop_blob_if_unreferenced(c: &Connection, id: BlobId, rel: &mut Released) -> R<()> {
@@ -1005,9 +1054,7 @@ impl SqliteMeta {
             Some(p) if !p.is_empty() => PathBuf::from(p),
             _ => std::fs::canonicalize(path).map_err(Error::Io)?,
         };
-        let mut wal = db.into_os_string();
-        wal.push("-wal");
-        Self::init(conn, root_policy, Some(PathBuf::from(wal)))
+        Self::init(conn, root_policy, Some(db))
     }
 
     /// Opens an existing database read-only, for inspection (`tierfs
@@ -1062,8 +1109,14 @@ impl SqliteMeta {
         Self::init(conn, root_policy, None)
     }
 
-    fn init(mut conn: Connection, root_policy: Policy, wal: Option<PathBuf>) -> Result<Self> {
-        Self::setup(&mut conn, root_policy, wal.is_some())?;
+    /// `db` is the path of the database file, `None` for one in memory.
+    fn init(mut conn: Connection, root_policy: Policy, db: Option<PathBuf>) -> Result<Self> {
+        Self::setup(&mut conn, root_policy, db.as_deref())?;
+        let wal = db.map(|db| {
+            let mut wal = db.into_os_string();
+            wal.push("-wal");
+            PathBuf::from(wal)
+        });
         Ok(SqliteMeta {
             conn: Mutex::new(conn),
             access: Mutex::new(AccessLog {
@@ -1086,17 +1139,28 @@ impl SqliteMeta {
         })
     }
 
-    fn setup(conn: &mut Connection, root_policy: Policy, file_backed: bool) -> R<()> {
+    fn setup(conn: &mut Connection, root_policy: Policy, db: Option<&Path>) -> R<()> {
         conn.busy_timeout(Duration::from_secs(10))?;
         conn.set_prepared_statement_cache_capacity(64);
         // Returns the resulting mode as a row ("memory" for in-memory dbs).
         let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
-        if file_backed && !mode.eq_ignore_ascii_case("wal") {
+        if db.is_some() && !mode.eq_ignore_ascii_case("wal") {
             return fail(Error::Other(format!(
                 "could not switch the metadata database to WAL mode (got {mode:?})"
             )));
         }
         conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+
+        // The migration from version 1 is one-way: the previous binary
+        // refuses version 2. Keep a copy of the version 1 database first.
+        let mut backed_up = false;
+        if let Some(db) = db {
+            let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if version == 1 {
+                backup_v1(conn, db)?;
+                backed_up = true;
+            }
+        }
 
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -1120,6 +1184,13 @@ impl SqliteMeta {
             }
             1 | SCHEMA_VERSION => {
                 if version == 1 {
+                    if db.is_some() && !backed_up {
+                        return fail(Error::Other(
+                            "the metadata database changed to version 1 while it was opened; \
+                             open it again"
+                                .into(),
+                        ));
+                    }
                     migrate_v1(&tx)?;
                     tx.execute_batch(SCHEMA_V2_INDEXES)?;
                     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;

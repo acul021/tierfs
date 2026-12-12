@@ -516,6 +516,13 @@ do it in a maintenance window:
    tierfs.service` and `findmnt --source tierfs`.
 5. Start the applications again.
 
+A version that changes the schema of the metadata database migrates it on
+its first start, and the previous binary refuses the migrated database.
+The migration from schema version 1 (releases before chunk tracking) to
+version 2 first copies the database to `<db>.v1.bak` next to it (`<db>` is
+the `db` path of the config, after symbolic links), and does not start if
+the copy fails. The copy is consistent and includes what the WAL file held.
+
 #### Rollback
 
 ```sh
@@ -529,6 +536,17 @@ supports it. Elsewhere it uses a hard link and a rename, so the binary path
 always exists. A second `--rollback` restores the newer version. Like an
 install, it does not restart the mount. Restart it with the upgrade steps
 above.
+
+A rollback across a schema migration also needs the old database, since
+the previous binary does not start with the migrated one. The migration is
+one-way. With the service stopped, move the migrated database aside
+(`<db>`, and `<db>-wal` and `<db>-shm` if they exist) and copy
+`<db>.v1.bak` to `<db>`, then start the service. The metadata then goes
+back to its state at the upgrade: files created since then are gone (`tierfs
+fsck` lists their blobs as unknown), files deleted since then are listed
+again although their data may be gone, and files written since then may
+show their old size and layers. So roll back right after an upgrade that
+fails, before the mount is used, and run `tierfs fsck` afterwards.
 
 ## Known limitations
 

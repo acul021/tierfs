@@ -1221,6 +1221,24 @@ fn migrates_a_version_1_database() {
             .unwrap();
         assert_eq!(v, SCHEMA_VERSION);
     }
+    // The migration left a copy of the version 1 database behind.
+    {
+        let bak = v1_backup_path(&path);
+        assert_eq!(bak, dir.path().join("old.sqlite.v1.bak"));
+        let ro = SqliteMeta::open_read_only(&bak).unwrap();
+        assert_eq!(ro.version, 1);
+        assert_eq!(ro.blob(BlobId(101)).unwrap().size, 3 * MB4);
+        assert_eq!(ro.lookup(ROOT_INO, os("dirty")).unwrap().size, 2 * MB4 + 1);
+        let c = ro.conn().unwrap();
+        let has_chunks: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('blobs') WHERE name = 'chunk_l1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_chunks, 0, "the copy has the schema of version 1");
+    }
     for (i, (name, size, l1, l2, dirty)) in files.iter().enumerate() {
         let id = BlobId(100 + i as u128);
         let st = m.blob(id).unwrap();
@@ -1842,4 +1860,43 @@ fn every_size_change_of_a_blob_reaches_its_inodes() {
     uploaded(&m, id);
     assert_eq!(m.getattr(f).unwrap().size, 50);
     assert_eq!(m.getattr(g).unwrap().size, 50);
+}
+
+#[test]
+fn a_failed_backup_stops_the_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.sqlite");
+    {
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(SCHEMA_V1).unwrap();
+        c.execute(
+            "INSERT INTO inodes (ino, kind, perm, uid, gid, size, atime, mtime, ctime, policy)
+             VALUES (1, 1, 493, 0, 0, 0, 0, 0, 0, 1)",
+            [],
+        )
+        .unwrap();
+        c.execute_batch("PRAGMA user_version = 1").unwrap();
+    }
+    // A directory with an entry where the copy goes: the rename fails.
+    let bak = v1_backup_path(&path);
+    std::fs::create_dir(&bak).unwrap();
+    std::fs::write(bak.join("x"), b"x").unwrap();
+    let err = match SqliteMeta::open(&path, Policy::Tiered) {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("migrated without a backup"),
+    };
+    assert!(err.contains("back up"), "{err}");
+    let ro = SqliteMeta::open_read_only(&path).unwrap();
+    assert_eq!(ro.version, 1, "not migrated");
+    drop(ro);
+    // With the way clear, the next open backs up and migrates; an old
+    // temporary copy is replaced.
+    std::fs::remove_dir_all(&bak).unwrap();
+    let mut tmp = bak.clone().into_os_string();
+    tmp.push(".tmp");
+    std::fs::write(&tmp, b"stale").unwrap();
+    let m = SqliteMeta::open(&path, Policy::Tiered).unwrap();
+    assert_eq!(m.version, SCHEMA_VERSION);
+    assert_eq!(SqliteMeta::open_read_only(&bak).unwrap().version, 1);
+    assert!(!Path::new(&tmp).exists());
 }
