@@ -1230,6 +1230,24 @@ fn a_reservation_of_an_evicted_blob_fetches_only_beyond_its_size() {
     assert_eq!(e.meta.reservations().unwrap(), vec![(A, 100)]);
 }
 
+/// The same for an evicted blob whose L1 file is still there (its delete
+/// after the eviction failed): the chunk bits decide, not the L1 store.
+#[test]
+fn a_reservation_of_an_evicted_blob_with_a_stale_l1_file_needs_no_space() {
+    let e = no_admit_env();
+    e.l1.put(A, b"0123456789");
+    e.l2.put(A, b"0123456789");
+    e.meta.add_blob(A, 10, false, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    assert!(!e.meta.map(A).l1.any());
+    assert_eq!(e.tier.reserve(A, 10).expect("reserve"), 0);
+    assert!(e.meta.reservations().unwrap().is_empty());
+    assert!(!e.meta.state(A).in_l1);
+    assert_eq!(e.tier.reserve(A, 100).expect("reserve"), 0);
+    assert!(e.meta.state(A).in_l1);
+    assert_eq!(e.meta.reservations().unwrap(), vec![(A, 100)]);
+}
+
 /// A truncation to the current length cuts the reservation of a private
 /// blob down, but leaves the reservation of a shared blob alone, as copy
 /// on write does.

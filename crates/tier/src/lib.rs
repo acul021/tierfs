@@ -1872,7 +1872,10 @@ impl Tier {
             return Err(Error::FileTooBig);
         }
         let bs = self.meta.blob(id)?;
-        if !bs.in_l1 && !self.l1.exists(id)? {
+        // The chunk bits tell whether L1 has a file of the blob, not the
+        // L1 store: an L1 delete that failed after an eviction leaves a
+        // stale file that `retry_evict_deletes` removes later.
+        if !bs.in_l1 && self.partial_cell(id)?.is_none() {
             if bytes <= bs.size {
                 debug!("tier: reservation of {bytes} bytes for evicted blob {id} needs no space");
                 return self.reservation_of(id);
