@@ -938,6 +938,7 @@ dependencies = [
  "fuser",
  "libc",
  "log",
+ "rusqlite",
  "tempfile",
  "tierfs-config",
  "tierfs-core",

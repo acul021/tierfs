@@ -392,9 +392,11 @@ pub fn fsck(
 
 /// How the database compares with the copy of its version 1 that the
 /// migration made (`<db>.v1.bak`). A rollback to the copy is safe only if
-/// every blob has the same size and chunk state in both: the previous
+/// every blob has the same size and chunk state in both, and every inode
+/// reachable from the root the same entries and attributes: the previous
 /// binary knows only whole-blob flags, so it takes a punched chunk for
-/// data in L1, a blob written since for clean, and so on.
+/// data in L1, a blob written since for clean, and so on; and the copy
+/// lacks every file, directory and link created, renamed or changed since.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Rollback {
     /// Blobs whose size or chunk state differs from the copy (written,
@@ -408,12 +410,22 @@ pub struct Rollback {
     /// Blobs of the copy the database no longer has: files deleted since
     /// the upgrade, whose data may be gone.
     pub removed: Vec<BlobId>,
+    /// Inodes reachable from the root in one of the two but not the other,
+    /// or with other directory entries, kind, size, mode, owner, mtime,
+    /// link target or blob: files, directories and links created,
+    /// removed, renamed or changed since the upgrade. A rename counts the
+    /// directories whose entries changed.
+    pub inodes: Vec<Ino>,
 }
 
 impl Rollback {
-    /// True if restoring the copy loses nothing and misleads nothing.
+    /// True if restoring the copy loses nothing and misleads nothing: no
+    /// blob and no inode differs from the copy.
     pub fn is_safe(&self) -> bool {
-        self.changed.is_empty() && self.added.is_empty() && self.removed.is_empty()
+        self.changed.is_empty()
+            && self.added.is_empty()
+            && self.removed.is_empty()
+            && self.inodes.is_empty()
     }
 
     /// Writes one paragraph about a rollback to `copy`.
@@ -432,7 +444,8 @@ impl Rollback {
             writeln!(
                 out,
                 "rollback of the database to {}: safe now{when}. Every blob has the size \
-                 and chunk state of the copy. Check again right before a rollback.",
+                 and chunk state of the copy, and every file, directory and link its \
+                 entries and attributes. Check again right before a rollback.",
                 copy.display()
             )
         } else {
@@ -441,18 +454,21 @@ impl Rollback {
                 "rollback of the database to {}: NOT safe{when}. Since the upgrade {} blobs \
                  changed (written, uploaded, evicted or chunks punched), {} are new (files \
                  created since, whose store files would hold the only copy of their data) \
-                 and {} are gone. Keep the migrated database; see Rollback in the README.",
+                 and {} are gone; {} inodes differ (files, directories or links created, \
+                 removed, renamed or with other attributes). Keep the migrated database; \
+                 see Rollback in the README.",
                 copy.display(),
                 self.changed.len(),
                 self.added.len(),
-                self.removed.len()
+                self.removed.len(),
+                self.inodes.len()
             )
         }
     }
 }
 
-/// Compares the blobs of `meta` with those of `copy`, the version 1 copy
-/// of the database from before its migration.
+/// Compares the blobs and the inodes of `meta` with those of `copy`, the
+/// version 1 copy of the database from before its migration.
 pub fn rollback_check(meta: &dyn MetaStore, copy: &dyn MetaStore) -> Result<Rollback> {
     let now = known_blobs(meta)?;
     let then = known_blobs(copy)?;
@@ -469,7 +485,69 @@ pub fn rollback_check(meta: &dyn MetaStore, copy: &dyn MetaStore) -> Result<Roll
         }
     }
     r.removed = then_ids.difference(&now_ids).copied().collect();
+    let (now, then) = (inodes(meta)?, inodes(copy)?);
+    let all: BTreeSet<Ino> = now.keys().chain(then.keys()).copied().collect();
+    r.inodes = all
+        .into_iter()
+        .filter(|ino| now.get(ino) != then.get(ino))
+        .collect();
     Ok(r)
+}
+
+/// What a rollback check compares of an inode. Leaves out the access and
+/// change times, which reads and the compared changes themselves move,
+/// and the policy, which the daemon sets from its configuration.
+#[derive(Debug, PartialEq, Eq)]
+struct InodeState {
+    kind: FileKind,
+    size: u64,
+    perm: u16,
+    uid: u32,
+    gid: u32,
+    mtime: std::time::SystemTime,
+    target: Option<std::path::PathBuf>,
+    blob: Option<BlobId>,
+    /// The entries of a directory, by name.
+    entries: Vec<(std::ffi::OsString, Ino)>,
+}
+
+/// The state of every inode reachable from the root.
+fn inodes(meta: &dyn MetaStore) -> Result<BTreeMap<Ino, InodeState>> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![ROOT_INO];
+    while let Some(ino) = stack.pop() {
+        if out.contains_key(&ino) {
+            continue;
+        }
+        let a = meta.getattr(ino)?;
+        let mut entries = Vec::new();
+        let (mut target, mut blob) = (None, None);
+        match a.kind {
+            FileKind::Dir => {
+                for e in meta.readdir(ino, 0)? {
+                    stack.push(e.ino);
+                    entries.push((e.name, e.ino));
+                }
+            }
+            FileKind::File => blob = Some(meta.blob_of(ino)?),
+            FileKind::Symlink => target = Some(meta.readlink(ino)?),
+        }
+        out.insert(
+            ino,
+            InodeState {
+                kind: a.kind,
+                size: a.size,
+                perm: a.perm,
+                uid: a.uid,
+                gid: a.gid,
+                mtime: a.mtime,
+                target,
+                blob,
+                entries,
+            },
+        );
+    }
+    Ok(out)
 }
 
 /// Maps a store error on a missing root to a clearer message.
@@ -1036,7 +1114,9 @@ mod tests {
         let mut map = m.chunks(a).unwrap();
         map.l1.set(0, false);
         m.write_chunks(a, &map, None).unwrap();
-        let c = m.blob_of(file(&m, ROOT_INO, "c")).unwrap();
+        let c_ino = file(&m, ROOT_INO, "c");
+        let c = m.blob_of(c_ino).unwrap();
+        let b_ino = m.lookup(ROOT_INO, OsStr::new("b")).unwrap().ino;
         m.unlink(ROOT_INO, OsStr::new("b")).unwrap();
         let r = rollback_check(&m, &copy).unwrap();
         assert_eq!(
@@ -1045,6 +1125,8 @@ mod tests {
                 changed: vec![a],
                 added: vec![c],
                 removed: vec![b],
+                // The root, whose entries changed, and the two files.
+                inodes: vec![ROOT_INO, b_ino, c_ino],
             }
         );
         assert!(!r.is_safe());

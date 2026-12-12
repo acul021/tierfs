@@ -230,7 +230,8 @@ Chunks and write waits, all with a `rule` label:
 - `tierfs_chunks_dirty`: chunks waiting for upload.
 - `tierfs_chunks_uploaded_early_total`: chunks of `upload_early` files
   uploaded while the file could still be written.
-- `tierfs_chunks_punched_total`: uploaded chunks punched out of L1.
+- `tierfs_chunks_punched_total`: uploaded chunks punched out of L1 since
+  the start of the daemon.
 - `tierfs_chunks_reuploaded_total`: chunk uploads of chunks that were
   uploaded before and written again since. Compared with
   `tierfs_chunks_uploaded_early_total`, it shows how often writes come back
@@ -536,8 +537,8 @@ free space of about the size of the database in its directory; if either
 fails, the error says which step failed and how many bytes it needs, and
 the database stays at version 1. Free space and start the service again.
 `<db>.v1.bak` is only useful for a rollback (below). Delete it once the
-upgrade works: after the first punched chunk or write, a rollback to it is
-no longer safe anyway.
+upgrade works: after the first punched chunk, write or change of a name, a
+rollback to it is no longer safe anyway.
 
 #### Rollback
 
@@ -556,9 +557,14 @@ above.
 A rollback across a schema migration also needs the old database, since
 the previous binary does not start with the migrated one. The migration is
 one-way, and a rollback to `<db>.v1.bak` is only safe if nothing changed
-the blobs since the upgrade: no chunk was punched
-(`tierfs_chunks_punched_total` stayed 0), no file was created, written or
-deleted, and nothing was uploaded or evicted. The previous binary knows only
+since the upgrade: no chunk was punched, no file, directory or link was
+created, written, renamed, linked or deleted, no mode, owner or mtime
+changed, and nothing was uploaded or evicted. The counter
+`tierfs_chunks_punched_total` starts at 0 at each start of the daemon, so a
+0 there does not show that no chunk was punched since the upgrade; the
+fsck line below is the check. Names created since the upgrade would be gone
+after a rollback, and their store files would hold the only copy of their
+data. The previous binary knows only
 whole-file flags. It would take a file with punched chunks for wholly in
 L1, read the punched ranges as zeros and may upload those zeros over the
 good copy in L2. Its fsck would call the L2 copy that holds the only copy
@@ -571,14 +577,17 @@ To check, run `tierfs fsck` with the newer binary while the service is
 stopped (after `install.sh --rollback` that binary is
 `/usr/local/bin/tierfs.prev`). It ends with a line on the rollback of the
 database to `<db>.v1.bak`: "safe now" if every blob still has the size and
-chunk state of the copy, otherwise "NOT safe" with the number of blobs that
-changed, are new or are gone. Roll back the database only after "safe now":
+chunk state of the copy and every file, directory and link reachable from
+the root its entries, kind, size, mode, owner, mtime and link target,
+otherwise "NOT safe" with the number of blobs that changed, are new or are
+gone and the number of inodes that differ. Roll back the database only
+after "safe now":
 with the service stopped, move the migrated database aside (`<db>`, and
 `<db>-wal` and `<db>-shm` if they exist), copy `<db>.v1.bak` to `<db>`,
 then start the service.
 
-The metadata then goes back to its state at the upgrade. Names created
-since then are gone, renames and permission changes are undone. Run
+The metadata then goes back to its state at the upgrade, which after
+"safe now" is the state it has. Run
 `tierfs fsck` (the previous binary now) afterwards, and delete nothing that
 it lists as unknown or as wasted space: a store file that it calls unknown
 belongs to a file created since the upgrade and is the only copy of that

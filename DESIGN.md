@@ -97,9 +97,11 @@ database's mode, synced, then renamed into place), for a rollback to the
 previous binary, which refuses version 2. If the copy fails, the open
 fails and the database stays at version 1; the error of the copy or the
 migration names the step and the free space it needs. The rollback is safe
-only while every blob has the size and chunk state of the copy: the
-previous binary reads a punched chunk as data in L1. `tierfs fsck` compares
-the two and says whether it is.
+only while every blob has the size and chunk state of the copy (the
+previous binary reads a punched chunk as data in L1) and every inode
+reachable from the root has the directory entries, kind, size, mode,
+owner, mtime, link target and blob of the copy (the copy lacks names
+created since). `tierfs fsck` compares the two and says whether it is.
 
 ## Whole-file copies and copy on write
 

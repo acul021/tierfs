@@ -144,6 +144,11 @@ fn main() -> ExitCode {
 /// Returns true if the stores and the metadata agree. Lists the stores
 /// without decrypting anything, so no key is needed.
 fn run_fsck(config: &Path) -> Result<bool> {
+    fsck_to(config, &mut std::io::stdout().lock())
+}
+
+/// `run_fsck`, with the report written to `out`.
+fn fsck_to(config: &Path, out: &mut impl std::io::Write) -> Result<bool> {
     let cfg = Config::load(config)?;
     let l1 = LocalDirStore::new(&cfg.l1.path).map_err(|e| fsck::open_hint("l1.path", e))?;
     let l2 = match &cfg.l2 {
@@ -159,21 +164,18 @@ fn run_fsck(config: &Path) -> Result<bool> {
     let rollback = rollback_state(&cfg.db, &meta);
     let after = instance_running(&cfg.db);
     let (mounted, note) = mount_state(before, after);
-    let mut out = std::io::stdout().lock();
     if let Some(note) = note {
-        use std::io::Write;
         writeln!(out, "{note}")?;
     }
     let files = fsck::StoreFiles {
         l1: &l1,
         l2: l2.as_ref(),
     };
-    report.print(&mut out, mounted, Some(&meta), Some(&files))?;
+    report.print(out, mounted, Some(&meta), Some(&files))?;
     match rollback {
         None => {}
-        Some((copy, Ok(r))) => r.print(&mut out, &copy, mounted)?,
+        Some((copy, Ok(r))) => r.print(out, &copy, mounted)?,
         Some((copy, Err(e))) => {
-            use std::io::Write;
             writeln!(
                 out,
                 "rollback of the database to {}: cannot tell whether it is safe: {e}",
@@ -783,6 +785,116 @@ mod tests {
             }
             other => panic!("expected the copy to be refused, got {other:?}"),
         }
+    }
+
+    /// Schema version 1 of the database, as the previous binary wrote it.
+    const SCHEMA_V1: &str = "
+CREATE TABLE blobs (
+    id          BLOB PRIMARY KEY NOT NULL CHECK (length(id) = 16),
+    size        INTEGER NOT NULL,
+    in_l1       INTEGER NOT NULL,
+    in_l2       INTEGER NOT NULL,
+    dirty       INTEGER NOT NULL,
+    last_access INTEGER NOT NULL,
+    last_write  INTEGER NOT NULL,
+    reserved    INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+CREATE TABLE inodes (
+    ino    INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind   INTEGER NOT NULL,
+    perm   INTEGER NOT NULL,
+    uid    INTEGER NOT NULL,
+    gid    INTEGER NOT NULL,
+    size   INTEGER NOT NULL,
+    atime  INTEGER NOT NULL,
+    mtime  INTEGER NOT NULL,
+    ctime  INTEGER NOT NULL,
+    policy INTEGER NOT NULL,
+    blob   BLOB REFERENCES blobs(id),
+    target BLOB
+);
+CREATE INDEX inodes_blob ON inodes(blob, policy) WHERE blob IS NOT NULL;
+CREATE TABLE dentries (
+    parent INTEGER NOT NULL REFERENCES inodes(ino),
+    name   BLOB NOT NULL,
+    ino    INTEGER NOT NULL REFERENCES inodes(ino),
+    PRIMARY KEY (parent, name)
+) WITHOUT ROWID;
+CREATE INDEX dentries_ino ON dentries(ino);
+CREATE INDEX blobs_upload ON blobs(last_write) WHERE dirty = 1 AND in_l1 = 1;
+CREATE INDEX blobs_evict ON blobs(last_access) WHERE in_l1 = 1 AND in_l2 = 1 AND dirty = 0;
+CREATE INDEX blobs_l1 ON blobs(size) WHERE in_l1 = 1;
+CREATE INDEX blobs_reserved ON blobs(reserved) WHERE reserved > 0;
+PRAGMA user_version = 1;
+";
+
+    fn fsck_text(cfg: &Path) -> String {
+        let mut out = Vec::new();
+        fsck_to(cfg, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn fsck_finds_namespace_changes_since_the_migration() {
+        use tierfs_core::{BlobId, FileKind};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = fsck_config(dir.path());
+        let db = dir.path().join("meta.sqlite");
+        {
+            // A version 1 database: the root and one empty file in L1.
+            let c = rusqlite::Connection::open(&db).unwrap();
+            c.execute_batch(SCHEMA_V1).unwrap();
+            c.execute_batch(
+                "INSERT INTO inodes (ino, kind, perm, uid, gid, size, atime, mtime, ctime, policy)
+                 VALUES (1, 1, 493, 0, 0, 0, 0, 0, 0, 1);
+                 INSERT INTO blobs (id, size, in_l1, in_l2, dirty, last_access, last_write)
+                 VALUES (x'000000000000000000000000000000aa', 0, 1, 0, 1, 0, 0);
+                 INSERT INTO inodes (ino, kind, perm, uid, gid, size, atime, mtime, ctime,
+                                     policy, blob)
+                 VALUES (2, 0, 420, 0, 0, 0, 0, 0, 0, 1, x'000000000000000000000000000000aa');
+                 INSERT INTO dentries (parent, name, ino) VALUES (1, CAST('a' AS BLOB), 2);",
+            )
+            .unwrap();
+        }
+        let l1 = tierfs_store::LocalDirStore::new(dir.path().join("l1")).unwrap();
+        l1.create(BlobId(0xaa)).unwrap();
+        l1.commit(BlobId(0xaa)).unwrap();
+        // The current code migrates it and leaves the copy behind.
+        drop(SqliteMeta::open(&db, tierfs_core::Policy::Tiered).unwrap());
+        assert!(tierfs_meta::v1_backup_path(&db).exists());
+        let text = fsck_text(&cfg);
+        assert!(text.contains(".v1.bak: safe now."), "{text}");
+
+        // A directory and a symbolic link, and no blob changed.
+        {
+            let m = SqliteMeta::open(&db, tierfs_core::Policy::Tiered).unwrap();
+            let node = |kind, target: Option<&str>| tierfs_core::NewNode {
+                kind,
+                perm: 0o755,
+                uid: 0,
+                gid: 0,
+                symlink_target: target.map(PathBuf::from),
+            };
+            m.create(
+                ROOT_INO,
+                std::ffi::OsStr::new("d"),
+                &node(FileKind::Dir, None),
+                tierfs_core::Policy::Tiered,
+            )
+            .unwrap();
+            m.create(
+                ROOT_INO,
+                std::ffi::OsStr::new("l"),
+                &node(FileKind::Symlink, Some("a")),
+                tierfs_core::Policy::Tiered,
+            )
+            .unwrap();
+        }
+        let text = fsck_text(&cfg);
+        assert!(text.contains(".v1.bak: NOT safe."), "{text}");
+        assert!(text.contains("0 blobs changed"), "{text}");
+        // The root, the directory and the link.
+        assert!(text.contains("3 inodes differ"), "{text}");
     }
 
     #[test]
