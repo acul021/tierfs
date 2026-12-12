@@ -370,7 +370,11 @@ therefore skips a quiet chunk that still has a hole in L1: some range of
 the chunk inside the file that `BlobFile::has_hole` reports as a hole
 (`SEEK_HOLE` on a plain L1 file; on an encrypted one, a 64 KiB slot whose
 inside has no data), or a chunk that holds the end of the file before the
-end of the chunk, since a writer that grows the file fills the rest. A
+end of the chunk while the blob has a registered writer (a handle that
+wrote to it, registered on its first write), since a writer that grows the
+file fills the rest. Without a registered writer the file counts as
+finished, and its last chunk goes up once quiet, so a small finished file
+does not stay dirty in L1 for `chunk_hole_wait`. A
 chunk that is a hole as a whole (no data at all, see above) is not
 skipped; it is uploaded without data. A skipped chunk is uploaded once it
 has no hole, while a write waits for space or L1 is below `min_free`, once
@@ -382,14 +386,34 @@ never for correctness: a hole it misses uploads the chunk early as before,
 a hole it reports wrongly delays the upload, and skipping an upload is
 always safe. Stores that cannot tell holes (the default of
 `BlobFile::has_hole`) report none, so every quiet chunk goes up as before.
+If the L1 file cannot be opened for the check, every quiet chunk goes up.
+Under pressure the upload does not look for holes at all: it takes every
+quiet chunk.
 `tierfs_chunks_deferred_holes_total` counts the skipped chunks, each once
-until its upload, and `tierfs_chunks_holes_forced_total{reason}` those
-uploaded with holes because of pressure or `chunk_hole_wait`.
+per deferral episode: a flag in memory, set on the first skip and cleared
+whenever the chunk becomes clean, by its own upload or a whole-blob one. A
+restart or a reload of the cell starts without the flags and may count a
+chunk again. `tierfs_chunks_holes_forced_total{reason}` counts the chunks
+uploaded with holes after `chunk_hole_wait`, and, as `pressure`, the
+chunks with the flag set that an upload under pressure took.
+
+The check has a cost per pass: each pass visits every dirty early blob
+and, for each quiet dirty chunk, asks L1 for its data and holes
+(`SEEK_DATA` and `SEEK_HOLE` on a plain L1 file). On some filesystems
+these calls flush the file's dirty pages first, so a pass over many large
+files being written can cause writeback that the writers would otherwise
+have batched. This is a known cost, not a correctness issue.
 
 Upload passes. Each upload worker runs passes: first the early blobs, then
 the others. It walks through all dirty early blobs in batches of 64, oldest
 write first, so a batch of blobs with no chunk to upload yet (all being
-written, or all with holes) cannot hide the blobs behind it. A blob whose
+written, or all with holes) cannot hide the blobs behind it. The walk ends
+at the first blob written after the pass started, and when a batch brings
+no blob the pass has not seen: a write moves a blob behind the cursor, and
+without the bound blobs written all the time would keep the walk going
+forever, and the rest of the pass would never run. The next pass takes
+them. The other blobs are those quiet for `upload_delay` before the pass
+started. A blob whose
 chunks another worker is uploading is skipped. A whole-blob upload of the
 second part can take minutes; while early blobs are dirty, at most
 `upload_workers - 1` workers are in the second part at a time, and a worker

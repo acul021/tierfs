@@ -45,8 +45,10 @@ pub(crate) struct ChunkMem {
     /// (oldest upload first). 0: uploaded before the cell was loaded.
     pub(crate) uploaded: u64,
     /// An early upload skipped the chunk because it had holes in L1, and
-    /// it was not uploaded since. Counts the chunk in
-    /// `chunks_deferred_holes_total` once.
+    /// the chunk was dirty ever since. Counts the chunk in
+    /// `chunks_deferred_holes_total` once per such episode. Cleared on
+    /// every change to clean (`upload_chunk`, `ChunkState::fit_mem`);
+    /// a new cell starts without it.
     pub(crate) hole_deferred: bool,
 }
 
@@ -84,13 +86,20 @@ pub(crate) struct ChunkState {
 
 impl ChunkState {
     /// Fits `mem` to the chunks of `map`. New chunks get a fresh
-    /// generation.
+    /// generation, and a chunk that is not dirty any more (a whole-blob
+    /// upload made it clean, say) is no longer held back for its holes
+    /// (`ChunkMem::hole_deferred`).
     fn fit_mem(&mut self) {
         let n = self.map.count() as usize;
         let old = self.mem.len();
         self.mem.resize(n, ChunkMem::default());
         for i in old..n {
             self.bump_gen(i as u64);
+        }
+        for (i, m) in self.mem.iter_mut().enumerate() {
+            if m.hole_deferred && !self.map.dirty.get(i as u64) {
+                m.hole_deferred = false;
+            }
         }
     }
 
@@ -1323,7 +1332,7 @@ impl Tier {
         };
         let todo: Vec<(u64, Option<HoleForce>)> =
             if early && !todo.is_empty() && !self.cfg.chunk_hole_wait.is_zero() {
-                self.skip_holes(&cell, todo, pressed)?
+                self.skip_holes(&cell, todo, pressed)
             } else {
                 todo.into_iter().map(|(i, _)| (i, None)).collect()
             };
@@ -1389,48 +1398,69 @@ impl Tier {
     /// The chunks of `todo` (index, time since its last write) that an
     /// early upload takes now. A chunk that still has holes in L1 (a
     /// writer fills the file out of order, and one piece of the chunk has
-    /// not arrived yet), or that holds the end of the blob before the end
-    /// of the chunk (a writer that grows the file fills the rest), is
-    /// skipped: uploaded now, it would be dirty again
-    /// when the rest arrives, and uploaded twice. It is taken anyway under
-    /// pressure (`pressed`: a write waits for space, or L1 is below
-    /// `min_free`), or once it was not written for `chunk_hole_wait`, and
-    /// marked with the reason for the metrics. A chunk that is a hole as a
-    /// whole is taken as before (`upload_chunk` uploads it as a hole).
+    /// not arrived yet) is skipped: uploaded now, it would be dirty again
+    /// when the rest arrives, and uploaded twice. So is a chunk that holds
+    /// the end of the blob before the end of the chunk while the blob has
+    /// a registered writer (one that wrote through its handle, see
+    /// `FileState::writers`), since a writer that grows the file fills the
+    /// rest; without a writer the file is taken as finished, and its last
+    /// chunk goes up once quiet. A skipped chunk is taken once it was not
+    /// written for `chunk_hole_wait`, marked with the reason for the
+    /// metrics. A chunk that is a hole as a whole is taken as before
+    /// (`upload_chunk` uploads it as a hole).
+    ///
+    /// Under pressure (`pressed`: a write waits for space, or L1 is below
+    /// `min_free`) every chunk is taken without a look at its holes: the
+    /// look costs a `SEEK_HOLE` per chunk, and the answer would change
+    /// nothing. Only the chunks that an earlier pass skipped for their
+    /// holes (`ChunkMem::hole_deferred`) count as forced by the pressure
+    /// then.
     ///
     /// `BlobFile::has_hole` is only a hint: a hole it misses uploads the
     /// chunk early as before, a hole it reports wrongly delays the upload
     /// until `chunk_hole_wait`, the pressure or the end of the early rule.
-    /// Skipping an upload is always safe. The L1 file is opened under the
-    /// blob's claim, which is given back before the uploads; without the
-    /// claim, or without an L1 file, every chunk is taken.
+    /// Skipping an upload is always safe, and so is taking every chunk:
+    /// without the claim, or if the L1 file cannot be opened, every chunk
+    /// is taken. The L1 file is opened under the blob's claim, which is
+    /// given back before the uploads.
     fn skip_holes(
         &self,
         cell: &ChunkCell,
         todo: Vec<(u64, Duration)>,
         pressed: bool,
-    ) -> Result<Vec<(u64, Option<HoleForce>)>> {
+    ) -> Vec<(u64, Option<HoleForce>)> {
         let id = cell.id;
         let take_all =
             |todo: Vec<(u64, Duration)>| todo.into_iter().map(|(i, _)| (i, None)).collect();
+        if pressed {
+            let st = cell.lock();
+            return todo
+                .into_iter()
+                .map(|(i, _)| {
+                    let deferred = st.mem.get(i as usize).is_some_and(|m| m.hole_deferred);
+                    (i, deferred.then_some(HoleForce::Pressure))
+                })
+                .collect();
+        }
         let Some(claim) = self.try_claim(id) else {
-            return Ok(take_all(todo));
+            return take_all(todo);
         };
         let l1 = match self.l1.open(id, false) {
             Ok(f) => f,
-            Err(Error::NotFound) => return Ok(take_all(todo)),
-            Err(e) => return Err(e),
+            Err(e) => {
+                debug!("tier: holes of blob {id} unknown, L1 file not opened: {e}");
+                return take_all(todo);
+            }
         };
-        // The range of each chunk inside the blob, and whether the blob
-        // ends inside the chunk: then the rest of the chunk, past the end,
-        // counts as a hole too, since a writer that grows the file
-        // fills it.
+        // While a writer is registered, the part of a chunk past the end
+        // of the blob counts as a hole: the writer may grow the file.
+        let writer = self.open_count(id).writers > 0;
         let ranges: Vec<(u64, u64, bool)> = {
             let st = cell.lock();
             todo.iter()
                 .map(|&(i, _)| {
                     let (a, b) = st.map.chunk_range(i);
-                    (a, b, b < st.map.geometry.range(i).1)
+                    (a, b, writer && b < st.map.geometry.range(i).1)
                 })
                 .collect()
         };
@@ -1446,8 +1476,6 @@ impl Tier {
                     }));
             if !holey {
                 take.push((i, None));
-            } else if pressed {
-                take.push((i, Some(HoleForce::Pressure)));
             } else if age >= self.cfg.chunk_hole_wait {
                 take.push((i, Some(HoleForce::HoleWait)));
             } else {
@@ -1464,6 +1492,10 @@ impl Tier {
             let mut st = cell.lock();
             let mut new = 0;
             for i in deferred {
+                // A chunk made clean meanwhile is no deferral.
+                if !st.map.dirty.get(i) {
+                    continue;
+                }
                 if let Some(m) = st.mem.get_mut(i as usize) {
                     if !m.hole_deferred {
                         m.hole_deferred = true;
@@ -1479,7 +1511,7 @@ impl Tier {
                 }
             }
         }
-        Ok(take)
+        take
     }
 
     /// The `rewrite` lock of `cell`, exclusively. Waits for the reads from

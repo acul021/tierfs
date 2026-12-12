@@ -27,8 +27,11 @@ chunk once it was not written for `chunk_quiet`. A chunk that still has
 holes (a file written out of order, such as a download, where part of the
 chunk has not arrived yet) waits until it is complete, until it was not
 written for `chunk_hole_wait`, until L1 runs short of space, or until the
-file leaves the rule. A chunk written again after its upload is uploaded
-again. Uploaded chunks stay in L1 as cache and
+file leaves the rule. The last chunk of a file that ends inside the chunk
+counts as one with a hole only while a handle that wrote to the file is
+still open, since the writer may grow the file; once the file is closed,
+its last chunk is uploaded once quiet. A chunk written again after its
+upload is uploaded again. Uploaded chunks stay in L1 as cache and
 leave it only under space pressure. A finished file whose chunks are all
 uploaded is clean at once when it moves to a tiered path.
 
@@ -94,7 +97,7 @@ The main keys:
 | `[tiering]` | `upload_delay`, `upload_workers`, `fetch_workers`, `evict_interval` |
 | `[tiering]` | `episode_gap`, `admit_window`, `admit_bytes`, `max_fetch_fraction`: when a read fetches a whole blob (defaults `60s`, `30m`, `64M`, `0.25`) |
 | `[tiering]` | `chunk_quiet`: a chunk of an `upload_early` file is uploaded once it was not written for this long (default `45s`, greater than 0) |
-| `[tiering]` | `chunk_hole_wait`: such a chunk that still has holes in L1 waits until it was not written for this long, unless L1 runs short of space (default `30m`, `0s` uploads it at once) |
+| `[tiering]` | `chunk_hole_wait`: such a chunk that still has holes in L1 waits until it was not written for this long, unless L1 runs short of space (default `30m`, `0s` uploads it at once). The last chunk of a file that ends inside the chunk waits too, but only while a handle that wrote to the file is open |
 | `[tiering]` | `write_wait_timeout`: how long a write waits for L1 space before it fails (default `3m`, greater than 0, at most `15m`) |
 | `[[rule]] path`, `policy` | prefix rules; the longest matching prefix wins |
 | `[[rule]] name` | optional value of the `rule` metrics label (default: the path) |
@@ -257,11 +260,15 @@ Chunks and write waits, all with a `rule` label:
   `tierfs_chunks_uploaded_early_total`, it shows how often writes come back
   to a chunk after `chunk_quiet`.
 - `tierfs_chunks_deferred_holes_total`: chunks of `upload_early` files that
-  an early upload skipped because they still had holes in L1, each counted
-  once until its upload.
+  an early upload skipped because they still had holes in L1, counted once
+  per deferral episode (from the first skip until the chunk is clean). A
+  restart, or a reload of the file's chunk state, may count a chunk again.
 - `tierfs_chunks_holes_forced_total{reason}`: chunks with holes uploaded
-  early anyway, because a write waited for space or L1 was below `min_free`
-  (`reason="pressure"`) or after `chunk_hole_wait` (`reason="hole_wait"`).
+  early anyway: after `chunk_hole_wait` (`reason="hole_wait"`), or because
+  a write waited for space or L1 was below `min_free`
+  (`reason="pressure"`). Under pressure the upload does not look for holes,
+  so `pressure` counts only chunks that an earlier pass skipped for their
+  holes.
 - `tierfs_chunks_refilled_total{cause}`: punched chunks brought back from
   L2, because a write touched them (`cause="write"`) or the whole file was
   brought back into L1 (`cause="fill"`, a fetch for a writer, the pin thread

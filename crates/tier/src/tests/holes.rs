@@ -93,6 +93,8 @@ fn a_chunk_with_holes_waits_until_it_is_filled() {
     assert_eq!(forced(&m, "pressure") + forced(&m, "hole_wait"), 0);
 }
 
+/// Below `min_free` the upload does not look for holes: the chunk goes up,
+/// and counts as forced by the pressure only if a pass had skipped it.
 #[test]
 fn a_chunk_with_holes_is_uploaded_below_min_free() {
     let mut c = hole_cfg();
@@ -102,7 +104,7 @@ fn a_chunk_with_holes_is_uploaded_below_min_free() {
     let _w = half_written(&e, &data);
     assert_eq!(e.tier.upload_pass().expect("upload"), 1);
     assert_eq!(dirty(&e, E), vec![false, false]);
-    assert_eq!(forced(&m, "pressure"), 1);
+    assert_eq!(forced(&m, "pressure"), 0);
     assert_eq!(value(&m, DEFERRED), 0);
     let l2 = e.l2.get(E).expect("l2");
     assert!(l2[CU..CU + CU / 2].iter().all(|&b| b == 0));
@@ -252,6 +254,119 @@ fn one_pass_reaches_early_blobs_past_the_first_batch() {
         assert!(!e.meta.state(id).dirty, "{id:?} uploaded");
     }
     assert!(e.meta.state(BlobId(0x1000)).dirty);
+}
+
+/// Early blobs written all the time during a pass, more than one batch
+/// of them: each write moves the blob behind the cursor of the walk. The
+/// walk ends at the blobs written after the pass started, and the other
+/// blobs get their turn.
+#[test]
+fn early_blobs_written_during_a_pass_do_not_keep_it_going() {
+    let (e, _m) = sparse_env(hole_cfg(), 1 << 40);
+    let ids: Vec<BlobId> = (0..(UPLOAD_BATCH as u64 + 6))
+        .map(|k| BlobId(0x1000 + u128::from(k)))
+        .collect();
+    let mut writers = Vec::new();
+    for (k, &id) in ids.iter().enumerate() {
+        let w = early_empty(&e, id, 1000 + k as u64);
+        // A hole at the start: no chunk to upload, the walk goes on.
+        w.write_at(b"late piece", 4096).expect("write");
+        writers.push(w);
+    }
+    e.l1.put(A, b"tiered");
+    e.meta.add_blob(A, 6, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    // Every batch query writes all early blobs again (in the metadata,
+    // as a write does), after it read them.
+    let calls = Arc::new(AtomicUsize::new(0));
+    {
+        let meta = Arc::downgrade(&e.meta);
+        let calls = Arc::clone(&calls);
+        let ids = ids.clone();
+        *lock(&e.meta.after_early_candidates) = Some(Box::new(move || {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            assert!(n < 100, "the walk does not end");
+            let Some(meta) = meta.upgrade() else {
+                return;
+            };
+            for &id in &ids {
+                meta.touch_write(id, SystemTime::now()).expect("touch");
+            }
+        }));
+    }
+    e.tier.upload_pass().expect("upload");
+    *lock(&e.meta.after_early_candidates) = None;
+    assert!(calls.load(Ordering::SeqCst) <= 3, "{calls:?} batch queries");
+    assert!(!e.meta.state(A).dirty, "the other blobs had their turn");
+}
+
+/// The last chunk of a file that ends inside it waits while a writer is
+/// registered (it may grow the file), and goes up once quiet without one.
+#[test]
+fn the_short_last_chunk_waits_only_while_a_writer_is_registered() {
+    let (e, m) = sparse_env(hole_cfg(), 1 << 40);
+    let data = pattern(CU / 2, 11);
+    let w = early_empty(&e, E, EINO);
+    w.write_at(&data, 0).expect("write");
+    assert_eq!(e.tier.upload_pass().expect("upload"), 0);
+    assert_eq!(dirty(&e, E), vec![true]);
+    assert_eq!(value(&m, DEFERRED), 1);
+    drop(w);
+    assert_eq!(e.tier.upload_pass().expect("upload"), 1);
+    assert_eq!(dirty(&e, E), vec![false]);
+    assert_eq!(e.l2.get(E).as_deref(), Some(&data[..]));
+    assert_eq!(forced(&m, "pressure") + forced(&m, "hole_wait"), 0);
+}
+
+/// A hole inside the file keeps the chunk waiting also without a writer.
+#[test]
+fn an_inner_hole_waits_also_without_a_writer() {
+    let (e, m) = sparse_env(hole_cfg(), 1 << 40);
+    let data = pattern(2 * CU, 12);
+    let w = half_written(&e, &data);
+    drop(w);
+    assert_eq!(e.tier.upload_pass().expect("upload"), 1);
+    assert_eq!(dirty(&e, E), vec![false, true]);
+    assert_eq!(value(&m, DEFERRED), 1);
+}
+
+/// The hole check is a hint: if the L1 file cannot be opened for it,
+/// every quiet chunk goes up.
+#[test]
+fn a_failed_open_for_the_hole_check_uploads_every_chunk() {
+    let (e, m) = sparse_env(hole_cfg(), 1 << 40);
+    let data = pattern(2 * CU, 13);
+    let _w = half_written(&e, &data);
+    e.l1.s.fail_ro_open.store(true, Ordering::SeqCst);
+    assert_eq!(e.tier.upload_pass().expect("upload"), 1);
+    assert!(!e.l1.s.fail_ro_open.load(Ordering::SeqCst), "opened");
+    assert_eq!(dirty(&e, E), vec![false, false]);
+    assert_eq!(value(&m, DEFERRED), 0);
+}
+
+/// A chunk skipped for its holes and then made clean by a whole-blob
+/// upload counts again when a later early upload skips it again.
+#[test]
+fn a_deferral_after_a_whole_blob_upload_counts_again() {
+    let (e, m) = sparse_env(hole_cfg(), 1 << 40);
+    let w = early_empty(&e, E, EINO);
+    w.write_at(b"late piece", 4096).expect("write");
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(value(&m, DEFERRED), 1);
+    drop(w);
+    // Out of the early rule: the whole blob goes up.
+    e.meta.add_inode(EINO, E, Policy::Tiered);
+    e.meta.set_early(EINO, false);
+    assert_eq!(e.tier.upload_pass().expect("upload"), 1);
+    assert!(!e.meta.state(E).dirty);
+    // Back under the rule, written again, still with its hole.
+    e.meta.add_inode(EINO, E, Policy::Pinned);
+    e.meta.set_early(EINO, true);
+    let w = Arc::new(e.tier.open_ino(EINO, true).expect("open"));
+    w.write_at(b"more", 8192).expect("write");
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(dirty(&e, E), vec![true]);
+    assert_eq!(value(&m, DEFERRED), 2);
 }
 
 /// While early blobs wait, the whole-blob uploads of the other blobs keep

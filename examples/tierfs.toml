@@ -81,8 +81,11 @@ chunk_quiet = "45s"
 # A chunk that still has holes in L1 (the file is written out of order and
 # part of the chunk has not arrived yet) is not uploaded early until it was
 # not written for chunk_hole_wait, unless L1 runs short of space, so it is
-# not uploaded twice. Once the file leaves the upload_early rule, every
-# chunk is uploaded as usual. "0s" uploads chunks with holes early as well.
+# not uploaded twice. The last chunk of a file that ends inside the chunk
+# waits as well, but only while a handle that wrote to the file is open:
+# once the file is closed, its last chunk is uploaded once quiet. Once the
+# file leaves the upload_early rule, every chunk is uploaded as usual. "0s"
+# uploads chunks with holes early as well.
 chunk_hole_wait = "30m"
 write_wait_timeout = "3m"
 

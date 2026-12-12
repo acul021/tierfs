@@ -65,6 +65,8 @@ struct Shared {
     set_lens: AtomicUsize,
     /// `set_len` growth leaves a hole (in `punched`), like a sparse file.
     sparse: AtomicBool,
+    /// The next read-only `open` fails (once).
+    fail_ro_open: AtomicBool,
 }
 
 /// Removes `a..b` from the holes `m`, splitting the ones it cuts.
@@ -122,6 +124,7 @@ impl MemStore {
                 no_data: AtomicBool::new(false),
                 set_lens: AtomicUsize::new(0),
                 sparse: AtomicBool::new(false),
+                fail_ro_open: AtomicBool::new(false),
             }),
         })
     }
@@ -321,6 +324,9 @@ impl BlobFile for MemFile {
 
 impl BlobStore for MemStore {
     fn open(&self, id: BlobId, writable: bool) -> Result<Box<dyn BlobFile>> {
+        if !writable && self.s.fail_ro_open.swap(false, Ordering::SeqCst) {
+            return Err(Error::Other("injected open failure".into()));
+        }
         let data = lock(&self.s.committed)
             .get(&id)
             .cloned()
@@ -510,6 +516,9 @@ struct FakeMeta {
     after_map_write: Mutex<Option<MapHook>>,
     /// Runs once, at the end of the next `punch_candidates`.
     after_punch_candidates: Mutex<Option<Hook>>,
+    /// Runs at the end of every `early_upload_candidates`, outside the
+    /// fake's lock (the caller gets the blobs from before).
+    after_early_candidates: Mutex<Option<Hook>>,
     /// Calls of `punch_allowed`.
     punch_checks: AtomicUsize,
     /// Runs once, after the `punch_allowed` call with this number (from 1)
@@ -823,8 +832,12 @@ impl MetaStore for FakeMeta {
             .filter(|b| after.is_none_or(|a| (b.last_write, b.id) > a))
             .cloned()
             .collect();
+        drop(s);
         v.sort_by_key(|b| (b.last_write, b.id));
         v.truncate(limit);
+        if let Some(hook) = lock(&self.after_early_candidates).as_ref() {
+            hook();
+        }
         Ok(v)
     }
     fn punch_candidates(&self, limit: usize) -> Result<Vec<(BlobState, u64)>> {

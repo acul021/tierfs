@@ -3720,17 +3720,32 @@ impl Tier {
         // holes, see `skip_holes`) must not keep the ones behind it from
         // their turn. A blob that another worker uploads is skipped
         // (`Uploading`), so the workers spread over the blobs.
+        //
+        // The walk ends at the blobs written after the pass started: a
+        // write moves a blob behind the cursor, and blobs written all
+        // the time would keep the walk going forever, and the rest of
+        // the pass (the other blobs, `repair_all`, `low_space`) would not
+        // run. The next pass takes them.
+        let pass_start = SystemTime::now();
         let mut early_ids: HashSet<BlobId> = HashSet::new();
+        // Dirty early blobs exist, also if the walk took none of them.
+        let mut early_waiting = false;
         let mut after = None;
         'early: loop {
             let batch = self.meta.early_upload_candidates(after, UPLOAD_BATCH)?;
             let Some(last) = batch.last() else {
                 break;
             };
+            early_waiting = true;
             after = Some((last.last_write, last.id));
             let more = batch.len() == UPLOAD_BATCH;
+            // A batch of blobs that this pass had already: the walk does
+            // not move on.
+            if batch.iter().all(|c| early_ids.contains(&c.id)) {
+                break;
+            }
             for c in &batch {
-                if self.stopping() {
+                if self.stopping() || c.last_write > pass_start {
                     break 'early;
                 }
                 early_ids.insert(c.id);
@@ -3748,10 +3763,11 @@ impl Tier {
         // early blobs wait, it must not keep every worker away from them:
         // the early blobs keep one worker of their own (`NormalSlot`), and
         // a worker goes back to them after `chunk_quiet` here.
-        let early_waiting = !early_ids.is_empty();
         let normal_start = Instant::now();
         let mut handled = false;
-        let quiet = SystemTime::now()
+        // From the start of the pass: a blob of the early rule that the
+        // walk above left out was written after it, and is no candidate.
+        let quiet = pass_start
             .checked_sub(self.cfg.upload_delay)
             .unwrap_or(UNIX_EPOCH);
         for c in self.meta.upload_candidates(quiet, UPLOAD_BATCH)? {

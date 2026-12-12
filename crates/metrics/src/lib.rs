@@ -145,13 +145,18 @@
 //! - `chunks_deferred_holes_total{rule}`: chunks that an early upload
 //!   skipped because they still had holes in L1 (the writer fills the file
 //!   out of order and part of the chunk has not arrived yet). A chunk
-//!   counts once until it is uploaded, not once per upload pass. Next to
+//!   counts once per deferral episode (from the first skip until it is
+//!   clean again), not once per upload pass; a restart or a reload of the
+//!   blob's chunk state may count it again. Next to
 //!   `chunks_uploaded_early_total` it shows how many early chunks waited.
 //! - `chunks_holes_forced_total{reason, rule}`: chunks with holes that an
-//!   early upload took anyway: `reason="pressure"` while a write waited
-//!   for space or L1 was below `min_free`, `reason="hole_wait"` once the
-//!   chunk was not written for `chunk_hole_wait`. These may be uploaded
-//!   again when the rest of the chunk arrives.
+//!   early upload took anyway: `reason="pressure"` for a chunk skipped
+//!   before for its holes and then taken while a write waited for space
+//!   or L1 was below `min_free` (under pressure the upload does not look
+//!   for holes, so a chunk taken there before any skip is not counted),
+//!   `reason="hole_wait"` once the chunk was not written for
+//!   `chunk_hole_wait`. These may be uploaded again when the rest of the
+//!   chunk arrives.
 //! - `chunks_refilled_total{cause, rule}`: punched chunks brought back from
 //!   L2 into L1, because a write touched them (`cause="write"`) or because
 //!   the whole blob was brought back (`cause="fill"`: `ensure_l1` or an
@@ -397,7 +402,8 @@ impl Refill {
 /// of the `reason` label of `chunks_holes_forced_total`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HoleForce {
-    /// A write waited for L1 space, or L1 was below `min_free`.
+    /// A write waited for L1 space, or L1 was below `min_free`, and an
+    /// earlier upload pass had skipped the chunk for its holes.
     Pressure,
     /// The chunk was not written for `chunk_hole_wait`.
     HoleWait,
@@ -1150,12 +1156,12 @@ impl Metrics {
         );
         r.register(
             "chunks_deferred_holes",
-            "Chunks an early upload skipped because they still had holes in L1, each counted once until its upload, by rule",
+            "Chunks an early upload skipped because they still had holes in L1, counted once per deferral episode (a restart or a reload of the chunk state may count a chunk again), by rule",
             self.chunks_deferred_holes.clone(),
         );
         r.register(
             "chunks_holes_forced",
-            "Chunks with holes in L1 that an early upload took anyway, by reason (pressure: a write waited for space or L1 was below min_free; hole_wait: not written for chunk_hole_wait) and rule",
+            "Chunks with holes in L1 that an early upload took anyway, by reason (pressure: skipped before for its holes, then taken while a write waited for space or L1 was below min_free; hole_wait: not written for chunk_hole_wait) and rule",
             self.chunks_holes_forced.clone(),
         );
         r.register(

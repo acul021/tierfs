@@ -26,8 +26,11 @@
 //!   is not in L1 fetches the whole blob (see [`TieringConfig`]).
 //!   `episode_gap` must be greater than 0, `admit_window` at least
 //!   `episode_gap`, and `max_fetch_fraction` in (0, 1]. `chunk_quiet`
-//!   must be greater than 0. `chunk_hole_wait = "0s"` uploads quiet chunks
-//!   early even while they have holes. `write_wait_timeout` must be
+//!   must be greater than 0. `chunk_hole_wait`: an early chunk that still
+//!   has holes in L1 waits until it was not written for this long; the
+//!   last chunk of a file that ends inside the chunk waits too, but only
+//!   while a handle that wrote to the file is open. `chunk_hole_wait =
+//!   "0s"` uploads quiet chunks early even while they have holes. `write_wait_timeout` must be
 //!   greater than 0 and at most 15 minutes.
 //! - `[[rule]] upload_early`: `false`. With `true`, files under the rule
 //!   are uploaded chunk by chunk while they are still being written (each
@@ -132,7 +135,9 @@ pub struct TieringConfig {
     pub chunk_quiet: Duration,
     /// Such a chunk that still has holes in L1 (the file is written out of
     /// order) waits until it was not written for this long, unless L1
-    /// runs short of space. 0: it does not wait for its holes.
+    /// runs short of space. The last chunk of a file that ends inside the
+    /// chunk counts as one with a hole only while a handle that wrote to
+    /// the file is open. 0: it does not wait for its holes.
     pub chunk_hole_wait: Duration,
     /// How long a write waits for L1 space before it fails.
     pub write_wait_timeout: Duration,

@@ -17,8 +17,9 @@
 #      and fallocate (mode 0 and keep-size) if fallocate(1) is installed
 #   4b. a file in a pinned dir with upload_early is uploaded chunk by chunk
 #      while it is still open for writing; the chunk that holds the end of
-#      the file waits (the file may still grow into it), and so does a
-#      chunk with a hole in a file written out of order
+#      the file waits while the file is open (it may still grow into it)
+#      and goes up once it is closed; a chunk with a hole in a file
+#      written out of order waits until it is filled
 #   5. remount with a min_free larger than the disk to force eviction, read
 #      the tiered file back from L2 and compare checksums; the fetch is
 #      denied for lack of space, so nothing lands in L1. The uploaded
@@ -304,6 +305,9 @@ wait_for '[ "$(early_up)" -ge 2 ] && [ "$(deferred)" -ge 1 ] 2>/dev/null'
 echo "2 chunks uploaded while the file is open, the last one waits"
 exec 5>&-
 cmp -s "$MNT/inbox/e" "$WORK/e.ref" || fail "early file differs"
+# Closed: no writer may grow the file, the last chunk goes up.
+wait_for '[ "$(early_up)" -ge 3 ] 2>/dev/null'
+echo "the last chunk is uploaded once the file is closed"
 # Out of order: the second half of chunk 0 first. The chunk has a hole and
 # waits; once the first half arrives it is uploaded.
 head -c $((4 << 20)) /dev/urandom >"$WORK/h.ref"
