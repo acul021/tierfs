@@ -550,6 +550,8 @@ fn run_mount(config: &Path) -> Result<()> {
     if let Some(m) = &metrics {
         fs = fs.with_metrics(m.clone());
     }
+    // The retag above may have pinned files whose blobs are out of L1.
+    fs.pin_all();
     let pin_done = fs.pin_thread_done();
     // The mount consumes `fs`; the notifier exists only after it.
     let notifier_slot = fs.notifier_slot();

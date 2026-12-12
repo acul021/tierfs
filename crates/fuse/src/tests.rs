@@ -1725,3 +1725,42 @@ fn create_waits_between_retag_tries_without_the_namespace_lock() {
     let a = creator.join().unwrap().unwrap();
     assert!(meta.early.lock().unwrap().contains(&a.ino));
 }
+
+/// Pins `/pin`, and uploads early below `/pin/early`.
+struct EarlyPins;
+
+impl PolicyResolver for EarlyPins {
+    fn policy_for(&self, path: &Path) -> Policy {
+        if path.starts_with("/pin") {
+            Policy::Pinned
+        } else {
+            Policy::Tiered
+        }
+    }
+    fn upload_early_for(&self, path: &Path) -> bool {
+        path.starts_with("/pin/early")
+    }
+}
+
+#[test]
+fn pin_all_fetches_pinned_blobs_out_of_l1_but_not_early_ones() {
+    let meta = Arc::new(MemMeta::new(Policy::Tiered));
+    let l1 = Arc::new(MemStore::default());
+    let tier = Arc::new(FakeTier::new(meta.clone(), l1.clone()));
+    let fs = TierFs::new(meta.clone(), tier.clone(), Arc::new(EarlyPins));
+    let e = Env { fs, meta, tier, l1 };
+    let pin = e.mkdir(ROOT_INO, "pin");
+    let early = e.mkdir(pin, "early");
+    let f = e.file(pin, "f", b"strict");
+    let g = e.file(early, "g", b"early");
+    e.meta.retag(ROOT_INO, &EarlyPins).unwrap();
+    // Out of L1 at the start: f by a rule change, g punched.
+    let (fid, gid) = (e.evict(f), e.evict(g));
+    e.fs.pin_all();
+    e.wait_ensured(fid);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        !e.tier.ensured.lock().unwrap().contains(&gid),
+        "the chunks of an early file may stay punched"
+    );
+}

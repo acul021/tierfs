@@ -55,10 +55,14 @@ The metadata stores the effective policy on each inode, and whether the
 inode uploads early: some path under an `upload_early` rule, and no path
 pinned without the option. A file with a hard link under each kind of
 path is pinned without early uploads, so its chunks are neither uploaded
-early nor punched. A
-rename, a link or a change of the rules retags the affected subtree. At startup tierfs retags
-the whole tree, so a changed config takes effect on the next start. A file
-with several hard links is pinned if any of its paths is pinned.
+early nor punched. A rename, a link or a change of the rules retags the affected
+subtree. At startup tierfs retags the whole tree, so a changed config
+takes effect on the next start. A file with several hard links is pinned
+if any of its paths is pinned. After a retag, a background thread brings
+the files that are pinned now and not in L1 back into L1: after a rename
+or link the moved subtree, at startup the whole tree. Files that only
+`upload_early` paths pin are left out, since their uploaded chunks may
+stay punched out of L1.
 
 ## Blobs and names
 
@@ -670,9 +674,6 @@ The draft has these known gaps, collected from the crate docs:
   stay in L1.
 - Reads served partly from L2 by a blob with punched chunks count as L1
   reads in the metrics.
-- The pin thread brings every punched chunk of a pinned blob back into L1
-  after a rename, link or copy in its subtree, also for `upload_early`
-  files.
 - A write copies the punched chunks it touches back from L2 before it
   locks the file's state, so other handles do not wait for L2. If the
   evictor punches such a chunk again before the write locks the state, the

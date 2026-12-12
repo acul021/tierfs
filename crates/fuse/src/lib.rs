@@ -842,8 +842,18 @@ impl<E: Engine> TierFs<E> {
         }
     }
 
+    /// Queues the whole tree for the pin thread: brings the blobs of every
+    /// pinned file that are not in L1 into L1, except those that only
+    /// `upload_early` files pin. For the start, after the retag of the
+    /// whole tree may have pinned files whose blobs are out of L1 (a rule
+    /// that lost `upload_early`, or a file that a changed rule pins now).
+    pub fn pin_all(&self) {
+        self.queue_pin(ROOT_INO);
+    }
+
     /// Queues `ino` for the pin thread, which fetches into L1 the blobs of
-    /// Pinned files at or below it that are not in L1.
+    /// Pinned files at or below it that are not in L1 (except those that
+    /// only `upload_early` files pin, whose chunks may stay punched).
     fn queue_pin(&self, ino: Ino) {
         let sent = match lock(&self.pin_tx).as_ref() {
             Some(tx) => tx.send(ino).is_ok(),
@@ -1742,7 +1752,9 @@ fn fetch_pinned<E: Engine + ?Sized>(
             }
             FileKind::File if attr.policy == Policy::Pinned => {
                 let id = meta.blob_of(ino)?;
-                if !meta.blob(id)?.in_l1 {
+                // A blob that only `upload_early` files pin may keep its
+                // chunks punched out of L1.
+                if !meta.blob(id)?.in_l1 && !meta.punch_allowed(id).unwrap_or(false) {
                     debug!("inode {ino} became pinned, fetching blob {id} into L1");
                     if let Err(e) = tier.ensure_l1(id) {
                         warn!("fetching blob {id} of pinned inode {ino}: {e}");

@@ -636,6 +636,22 @@ impl MetaStore for MemMeta {
             .ok_or(Error::Invalid("inode has no blob".into()))
     }
 
+    fn punch_allowed(&self, id: BlobId) -> Result<bool> {
+        let s = self.s.lock().unwrap();
+        s.blobs.get(&id).ok_or(Error::NotFound)?;
+        let early = self.early.lock().unwrap();
+        let users: Vec<(Ino, Policy)> = s
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.blob == Some(id))
+            .map(|(i, n)| (*i, n.policy))
+            .collect();
+        Ok(users.iter().any(|(i, _)| early.contains(i))
+            && !users
+                .iter()
+                .any(|(i, p)| *p == Policy::Pinned && !early.contains(i)))
+    }
+
     fn blob(&self, id: BlobId) -> Result<BlobState> {
         let s = self.s.lock().unwrap();
         let b = s.blobs.get(&id).ok_or(Error::NotFound)?;
