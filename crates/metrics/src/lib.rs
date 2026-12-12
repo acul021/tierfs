@@ -609,6 +609,7 @@ pub struct Metrics {
 
     l1_used_bytes: U64Gauge,
     l1_free_bytes: U64Gauge,
+    l1_available_bytes: U64Gauge,
     l1_blobs: U64Gauge,
     l1_resident_bytes: Family<RuleLabels, U64Gauge>,
     l1_resident_blobs: Family<RuleLabels, U64Gauge>,
@@ -714,6 +715,7 @@ impl Metrics {
             evict_coverage_bytes: Family::default(),
             l1_used_bytes: U64Gauge::default(),
             l1_free_bytes: U64Gauge::default(),
+            l1_available_bytes: U64Gauge::default(),
             l1_blobs: U64Gauge::default(),
             l1_resident_bytes: Family::default(),
             l1_resident_blobs: Family::default(),
@@ -971,6 +973,11 @@ impl Metrics {
             "l1_free_bytes",
             "Free bytes of the L1 filesystem",
             self.l1_free_bytes.clone(),
+        );
+        r.register(
+            "l1_available_bytes",
+            "Bytes a write can still put into L1 after evicting what is evictable, minus min_free and pending reservations and copies. statfs reports at most this as available",
+            self.l1_available_bytes.clone(),
         );
         r.register("l1_blobs", "Blobs in L1", self.l1_blobs.clone());
         r.register(
@@ -1316,6 +1323,10 @@ impl Metrics {
 
     pub fn set_l1_free_bytes(&self, v: u64) {
         self.l1_free_bytes.set(v);
+    }
+
+    pub fn set_l1_available_bytes(&self, v: u64) {
+        self.l1_available_bytes.set(v);
     }
 
     pub fn set_l1_blobs(&self, v: u64) {

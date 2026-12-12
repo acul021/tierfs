@@ -227,8 +227,8 @@
 //!
 //! The evictor counts outstanding reservations as used space: it evicts
 //! while `free - outstanding < min_free`, until `free - outstanding >=
-//! target_free`. `statfs` in the FUSE layer reports free space minus
-//! [`Tier::outstanding_reservations`] too.
+//! target_free`. `statfs` in the FUSE layer counts them as used too: the
+//! L1 entry of [`Tier::layer_spaces`] has them as pending bytes.
 //!
 //! This assumes that tierfs is the only allocator on the L1 filesystem. If
 //! other processes (the OS, containers, logs) write to it, they can take space
@@ -266,7 +266,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use log::{debug, error, info, warn};
 use tierfs_core::{
-    BlobFile, BlobId, BlobStore, Error, Ino, Layer, LayerUpdate, MetaStore, Released, Result,
+    BlobFile, BlobId, BlobStore, Error, Ino, Layer, LayerRole, LayerSpace, LayerUpdate, MetaStore,
+    Released, Result, Space,
 };
 use tierfs_metrics::{Admission, Metrics, RuleLabel};
 
@@ -291,6 +292,9 @@ const RESERVATION_TTL: Duration = Duration::from_secs(2);
 /// How many blobs `update_gauges` and the evictable-bytes check of
 /// `reserve` look at most.
 const GAUGE_DIRTY_LIMIT: usize = 100_000;
+/// How long `layer_spaces` reuses the evictable byte count and the space of
+/// L2. `statfs` calls it often, and both cost more than a local `statvfs`.
+const SPACE_TTL: Duration = Duration::from_secs(2);
 /// Most blobs whose read episodes the engine remembers (see `admission`).
 /// An entry costs about 100 bytes.
 const EPISODE_CAPACITY: usize = 100_000;
@@ -351,6 +355,17 @@ struct Outstanding {
     /// Bumped by every invalidation, so a recompute that overlapped one does
     /// not store its stale result as fresh.
     gen: u64,
+}
+
+/// What `layer_spaces` reuses for up to `SPACE_TTL`.
+#[derive(Default)]
+struct SpaceCache {
+    /// Evictable bytes of L1 and when they were counted.
+    evictable: Option<(Instant, u64)>,
+    /// Last known space of L2.
+    l2: Option<Space>,
+    /// When L2 was last asked, successfully or not.
+    l2_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -507,6 +522,7 @@ pub struct Tier {
     clock_skew: AtomicU64,
     metrics: Option<Arc<Metrics>>,
     outstanding: Mutex<Outstanding>,
+    space_cache: Mutex<SpaceCache>,
     /// Threads waiting for `reserving` (tests only).
     #[cfg(test)]
     reserving_waiters: AtomicUsize,
@@ -1094,6 +1110,7 @@ impl Tier {
             clock_skew: AtomicU64::new(0),
             metrics,
             outstanding: Mutex::new(Outstanding::default()),
+            space_cache: Mutex::new(SpaceCache::default()),
             cow_inflight: AtomicU64::new(0),
             #[cfg(test)]
             reserving_waiters: AtomicUsize::new(0),
@@ -1562,6 +1579,86 @@ impl Tier {
             .sum())
     }
 
+    /// The space of each layer, hottest first, for `statfs`
+    /// (`tierfs_core::fs_space`). With L2, L1 is a cache and L2 the storage;
+    /// without, L1 is the storage. L1 counts as pending the outstanding
+    /// reservations and the bytes that fetches and copies on write still
+    /// bring in, as `reserve` and `make_room` do. The evictable bytes and
+    /// the space of L2 are reused for up to `SPACE_TTL`; if L2 cannot tell
+    /// its space, its last known space is used.
+    pub fn layer_spaces(&self) -> Result<Vec<LayerSpace>> {
+        let s1 = self.l1.space()?;
+        let pending = self
+            .outstanding_reservations()
+            .saturating_add(self.fetch_outstanding());
+        let mut l1 = LayerSpace {
+            role: LayerRole::Storage,
+            total: s1.total,
+            free: s1.free,
+            evictable: 0,
+            min_free: self.cfg.min_free,
+            pending,
+        };
+        let Some(l2) = &self.l2 else {
+            return Ok(vec![l1]);
+        };
+        l1.role = LayerRole::Cache;
+        l1.evictable = self.evictable_cached()?;
+        let s2 = self.l2_space_cached(l2.as_ref())?;
+        Ok(vec![
+            l1,
+            LayerSpace {
+                role: LayerRole::Storage,
+                total: s2.total,
+                free: s2.free,
+                evictable: 0,
+                min_free: 0,
+                pending: 0,
+            },
+        ])
+    }
+
+    /// `evictable_bytes`, reused for up to `SPACE_TTL`.
+    fn evictable_cached(&self) -> Result<u64> {
+        if let Some((at, v)) = lock(&self.space_cache).evictable {
+            if at.elapsed() < SPACE_TTL {
+                return Ok(v);
+            }
+        }
+        let v = self.evictable_bytes()?;
+        lock(&self.space_cache).evictable = Some((Instant::now(), v));
+        Ok(v)
+    }
+
+    /// The space of L2, asked at most every `SPACE_TTL`. On an error the
+    /// last known space is used; without one the error is returned.
+    fn l2_space_cached(&self, l2: &dyn BlobStore) -> Result<Space> {
+        {
+            let c = lock(&self.space_cache);
+            if let (Some(s), Some(at)) = (c.l2, c.l2_at) {
+                if at.elapsed() < SPACE_TTL {
+                    return Ok(s);
+                }
+            }
+        }
+        let r = l2.space();
+        let mut c = lock(&self.space_cache);
+        c.l2_at = Some(Instant::now());
+        match r {
+            Ok(s) => {
+                c.l2 = Some(s);
+                Ok(s)
+            }
+            Err(e) => match c.l2 {
+                Some(s) => {
+                    warn!("tier: space of L2 unknown, using the last known: {e}");
+                    Ok(s)
+                }
+                None => Err(e),
+            },
+        }
+    }
+
     /// Makes the next `outstanding_reservations` recompute.
     fn invalidate_outstanding(&self) {
         let mut o = lock(&self.outstanding);
@@ -1591,7 +1688,8 @@ impl Tier {
     }
 
     /// Sets the gauges of the metrics (if any): L1 used bytes (by
-    /// metadata), L1 free bytes (raw, without subtracting reservations), the
+    /// metadata), L1 free bytes (raw, without subtracting reservations), L1
+    /// available bytes (what `statfs` bounds `f_bavail` with), the
     /// number of L1 blobs (lists the L1 store), dirty blobs and bytes waiting
     /// for upload (at most `GAUGE_DIRTY_LIMIT` blobs counted), and open
     /// handles. Call it periodically; it costs a directory walk of L1.
@@ -1606,6 +1704,10 @@ impl Tier {
         match self.l1.space() {
             Ok(s) => m.set_l1_free_bytes(s.free),
             Err(e) => warn!("tier: gauge l1_free_bytes: {e}"),
+        }
+        match self.layer_spaces() {
+            Ok(v) => m.set_l1_available_bytes(v[0].headroom()),
+            Err(e) => warn!("tier: gauge l1_available_bytes: {e}"),
         }
         match self.l1.list() {
             Ok(v) => m.set_l1_blobs(v.len() as u64),

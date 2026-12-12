@@ -43,6 +43,7 @@ fn fresh_exposition_has_all_series() {
         "tierfs_refetch_dropped_total",
         "tierfs_l1_used_bytes",
         "tierfs_l1_free_bytes",
+        "tierfs_l1_available_bytes",
         "tierfs_l1_blobs",
         "tierfs_l1_resident_bytes{rule=\"default\"}",
         "tierfs_l1_resident_blobs{rule=\"default\"}",
@@ -114,6 +115,7 @@ fn exposition_after_calls() {
     m.evict(BlobId(9), 300, None);
     m.set_l1_used_bytes(11);
     m.set_l1_free_bytes(12);
+    m.set_l1_available_bytes(4242);
     m.set_l1_blobs(13);
     m.set_dirty_blobs(14);
     m.set_dirty_bytes(15);
@@ -172,6 +174,7 @@ fn exposition_after_calls() {
     assert_series(&t, "tierfs_evict_untracked_bytes_total", "300");
     assert_series(&t, "tierfs_l1_used_bytes", "11");
     assert_series(&t, "tierfs_l1_free_bytes", "12");
+    assert_series(&t, "tierfs_l1_available_bytes", "4242");
     assert_series(&t, "tierfs_l1_blobs", "13");
     assert_series(&t, "tierfs_dirty_blobs", "14");
     assert_series(&t, "tierfs_dirty_bytes", "15");

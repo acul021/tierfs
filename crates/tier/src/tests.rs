@@ -2226,6 +2226,92 @@ fn reserve_without_l2_only_checks_space() {
     assert_eq!(e.tier.outstanding_reservations(), 900);
 }
 
+// ---------------------------------------------------------------------------
+// Layer spaces (statfs)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn layer_spaces_with_l2() {
+    // L1 1000 bytes, 600 used: free 400, five clean blobs of 100 evictable.
+    let (e, ids) = eviction_env(50, 50);
+    // The pinned blob (100 allocated) reserves 400: 300 outstanding.
+    e.meta.set_reservation(BlobId(0x100), 400).unwrap();
+    e.tier.invalidate_outstanding();
+    let v = e.tier.layer_spaces().expect("spaces");
+    assert_eq!(v.len(), 2);
+    assert_eq!(
+        v[0],
+        LayerSpace {
+            role: LayerRole::Cache,
+            total: 1000,
+            free: 400,
+            evictable: 500,
+            min_free: 50,
+            pending: 300,
+        }
+    );
+    let l2 = e.l2.space().unwrap();
+    assert_eq!(v[1].role, LayerRole::Storage);
+    assert_eq!((v[1].total, v[1].free), (l2.total, l2.free));
+    let s = tierfs_core::fs_space(&v);
+    assert_eq!((s.total, s.free), (l2.total, l2.free));
+    // 400 + 500 - 300 - 50.
+    assert_eq!(s.avail, 550);
+
+    // A writer keeps its blob in L1. The count is reused within SPACE_TTL
+    // and changes once the cache expires.
+    let h = e.tier.open(ids[0], true).expect("open");
+    assert_eq!(e.tier.layer_spaces().unwrap()[0].evictable, 500);
+    lock(&e.tier.space_cache).evictable = None;
+    assert_eq!(e.tier.layer_spaces().unwrap()[0].evictable, 400);
+    drop(h);
+    // Readers do not keep a blob in L1.
+    let r = e.tier.open(ids[1], false).expect("open");
+    lock(&e.tier.space_cache).evictable = None;
+    assert_eq!(e.tier.layer_spaces().unwrap()[0].evictable, 500);
+    drop(r);
+}
+
+#[test]
+fn layer_spaces_without_l2_is_l1_storage() {
+    let mut c = cfg();
+    c.min_free = 100;
+    c.target_free = 100;
+    let e = env_with(c, false, 1000);
+    e.l1.put(A, b"");
+    e.meta.add_blob(A, 0, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Pinned);
+    e.tier.reserve(A, 850).expect("fits");
+    let v = e.tier.layer_spaces().expect("spaces");
+    assert_eq!(
+        v,
+        vec![LayerSpace {
+            role: LayerRole::Storage,
+            total: 1000,
+            free: 1000,
+            evictable: 0,
+            min_free: 100,
+            pending: 850,
+        }]
+    );
+    let s = tierfs_core::fs_space(&v);
+    assert_eq!((s.total, s.free, s.avail), (1000, 150, 50));
+}
+
+#[test]
+fn layer_spaces_use_last_known_l2_space_on_error() {
+    let e = env();
+    let first = e.tier.layer_spaces().expect("spaces")[1];
+    e.l2.s.fail_space.store(true, Ordering::SeqCst);
+    lock(&e.tier.space_cache).l2_at = None;
+    assert_eq!(e.tier.layer_spaces().expect("last known")[1], first);
+    // Without a last known space the error goes through.
+    *lock(&e.tier.space_cache) = SpaceCache::default();
+    assert!(e.tier.layer_spaces().is_err());
+    e.l2.s.fail_space.store(false, Ordering::SeqCst);
+    assert!(e.tier.layer_spaces().is_ok());
+}
+
 #[test]
 fn allocated_reservations_are_dropped() {
     let e = env();

@@ -41,8 +41,12 @@ database. So:
   XChaCha20-Poly1305 format (64 KiB chunks, random access). L2 then only sees
   random blob names and ciphertext.
 
-`statfs` (`df`) reports the space of the L1 filesystem, minus the space
-that `fallocate` reserved but files have not used yet.
+`statfs` (`df`) reports the size and free space of L2, so Used is what
+tierfs stores. Avail is what a write can use now: the free space of L2, but
+at most what fits into L1 (free plus evictable space, minus `min_free`,
+`fallocate` reservations and running fetches). So Size is not Used plus
+Avail, as with the reserved blocks of ext4. Without L2, all values come
+from L1, minus the reservations.
 
 ## Building
 
@@ -167,6 +171,9 @@ The fetch admission has its own series:
 - `tierfs_evict_open_blobs_total{rule}` counts evictions of files with open
   read handles (they are also in `tierfs_evict_blobs_total`).
 - `tierfs_read_bytes_total{source="l2", rule}` is the read-through traffic.
+- `tierfs_l1_available_bytes` is what a write can still put into L1 after
+  evicting what is evictable, minus `min_free`, reservations and running
+  copies. `statfs` reports at most this as available.
 
 Every tiering series has a `rule` label: the `name` of the `[[rule]]` that
 matches the file (its path if it has no name), `default` for paths no rule
@@ -218,9 +225,9 @@ blob gives stale reads, even after a reopen. The daemon takes an exclusive
 lock on `<db>.lock` and refuses to start if another process holds it
 (`tierfs fsck` only reads and runs without it).
 
-**tierfs is the only allocator on the L1 filesystem.** The L1 directory
-should sit on a filesystem (partition or volume) that nothing else writes
-to. tierfs relies on this in these places:
+**tierfs is the only allocator on each layer's filesystem.** The L1 and L2
+directories should each sit on a filesystem (partition, volume or share)
+that nothing else writes to. tierfs relies on this in these places:
 
 - `fallocate` only records a reservation in the metadata and allocates
   nothing on disk. Mode 0 also extends the file (the new range reads as
@@ -232,9 +239,13 @@ to. tierfs relies on this in these places:
   when `free - outstanding - request` would drop below `min_free` after
   evicting everything evictable, even if the disk physically has room. This
   also applies without L2, where nothing can be evicted.
-- `statfs` reports free space minus the outstanding reservations (reserved
-  bytes the file has not allocated yet).
+- `statfs` reports the available space minus the outstanding reservations
+  (reserved bytes the file has not allocated yet).
 - The evictor counts outstanding reservations as used space.
+- `statfs` takes the size and free space of the filesystem as tierfs's
+  own: with L2, `df` shows the size of the L2 filesystem and as Used
+  everything on it. Another user of that filesystem shows up as tierfs data
+  and lowers Avail.
 
 **What breaks if the assumption doesn't hold.** If other processes share the
 L1 filesystem (the OS, containers, logs, other caches), they can take space
@@ -245,7 +256,7 @@ of the free space.
 
 **Mitigations when a dedicated filesystem isn't possible.** Set `min_free`
 large enough to absorb the other users' growth, and monitor
-`tierfs_l1_free_bytes`.
+`tierfs_l1_free_bytes` and `tierfs_l1_available_bytes`.
 
 ## Setting up a host
 

@@ -173,9 +173,40 @@ whole.
 
 `fallocate` does not allocate on L1. It records a reservation in the
 metadata. The evictor counts the part of a reservation that the file has not
-written yet as used space, and `statfs` subtracts it from the free space.
+written yet as used space, and `statfs` subtracts it from the available
+space.
 `fallocate` fails with `ENOSPC` if the reservation would push the effective
 free space below `min_free` even after evicting everything evictable.
+
+## Space reported by statfs
+
+`statfs` treats the layers as an ordered list, hottest first, where each
+layer is a cache or a storage layer. With L2, L1 is a cache and L2 the
+storage. Without L2, L1 is the storage. A pure function
+(`tierfs_core::fs_space`) combines one entry per layer, so a further layer
+only adds an entry:
+
+- `f_blocks` and `f_bfree` are the size and free space of the storage
+  layers, summed if there are several, minus their pending bytes. Every
+  layer is dedicated to tierfs, so Used in `df` (`f_blocks - f_bfree`) is
+  what tierfs stores. Data written but not uploaded yet is not in it.
+- `f_bavail` is the minimum over the layers a write passes: the headroom of
+  every cache layer, and the summed headroom of the storage layers. The
+  headroom is `free + evictable - pending - min_free`, never below 0.
+  Evictable bytes count only for cache layers.
+
+For L1, evictable bytes are the clean blobs in L2 that are not pinned and
+have no writer (readers do not block eviction). Pending bytes are the
+outstanding reservations plus what fetches and copies on write still bring
+into L1, the same numbers `reserve` and `make_room` check. So `f_bavail` is
+what a write can use now, and an application that checks free space before
+it writes gets a number bound by L1.
+
+`f_bavail` can be below `f_bfree`, so Size in `df` is not Used plus Avail,
+as with the reserved blocks of ext4. `statfs` runs often: the evictable
+byte count needs a metadata query and the space of L2 may need a network
+round trip, so the engine reuses both for up to 2 seconds. If L2 cannot
+report its space, its last known space is used.
 
 ## Encryption
 
@@ -223,12 +254,14 @@ grows with the number of rules, not the number of files.
 
 tierfs is correct only under these assumptions:
 
-- tierfs is the only allocator on the L1 filesystem. Reservations, `statfs`
-  and the evictor all assume that free space changes only through tierfs.
-  If other processes write to the same filesystem, a write into a reserved
-  range can fail with `ENOSPC` although `fallocate` succeeded, and eviction
-  reacts late. Put L1 on a dedicated filesystem, or set `min_free` large
-  enough for the other writers.
+- tierfs is the only allocator on the filesystem of each layer, L1 and L2.
+  Reservations, `statfs` and the evictor all assume that free space changes
+  only through tierfs. If other processes write to the L1 filesystem, a
+  write into a reserved range can fail with `ENOSPC` although `fallocate`
+  succeeded, and eviction reacts late. Put L1 on a dedicated filesystem, or
+  set `min_free` large enough for the other writers. `statfs` reports the
+  size and free space of the storage layer (L2, or L1 without L2) as
+  tierfs's own, so other data on that filesystem shows up as Used.
 - One tierfs instance serves one database, one L1 and one L2. The daemon
   takes an exclusive lock on `<db>.lock` and refuses to start if another
   process holds it. `tierfs fsck` only reads and does not take the lock.

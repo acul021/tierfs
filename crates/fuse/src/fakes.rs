@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::SystemTime;
 
@@ -749,6 +749,12 @@ pub struct FakeTier {
     /// `reserve` fails with `NoSpace` when the total of all reservations
     /// would exceed this.
     pub reserve_limit: Mutex<u64>,
+    /// `layer_spaces` reports L2 as the storage behind L1. Off by default:
+    /// L1 alone.
+    pub with_l2: AtomicBool,
+    /// Evictable L1 bytes and `min_free` that `layer_spaces` reports.
+    pub evictable: AtomicU64,
+    pub min_free: AtomicU64,
 }
 
 /// Open handle count per blob, and blobs to delete at their release.
@@ -776,6 +782,9 @@ impl FakeTier {
             open: Arc::default(),
             next_cow: Arc::new(AtomicU64::new(1)),
             reserve_limit: Mutex::new(u64::MAX),
+            with_l2: AtomicBool::new(false),
+            evictable: AtomicU64::new(0),
+            min_free: AtomicU64::new(0),
         }
     }
 
@@ -963,12 +972,33 @@ impl Engine for FakeTier {
         let _ = self.meta.set_reservation_if(id, reserved, previous);
     }
 
-    /// Unlike the real engine, the whole reservation counts as outstanding.
-    fn reserved_outstanding(&self) -> u64 {
-        self.meta
-            .reservations()
-            .map(|v| v.iter().map(|(_, n)| n).sum())
-            .unwrap_or(0)
+    /// Unlike the real engine, the whole reservation counts as pending.
+    fn layer_spaces(&self) -> Result<Vec<LayerSpace>> {
+        let pending = self.meta.reservations()?.iter().map(|(_, n)| n).sum();
+        let s1 = self.l1.space()?;
+        let mut l1 = LayerSpace {
+            role: LayerRole::Storage,
+            total: s1.total,
+            free: s1.free,
+            evictable: 0,
+            min_free: self.min_free.load(Ordering::SeqCst),
+            pending,
+        };
+        if !self.with_l2.load(Ordering::SeqCst) {
+            return Ok(vec![l1]);
+        }
+        l1.role = LayerRole::Cache;
+        l1.evictable = self.evictable.load(Ordering::SeqCst);
+        let s2 = self.l2.space()?;
+        let l2 = LayerSpace {
+            role: LayerRole::Storage,
+            total: s2.total,
+            free: s2.free,
+            evictable: 0,
+            min_free: 0,
+            pending: 0,
+        };
+        Ok(vec![l1, l2])
     }
 
     fn ensure_l1(&self, id: BlobId) -> Result<()> {

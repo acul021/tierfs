@@ -225,12 +225,7 @@ fn env() -> Env {
         delay_ino: AtomicU64::new(0),
         fail_delayed: AtomicBool::new(false),
     });
-    let fs = TierFs::new(
-        hook.clone(),
-        tier.clone(),
-        Arc::new(Prefixes(vec!["/pin"])),
-        l1.clone(),
-    );
+    let fs = TierFs::new(hook.clone(), tier.clone(), Arc::new(Prefixes(vec!["/pin"])));
     Env {
         fs,
         meta,
@@ -508,10 +503,15 @@ fn statfs_follows_reservations_through_fallocate_and_truncate() {
     let e = env();
     let ino = e.file(ROOT_INO, "f", b"");
     let fh = e.fs.op_open(ino, RW).unwrap();
-    let before = e.fs.op_statfs().unwrap().bfree;
+    // The reservation lowers the L1-bound available space. L1 and L2 share
+    // one filesystem here, so L2 does not bound it.
+    let s = e.fs.op_statfs().unwrap();
+    // Size from L2.
+    assert_eq!(s.blocks, e.l2.inner.space().unwrap().total / 4096);
+    let before = s.bavail;
     e.fs.op_fallocate(ino, fh, 0, 1 << 30, libc::FALLOC_FL_KEEP_SIZE)
         .unwrap();
-    let during = e.fs.op_statfs().unwrap().bfree;
+    let during = e.fs.op_statfs().unwrap().bavail;
     // 1 GiB reserved (262144 blocks of 4 KiB), give or take other writers.
     assert!(before - during > 200_000, "{before} -> {during}");
     let zero = SetAttr {
@@ -520,7 +520,7 @@ fn statfs_follows_reservations_through_fallocate_and_truncate() {
     };
     e.fs.op_setattr(ino, &zero, Some(fh)).unwrap();
     assert!(e.meta.reservations().unwrap().is_empty());
-    let after = e.fs.op_statfs().unwrap().bfree;
+    let after = e.fs.op_statfs().unwrap().bavail;
     // The reservation is back. Compared with `during`, not `before`: tests
     // running in parallel write megabytes to the same filesystem.
     assert!(after > during + 200_000, "{before} -> {during} -> {after}");
@@ -647,12 +647,7 @@ fn many_open_files_do_not_fill_a_small_l1() {
         Some(metrics.clone()),
     );
     tier.start().unwrap();
-    let fs = TierFs::new(
-        meta.clone(),
-        tier.clone(),
-        Arc::new(Prefixes(vec!["/pin"])),
-        l1.clone(),
-    );
+    let fs = TierFs::new(meta.clone(), tier.clone(), Arc::new(Prefixes(vec!["/pin"])));
     let data_of = |i: u64| -> Vec<u8> { (0..MIB).map(|b| ((b + i * 7) % 253) as u8).collect() };
 
     // Write the files (L1 overflows the pretended cap for a while), then

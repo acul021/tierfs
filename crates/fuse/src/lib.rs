@@ -123,7 +123,7 @@ use fuser::{
 };
 use log::{debug, error, info, warn};
 use tierfs_core::{
-    Attr, BlobId, BlobStore, Error, FileKind, Ino, MetaStore, NewNode, Policy, PolicyResolver,
+    fs_space, Attr, BlobId, Error, FileKind, Ino, MetaStore, NewNode, Policy, PolicyResolver,
     Result, SetAttr, ROOT_INO,
 };
 use tierfs_metrics::{FuseOp, Metrics};
@@ -395,8 +395,6 @@ pub struct TierFs<E: Engine> {
     meta: Arc<dyn MetaStore>,
     tier: Arc<E>,
     resolver: Arc<dyn PolicyResolver>,
-    /// L1 store, for `statfs`.
-    l1: Arc<dyn BlobStore>,
     /// Open handles and the silly-rename state. Shared with the reaper.
     files: Arc<Mutex<Handles<E::Handle>>>,
     next_fh: AtomicU64,
@@ -438,12 +436,7 @@ impl<E: Engine> TierFs<E> {
     /// reaper deletes orphaned blobs and drops released handles. Dropping
     /// the `TierFs` stops both and joins them; queued work that has not
     /// started is dropped with a log line (`fsck` finds leftover blobs).
-    pub fn new(
-        meta: Arc<dyn MetaStore>,
-        tier: Arc<E>,
-        resolver: Arc<dyn PolicyResolver>,
-        l1: Arc<dyn BlobStore>,
-    ) -> Self {
+    pub fn new(meta: Arc<dyn MetaStore>, tier: Arc<E>, resolver: Arc<dyn PolicyResolver>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let resolver: Arc<dyn PolicyResolver> = Arc::new(HiddenPinned(resolver));
         let files = Arc::new(Mutex::new(Handles {
@@ -479,7 +472,6 @@ impl<E: Engine> TierFs<E> {
             meta,
             tier,
             resolver,
-            l1,
             files,
             next_fh: AtomicU64::new(1),
             hidden_exists: AtomicBool::new(false),
@@ -1299,15 +1291,20 @@ impl<E: Engine> TierFs<E> {
         Ok(cur)
     }
 
-    /// Space of the L1 filesystem. Free space is reduced by the reserved
-    /// bytes not allocated yet (see [`TierFs::op_fallocate`]).
+    /// Combines the space of the layers ([`Engine::layer_spaces`]) with
+    /// `tierfs_core::fs_space`. With L2, `f_blocks` and `f_bfree` are the
+    /// size and free space of L2, and `f_bavail` is the smaller of the L2
+    /// free space and what a write can still put into L1 (free plus
+    /// evictable, minus `min_free`, outstanding reservations and running
+    /// copies). Without L2 all three come from L1. `f_bavail` can be below
+    /// `f_bfree`, so Size is not Used plus Avail in `df`, as with the
+    /// reserved blocks of ext4.
     pub fn op_statfs(&self) -> Result<StatFs> {
-        let space = self.l1.space()?;
-        let free = space.free.saturating_sub(self.tier.reserved_outstanding());
+        let space = fs_space(&self.tier.layer_spaces()?);
         Ok(StatFs {
             blocks: space.total / BLOCK_SIZE,
-            bfree: free / BLOCK_SIZE,
-            bavail: free / BLOCK_SIZE,
+            bfree: space.free / BLOCK_SIZE,
+            bavail: space.avail / BLOCK_SIZE,
             // Inodes live in SQLite and have no fixed limit.
             files: u32::MAX as u64,
             ffree: u32::MAX as u64,
@@ -1385,7 +1382,7 @@ impl<E: Engine> TierFs<E> {
     /// `fallocate` as a reservation. Nothing is allocated on L1: the
     /// engine records that the first `offset + length` bytes of the blob
     /// may need L1 space ([`Engine::reserve`]), `statfs` reports that much
-    /// less free space, and the evictor counts it as used.
+    /// less available space, and the evictor counts it as used.
     ///
     /// - Mode 0 also extends the file to `offset + length` if it is
     ///   shorter. The blob stays sparse, so the new range reads as zeros.

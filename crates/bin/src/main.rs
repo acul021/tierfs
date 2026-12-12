@@ -431,8 +431,8 @@ fn run_mount(config: &Path) -> Result<()> {
     tier.start()?;
 
     let resolver: Arc<dyn PolicyResolver> = cfg.clone();
-    let mut fs = TierFs::new(meta_dyn.clone(), tier.clone(), resolver, l1.clone())
-        .with_keep_cache(cfg.keep_cache);
+    let mut fs =
+        TierFs::new(meta_dyn.clone(), tier.clone(), resolver).with_keep_cache(cfg.keep_cache);
     if let Some(m) = &metrics {
         fs = fs.with_metrics(m.clone());
     }

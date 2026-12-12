@@ -24,6 +24,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+mod space;
+pub use space::{fs_space, FsSpace, LayerRole, LayerSpace};
+
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------

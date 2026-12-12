@@ -1,5 +1,6 @@
 use std::ffi::OsStr;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,12 +20,7 @@ fn env() -> Env {
     let meta = Arc::new(MemMeta::new(Policy::Tiered));
     let l1 = Arc::new(MemStore::default());
     let tier = Arc::new(FakeTier::new(meta.clone(), l1.clone()));
-    let fs = TierFs::new(
-        meta.clone(),
-        tier.clone(),
-        Arc::new(Prefixes(vec!["/pin"])),
-        l1.clone(),
-    );
+    let fs = TierFs::new(meta.clone(), tier.clone(), Arc::new(Prefixes(vec!["/pin"])));
     Env { fs, meta, tier, l1 }
 }
 
@@ -779,7 +775,7 @@ fn startup_purges_the_hidden_dir() {
     let l1 = Arc::new(MemStore::default());
     let tier = Arc::new(FakeTier::new(meta.clone(), l1.clone()));
     let resolver = Arc::new(Prefixes(vec![]));
-    let fs = TierFs::new(meta.clone(), tier.clone(), resolver.clone(), l1.clone());
+    let fs = TierFs::new(meta.clone(), tier.clone(), resolver.clone());
     let (a, fh) = fs.op_create(ROOT_INO, n("f"), 0o644, 0, RW, 0, 0).unwrap();
     let id = meta.blob_of(a.ino).unwrap();
     fs.op_unlink(ROOT_INO, n("f")).unwrap();
@@ -790,7 +786,7 @@ fn startup_purges_the_hidden_dir() {
 
     // A new process: a fresh engine without the leaked handle.
     let tier = Arc::new(FakeTier::new(meta.clone(), l1.clone()));
-    let fs = TierFs::new(meta.clone(), tier.clone(), resolver, l1);
+    let fs = TierFs::new(meta.clone(), tier.clone(), resolver);
     fs.wait_reaper();
     assert_eq!(*tier.deleted.lock().unwrap(), vec![id]);
     let dir = meta
@@ -862,7 +858,7 @@ fn failed_rename_moves_an_open_target_back() {
 #[test]
 fn drop_does_not_wait_for_a_busy_pin_thread() {
     use crate::{Engine, EngineHandle};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
 
     /// An engine whose ensure_l1 blocks until released.
@@ -901,8 +897,8 @@ fn drop_does_not_wait_for_a_busy_pin_thread() {
             Ok(0)
         }
         fn restore_reservation(&self, _: BlobId, _: u64, _: u64) {}
-        fn reserved_outstanding(&self) -> u64 {
-            0
+        fn layer_spaces(&self) -> Result<Vec<LayerSpace>> {
+            Ok(Vec::new())
         }
         fn ensure_l1(&self, _: BlobId) -> Result<()> {
             let _g = self.1.lock().unwrap();
@@ -914,15 +910,9 @@ fn drop_does_not_wait_for_a_busy_pin_thread() {
     }
 
     let meta = Arc::new(MemMeta::new(Policy::Tiered));
-    let l1 = Arc::new(MemStore::default());
     let release = Arc::new(AtomicBool::new(false));
     let tier = Arc::new(Stuck(release.clone(), Mutex::new(())));
-    let fs = TierFs::new(
-        meta.clone(),
-        tier.clone(),
-        Arc::new(Prefixes(vec!["/pin"])),
-        l1,
-    );
+    let fs = TierFs::new(meta.clone(), tier.clone(), Arc::new(Prefixes(vec!["/pin"])));
     let pin = fs.op_mkdir(ROOT_INO, n("pin"), 0o755, 0, 0, 0).unwrap().ino;
     let f = fs
         .op_create(ROOT_INO, n("f"), 0o644, 0, RW, 0, 0)
@@ -1121,6 +1111,46 @@ fn statfs_subtracts_outstanding_reservations() {
 }
 
 #[test]
+fn statfs_with_l2_reports_l2_size_and_l1_bound_avail() {
+    let e = env();
+    e.tier.with_l2.store(true, Ordering::SeqCst);
+    *e.l1.space.lock().unwrap() = Some(Space {
+        total: 100 * 4096,
+        free: 40 * 4096,
+    });
+    *e.tier.l2.space.lock().unwrap() = Some(Space {
+        total: 1000 * 4096,
+        free: 600 * 4096,
+    });
+    e.tier.evictable.store(30 * 4096, Ordering::SeqCst);
+    e.tier.min_free.store(10 * 4096, Ordering::SeqCst);
+    let ino = e.file(ROOT_INO, "f", b"");
+    let fh = e.fs.op_open(ino, RW).unwrap();
+    e.fs.op_fallocate(ino, fh, 0, 5 * 4096, libc::FALLOC_FL_KEEP_SIZE)
+        .unwrap();
+    // Size and free from L2; available: 40 + 30 - 5 - 10 blocks of L1.
+    let s = e.fs.op_statfs().unwrap();
+    assert_eq!(
+        (s.blocks, s.bfree, s.bavail, s.bsize),
+        (1000, 600, 55, 4096)
+    );
+    // L2 almost full: available follows the L2 free space.
+    *e.tier.l2.space.lock().unwrap() = Some(Space {
+        total: 1000 * 4096,
+        free: 20 * 4096,
+    });
+    let s = e.fs.op_statfs().unwrap();
+    assert_eq!((s.blocks, s.bfree, s.bavail), (1000, 20, 20));
+    // min_free above everything L1 can offer: available is 0.
+    *e.tier.l2.space.lock().unwrap() = None;
+    e.tier.min_free.store(100 * 4096, Ordering::SeqCst);
+    let s = e.fs.op_statfs().unwrap();
+    assert_eq!(s.bavail, 0);
+    assert!(s.bfree > 0);
+    e.fs.op_release(fh).unwrap();
+}
+
+#[test]
 fn rename_noreplace() {
     let e = env();
     e.file(ROOT_INO, "a", b"1");
@@ -1153,7 +1183,7 @@ fn write_metrics_by_policy() {
     let l1 = Arc::new(MemStore::default());
     let tier = Arc::new(FakeTier::new(meta.clone(), l1.clone()));
     let m = Arc::new(tierfs_metrics::Metrics::new());
-    let fs = TierFs::new(meta, tier, Arc::new(Prefixes(vec!["/pin"])), l1).with_metrics(m.clone());
+    let fs = TierFs::new(meta, tier, Arc::new(Prefixes(vec!["/pin"]))).with_metrics(m.clone());
     let pin = fs.op_mkdir(ROOT_INO, n("pin"), 0o755, 0, 0, 0).unwrap().ino;
     for (dir, data) in [(pin, &b"12345"[..]), (ROOT_INO, &b"12"[..])] {
         let (_, fh) = fs.op_create(dir, n("f"), 0o644, 0, RW, 0, 0).unwrap();

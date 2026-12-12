@@ -6,7 +6,7 @@
 //! `tierfs_tier::Tier` and `tierfs_tier::Handle` by forwarding to the methods
 //! of the same names.
 
-use tierfs_core::{BlobId, Ino, Released, Result};
+use tierfs_core::{BlobId, Ino, LayerSpace, Released, Result};
 
 /// The tier engine as seen by the filesystem.
 pub trait Engine: Send + Sync + 'static {
@@ -40,9 +40,9 @@ pub trait Engine: Send + Sync + 'static {
     /// reservation changed since.
     fn restore_reservation(&self, id: BlobId, reserved: u64, previous: u64);
 
-    /// Reserved L1 bytes that are not allocated yet. `statfs` subtracts
-    /// them from the free space.
-    fn reserved_outstanding(&self) -> u64;
+    /// The space of each layer, hottest first. `statfs` combines them with
+    /// `tierfs_core::fs_space`.
+    fn layer_spaces(&self) -> Result<Vec<LayerSpace>>;
 }
 
 /// An open blob. Dropping it is the release.
@@ -62,7 +62,7 @@ pub trait EngineHandle: Send + Sync + 'static {
 #[cfg(feature = "real-tier")]
 mod real {
     use super::{Engine, EngineHandle};
-    use tierfs_core::{BlobId, Ino, Released, Result};
+    use tierfs_core::{BlobId, Ino, LayerSpace, Released, Result};
     use tierfs_tier::{Handle, Tier};
 
     impl Engine for Tier {
@@ -92,8 +92,8 @@ mod real {
             Tier::restore_reservation(self, id, reserved, previous)
         }
 
-        fn reserved_outstanding(&self) -> u64 {
-            Tier::outstanding_reservations(self)
+        fn layer_spaces(&self) -> Result<Vec<LayerSpace>> {
+            Tier::layer_spaces(self)
         }
     }
 
