@@ -139,11 +139,12 @@ handle has let go of it, which idle handles do right away. A file open for
 writing, a dirty file and a pinned file are never evicted.
 
 If evicting whole files does not free enough, a second stage punches
-uploaded, unchanged 4 MiB chunks out of the L1 files that stay (with
-`fallocate` hole punching): files by their last access, oldest first, and
-within a file the chunk uploaded first. This also applies to pinned files
-under an `upload_early` rule, never to other pinned files (a file with a
-hard link under a pinned path without the option counts as one of those).
+uploaded, unchanged 4 MiB chunks out of the L1 copies of `upload_early`
+files (with `fallocate` hole punching): files by their last access, oldest
+first, and within a file the chunk uploaded first. Only files under a rule
+with `upload_early` lose chunks this way, pinned or tiered. Other files
+leave L1 only whole, in the first stage. A file that also has a hard link
+under a pinned path without the option keeps all its chunks.
 The last chunk of a file stays in L1. A read of such a file takes the
 punched chunks it needs from L2 and does not put those bytes into L1. Once the reads of the
 file are admitted (by the same rules that make reads fetch a whole file),
@@ -565,7 +566,7 @@ This is a draft. Among others:
 - `readdir` offsets are positions, so entries added or removed between two
   calls on one open directory can be skipped or repeated.
 - A fetch brings a whole file back into L1. Eviction punches chunks only
-  out of files that stay in L1; the last chunk of such a file stays.
+  out of `upload_early` files; the last chunk of such a file stays.
 - Write metrics use the policy a file had when it was opened.
 - The crate docs (`cargo doc --open`) list the known gaps of each layer.
   [DESIGN.md](DESIGN.md) summarizes them.
