@@ -531,6 +531,13 @@ The migration from schema version 1 (releases before chunk tracking) to
 version 2 first copies the database to `<db>.v1.bak` next to it (`<db>` is
 the `db` path of the config, after symbolic links), and does not start if
 the copy fails. The copy is consistent and includes what the WAL file held.
+It gets the file mode of the database. The copy and the migration each need
+free space of about the size of the database in its directory; if either
+fails, the error says which step failed and how many bytes it needs, and
+the database stays at version 1. Free space and start the service again.
+`<db>.v1.bak` is only useful for a rollback (below). Delete it once the
+upgrade works: after the first punched chunk or write, a rollback to it is
+no longer safe anyway.
 
 #### Rollback
 
@@ -548,14 +555,35 @@ above.
 
 A rollback across a schema migration also needs the old database, since
 the previous binary does not start with the migrated one. The migration is
-one-way. With the service stopped, move the migrated database aside
-(`<db>`, and `<db>-wal` and `<db>-shm` if they exist) and copy
-`<db>.v1.bak` to `<db>`, then start the service. The metadata then goes
-back to its state at the upgrade: files created since then are gone (`tierfs
-fsck` lists their blobs as unknown), files deleted since then are listed
-again although their data may be gone, and files written since then may
-show their old size and layers. So roll back right after an upgrade that
-fails, before the mount is used, and run `tierfs fsck` afterwards.
+one-way, and a rollback to `<db>.v1.bak` is only safe if nothing changed
+the blobs since the upgrade: no chunk was punched
+(`tierfs_chunks_punched_total` stayed 0), no file was created, written or
+deleted, and nothing was uploaded or evicted. The previous binary knows only
+whole-file flags. It would take a file with punched chunks for wholly in
+L1, read the punched ranges as zeros and may upload those zeros over the
+good copy in L2. Its fsck would call the L2 copy that holds the only copy
+of those chunks wasted space. It would take a file written since the
+upgrade but not yet uploaded for clean, and may evict it before it is
+uploaded. If any of this may have happened, do not roll back the database.
+Keep the migrated database and the newer binary, or fix the problem forward.
+
+To check, run `tierfs fsck` with the newer binary while the service is
+stopped (after `install.sh --rollback` that binary is
+`/usr/local/bin/tierfs.prev`). It ends with a line on the rollback of the
+database to `<db>.v1.bak`: "safe now" if every blob still has the size and
+chunk state of the copy, otherwise "NOT safe" with the number of blobs that
+changed, are new or are gone. Roll back the database only after "safe now":
+with the service stopped, move the migrated database aside (`<db>`, and
+`<db>-wal` and `<db>-shm` if they exist), copy `<db>.v1.bak` to `<db>`,
+then start the service.
+
+The metadata then goes back to its state at the upgrade. Names created
+since then are gone, renames and permission changes are undone. Run
+`tierfs fsck` (the previous binary now) afterwards, and delete nothing that
+it lists as unknown or as wasted space: a store file that it calls unknown
+belongs to a file created since the upgrade and is the only copy of that
+file's data. Keep the migrated database you moved aside until you are sure
+nothing is missing.
 
 ## Known limitations
 

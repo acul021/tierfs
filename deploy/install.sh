@@ -133,6 +133,15 @@ rollback() {
             echo "Swapped $UNIT_PREV back in as $UNIT and ran systemctl daemon-reload."
         fi
     fi
+    cat <<EOF
+
+The metadata database was not touched. If the newer version migrated it,
+the previous binary refuses it. Restoring the copy <db>.v1.bak is only
+safe if nothing changed since the upgrade: read the Rollback section of
+the README first, and run '$PREV fsck --config <config>' (the newer
+binary) with the service stopped. Restore the copy only if fsck reports
+the rollback as safe.
+EOF
     print_restart_steps
 }
 
