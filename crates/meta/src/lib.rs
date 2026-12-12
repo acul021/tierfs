@@ -796,6 +796,25 @@ fn migrate_v1(c: &Connection) -> R<()> {
     Ok(())
 }
 
+/// Names the migration in a database error of it (a full disk is the
+/// usual one), with the space it needs. Errors of the filesystem kind
+/// (`migrate_v1` refusing large blobs) say what they are already.
+fn migration_failed(c: &Connection, f: Fail) -> Fail {
+    match f {
+        Fail::Db(e) => {
+            let need = db_bytes(c).map_or_else(|_| "?".to_string(), |n| n.to_string());
+            Fail::Fs(Error::Other(format!(
+                "migrating the metadata database from schema version 1 to \
+                 {SCHEMA_VERSION} failed: {e}. The migration rewrites every blob row and \
+                 needs free space of about the size of the database ({need} bytes) next \
+                 to it, besides the copy of the database in <database>.v1.bak; the \
+                 database stays at version 1"
+            )))
+        }
+        f => f,
+    }
+}
+
 /// The path of the copy that `backup_v1` makes of the database at `db`.
 pub fn v1_backup_path(db: &Path) -> PathBuf {
     let mut p = db.as_os_str().to_owned();
@@ -803,38 +822,71 @@ pub fn v1_backup_path(db: &Path) -> PathBuf {
     PathBuf::from(p)
 }
 
+/// The bytes of the database pages in use, about the size of a copy of
+/// the database (`VACUUM INTO` leaves out the free pages).
+fn db_bytes(c: &Connection) -> R<u64> {
+    let pages: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+    let free: i64 = c.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+    let size: i64 = c.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+    Ok(i64_u64(pages.saturating_sub(free)).saturating_mul(i64_u64(size)))
+}
+
 /// Copies the version 1 database at `db` to `v1_backup_path(db)` before
 /// the migration, for a rollback to the previous binary. `VACUUM INTO`
 /// writes a consistent copy (with what the WAL holds) into a temporary
-/// file, which is synced and then renamed over an older copy; the
-/// directory is synced last. Any error stops the migration.
+/// file, created first with the mode of the database file (the copy holds
+/// every file name), which is synced and then renamed over an older copy;
+/// the directory is synced last. Any error stops the migration; a failed
+/// copy is removed, so it takes no space.
 fn backup_v1(c: &Connection, db: &Path) -> R<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let bak = v1_backup_path(db);
     let mut tmp = bak.clone().into_os_string();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    let io = |what: &str, p: &Path, e: std::io::Error| {
+    let need = db_bytes(c)?;
+    let msg = |what: String| {
         Error::Other(format!(
-            "cannot back up the metadata database before its migration to schema \
-             version {SCHEMA_VERSION}: {what} {}: {e}",
-            p.display()
+            "cannot back up the metadata database to {} before its migration to schema \
+             version {SCHEMA_VERSION}: {what}. The copy needs about {need} bytes (the size \
+             of the database) free next to the database",
+            bak.display()
         ))
     };
+    let io = |what: &str, p: &Path, e: std::io::Error| msg(format!("{what} {}: {e}", p.display()));
     match std::fs::remove_file(&tmp) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return fail(io("removing", &tmp, e)),
         _ => {}
     }
-    let Some(name) = tmp.to_str() else {
-        return fail(Error::Other(format!(
-            "cannot back up the metadata database to {}: the path is not UTF-8",
-            tmp.display()
-        )));
-    };
-    c.execute("VACUUM INTO ?1", [name])?;
-    std::fs::File::open(&tmp)
-        .and_then(|f| f.sync_all())
-        .map_err(|e| io("syncing", &tmp, e))?;
-    std::fs::rename(&tmp, &bak).map_err(|e| io("renaming to", &bak, e))?;
+    let mode = std::fs::metadata(db)
+        .map_err(|e| io("reading the mode of", db, e))?
+        .permissions()
+        .mode()
+        & 0o7777;
+    // `VACUUM INTO` writes into an empty file that exists. The umask may
+    // have taken bits off the mode at the creation: set it again.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)
+        .and_then(|_| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)))
+        .map_err(|e| io("creating", &tmp, e))?;
+    let copied = (|| -> R<()> {
+        // The name as bytes: SQLite takes file names as bytes, and the
+        // path need not be UTF-8.
+        c.execute("VACUUM INTO CAST(?1 AS TEXT)", [tmp.as_os_str().as_bytes()])
+            .map_err(|e| msg(format!("copying it to {}: {e}", tmp.display())))?;
+        std::fs::File::open(&tmp)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| io("syncing", &tmp, e))?;
+        std::fs::rename(&tmp, &bak).map_err(|e| io("renaming to", &bak, e))?;
+        Ok(())
+    })();
+    if copied.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    copied?;
     let dir = match bak.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
@@ -1184,6 +1236,7 @@ impl SqliteMeta {
             }
         }
 
+        let mut migrating = false;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
@@ -1213,9 +1266,14 @@ impl SqliteMeta {
                                 .into(),
                         ));
                     }
-                    migrate_v1(&tx)?;
-                    tx.execute_batch(SCHEMA_V2_INDEXES)?;
-                    tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+                    let migrated = (|| -> R<()> {
+                        migrate_v1(&tx)?;
+                        tx.execute_batch(SCHEMA_V2_INDEXES)?;
+                        tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+                        Ok(())
+                    })();
+                    migrated.map_err(|f| migration_failed(&tx, f))?;
+                    migrating = true;
                 }
                 let n = tx.execute(
                     "UPDATE inodes SET policy = ?2 WHERE ino = ?1 AND kind = ?3",
@@ -1231,7 +1289,12 @@ impl SqliteMeta {
                 )))
             }
         }
-        tx.commit()?;
+        if migrating {
+            let commit = tx.commit();
+            commit.map_err(|e| migration_failed(conn, Fail::Db(e)))?;
+        } else {
+            tx.commit()?;
+        }
         Ok(())
     }
 

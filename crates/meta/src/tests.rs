@@ -1965,3 +1965,81 @@ fn a_change_of_the_geometry_drops_every_chunk_digest() {
     m.write_chunks(id, &wide, None).unwrap();
     assert!(m.chunk_hashes(id).unwrap().is_empty());
 }
+
+/// Writes an empty version 1 database (root directory only) at `path`.
+fn empty_v1_db(path: &Path) {
+    let c = Connection::open(path).unwrap();
+    c.execute_batch(SCHEMA_V1).unwrap();
+    c.execute(
+        "INSERT INTO inodes (ino, kind, perm, uid, gid, size, atime, mtime, ctime, policy)
+         VALUES (1, 1, 493, 0, 0, 0, 0, 0, 0, 1)",
+        [],
+    )
+    .unwrap();
+    c.execute_batch("PRAGMA user_version = 1").unwrap();
+}
+
+#[test]
+fn the_backup_has_the_mode_of_the_database() {
+    use std::os::unix::fs::PermissionsExt;
+    for mode in [0o600, 0o640] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.sqlite");
+        empty_v1_db(&path);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        let m = SqliteMeta::open(&path, Policy::Tiered).unwrap();
+        assert_eq!(m.version, SCHEMA_VERSION);
+        let bak = std::fs::metadata(v1_backup_path(&path)).unwrap();
+        assert_eq!(bak.permissions().mode() & 0o7777, mode);
+    }
+}
+
+#[test]
+fn migrates_a_database_whose_path_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join(OsStr::from_bytes(b"d\xff"));
+    std::fs::create_dir(&sub).unwrap();
+    let path = sub.join(OsStr::from_bytes(b"old\xfe.sqlite"));
+    empty_v1_db(&path);
+    let m = SqliteMeta::open(&path, Policy::Tiered).unwrap();
+    assert_eq!(m.version, SCHEMA_VERSION);
+    let bak = v1_backup_path(&path);
+    assert_eq!(SqliteMeta::open_read_only(&bak).unwrap().version, 1);
+    // Nothing else came into the directories (no copy under another name).
+    let mut names: Vec<_> = std::fs::read_dir(&sub)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| !n.as_bytes().ends_with(b"-wal") && !n.as_bytes().ends_with(b"-shm"))
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            OsStr::from_bytes(b"old\xfe.sqlite").to_owned(),
+            OsStr::from_bytes(b"old\xfe.sqlite.v1.bak").to_owned()
+        ]
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn a_failed_migration_says_what_failed_and_the_space_it_needs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.sqlite");
+    empty_v1_db(&path);
+    {
+        // A table that the migration creates: it fails in SQLite.
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch("CREATE TABLE chunk_hashes (x INTEGER)")
+            .unwrap();
+    }
+    let err = match SqliteMeta::open(&path, Policy::Tiered) {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("migrated"),
+    };
+    assert!(err.contains("migrating the metadata database"), "{err}");
+    assert!(err.contains("chunk_hashes"), "{err}");
+    assert!(err.contains("bytes) next"), "{err}");
+    assert_eq!(SqliteMeta::open_read_only(&path).unwrap().version, 1);
+}
