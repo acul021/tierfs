@@ -20,11 +20,16 @@
 //! - `[tiering]`: `upload_delay = "60s"`, `upload_workers = 2`,
 //!   `fetch_workers = 2`, `evict_interval = "30s"`, `episode_gap = "60s"`,
 //!   `admit_window = "30m"`, `admit_bytes = "64M"`,
-//!   `max_fetch_fraction = 0.25`. The last four steer when a read of a
-//!   blob that is not in L1 fetches the whole blob (see
-//!   [`TieringConfig`]). `episode_gap` must be greater than 0,
-//!   `admit_window` at least `episode_gap`, and `max_fetch_fraction` in
-//!   (0, 1].
+//!   `max_fetch_fraction = 0.25`, `chunk_quiet = "45s"`,
+//!   `write_wait_timeout = "3m"`. `episode_gap`, `admit_window`,
+//!   `admit_bytes` and `max_fetch_fraction` steer when a read of a blob that
+//!   is not in L1 fetches the whole blob (see [`TieringConfig`]).
+//!   `episode_gap` must be greater than 0, `admit_window` at least
+//!   `episode_gap`, and `max_fetch_fraction` in (0, 1].
+//! - `[[rule]] upload_early`: `false`. With `true`, files under the rule
+//!   are uploaded chunk by chunk while they are still being written (each
+//!   chunk once it was not written for `chunk_quiet`), also under a pinned
+//!   rule. It needs `[l2]`.
 //! - `[[rule]] name`: the rule path. The name is the value of the `rule`
 //!   label of the metrics. Paths that no rule matches use `rule="default"`.
 //!   Names must be unique, not blank, at most 64 characters, and
@@ -116,6 +121,11 @@ pub struct TieringConfig {
     /// A read never fetches a blob larger than this fraction of the L1
     /// filesystem's total size. In (0, 1].
     pub max_fetch_fraction: f64,
+    /// A chunk of a file under an `upload_early` rule is uploaded once it
+    /// was not written for this long.
+    pub chunk_quiet: Duration,
+    /// How long a write waits for L1 space before it fails.
+    pub write_wait_timeout: Duration,
 }
 
 impl Default for TieringConfig {
@@ -129,6 +139,8 @@ impl Default for TieringConfig {
             admit_window: Duration::from_secs(30 * 60),
             admit_bytes: 64 << 20,
             max_fetch_fraction: 0.25,
+            chunk_quiet: Duration::from_secs(45),
+            write_wait_timeout: Duration::from_secs(180),
         }
     }
 }
@@ -144,6 +156,9 @@ pub struct Rule {
     /// (rendered as text). [`Rules::new`] fills it in, so every rule of a
     /// [`Rules`] has a name.
     pub name: Option<String>,
+    /// Upload the files under this rule chunk by chunk while they are
+    /// still being written.
+    pub upload_early: bool,
 }
 
 impl Rule {
@@ -217,6 +232,7 @@ impl Rules {
                 path,
                 policy: rule.policy,
                 name: Some(name),
+                upload_early: rule.upload_early,
             });
         }
         // Equal lengths keep config order. That does not affect matching,
@@ -263,11 +279,22 @@ impl PolicyResolver for Rules {
             .map(|i| self.rules[i].policy)
             .unwrap_or(self.default_policy)
     }
+
+    /// The `upload_early` option of the matching rule; false if no rule
+    /// matches.
+    fn upload_early_for(&self, path: &Path) -> bool {
+        self.rule_index(path)
+            .is_some_and(|i| self.rules[i].upload_early)
+    }
 }
 
 impl PolicyResolver for Config {
     fn policy_for(&self, path: &Path) -> Policy {
         self.rules.policy_for(path)
+    }
+
+    fn upload_early_for(&self, path: &Path) -> bool {
+        self.rules.upload_early_for(path)
     }
 }
 
@@ -351,6 +378,8 @@ struct RawTiering {
     admit_window: Option<String>,
     admit_bytes: Option<RawSize>,
     max_fetch_fraction: Option<RawNumber>,
+    chunk_quiet: Option<String>,
+    write_wait_timeout: Option<String>,
 }
 
 /// A TOML float or integer.
@@ -376,6 +405,8 @@ struct RawRule {
     path: PathBuf,
     policy: RawPolicy,
     name: Option<String>,
+    #[serde(default)]
+    upload_early: bool,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -542,6 +573,16 @@ impl RawConfig {
                          than 0 and at most 1"
                     )));
                 }
+                let chunk_quiet = match raw.chunk_quiet {
+                    Some(s) => parse_duration(&s)
+                        .map_err(|m| invalid(format!("tiering.chunk_quiet: {m}")))?,
+                    None => defaults.chunk_quiet,
+                };
+                let write_wait_timeout = match raw.write_wait_timeout {
+                    Some(s) => parse_duration(&s)
+                        .map_err(|m| invalid(format!("tiering.write_wait_timeout: {m}")))?,
+                    None => defaults.write_wait_timeout,
+                };
                 TieringConfig {
                     upload_delay,
                     upload_workers,
@@ -551,6 +592,8 @@ impl RawConfig {
                     admit_window,
                     admit_bytes,
                     max_fetch_fraction,
+                    chunk_quiet,
+                    write_wait_timeout,
                 }
             }
         };
@@ -573,10 +616,17 @@ impl RawConfig {
                     raw.path.display()
                 )));
             }
+            if l2.is_none() && raw.upload_early {
+                return Err(invalid(format!(
+                    "rule {} has upload_early but there is no [l2] section",
+                    raw.path.display()
+                )));
+            }
             rules.push(Rule {
                 path: raw.path,
                 policy,
                 name: raw.name,
+                upload_early: raw.upload_early,
             });
         }
         let rules = Rules::new(rules, default_policy)?;
@@ -907,6 +957,42 @@ path = "/srv/tierfs/l1"
     }
 
     #[test]
+    fn upload_early_and_write_wait_options() {
+        let c = parse(EXAMPLE).unwrap();
+        assert!(!c.upload_early_for(Path::new("/staging/a")));
+        let c = parse(&example_with(
+            "path = \"/staging\"\npolicy = \"pinned\"",
+            "path = \"/staging\"\npolicy = \"pinned\"\nupload_early = true",
+        ))
+        .unwrap();
+        assert!(c.upload_early_for(Path::new("/staging/a")));
+        assert!(!c.upload_early_for(Path::new("/scratch/a")));
+        assert!(!c.upload_early_for(Path::new("/other")));
+        assert_eq!(c.policy_for(Path::new("/staging/a")), Policy::Pinned);
+
+        let c = parse(&example_with(
+            "max_fetch_fraction = 0.25",
+            "max_fetch_fraction = 0.25\nchunk_quiet = \"5s\"\nwrite_wait_timeout = \"10s\"",
+        ))
+        .unwrap();
+        assert_eq!(c.tiering.chunk_quiet, Duration::from_secs(5));
+        assert_eq!(c.tiering.write_wait_timeout, Duration::from_secs(10));
+        assert_invalid(
+            &example_with("max_fetch_fraction = 0.25", "chunk_quiet = \"x\""),
+            "chunk_quiet",
+        );
+        assert_invalid(
+            &example_with("max_fetch_fraction = 0.25", "write_wait_timeout = \"1d\""),
+            "write_wait_timeout",
+        );
+        // Without L2 there is nothing to upload to.
+        assert_invalid(
+            &format!("{MINIMAL_PINNED}[[rule]]\npath = \"/a\"\npolicy = \"pinned\"\nupload_early = true\n"),
+            "upload_early",
+        );
+    }
+
+    #[test]
     fn keep_cache_defaults_to_true() {
         assert!(parse(EXAMPLE).unwrap().keep_cache);
         assert!(parse(MINIMAL_PINNED).unwrap().keep_cache);
@@ -951,6 +1037,8 @@ path = "/srv/tierfs/l1"
                 admit_window: Duration::from_secs(1800),
                 admit_bytes: 64 << 20,
                 max_fetch_fraction: 0.25,
+                chunk_quiet: Duration::from_secs(45),
+                write_wait_timeout: Duration::from_secs(180),
             }
         );
         let rules: Vec<_> = c
@@ -1290,6 +1378,7 @@ path = "/srv/tierfs/l1"
                     path: p(path),
                     policy: *policy,
                     name: None,
+                    upload_early: false,
                 })
                 .collect(),
             default,
@@ -1403,6 +1492,7 @@ path = "/srv/tierfs/l1"
                     path: p(path),
                     policy: Policy::Pinned,
                     name: None,
+                    upload_early: false,
                 }],
                 Policy::Tiered,
             )
