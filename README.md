@@ -194,7 +194,10 @@ not: work in progress shows up as transient differences. It checks
 or a check failed, the report starts with a warning, and the wasted-space
 lists say not to delete anything; delete wasted copies only after a run on
 the unmounted filesystem. Each listed blob comes with the paths of the
-files that use it.
+files that use it. A wasted copy is the store's blob file that its line
+names (`<l1.path>/blobs/..` or `<l2.path>/blobs/..`), never the file of
+the filesystem that uses the blob: that file is fine and must not be
+deleted. Lines of blobs unknown to the metadata name their store file too.
 
 Logs go to stderr. `RUST_LOG` sets the level (`info` by default).
 

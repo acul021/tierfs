@@ -130,7 +130,8 @@ impl LocalDirStore {
         self.blobs_dir().join(&hex[..2])
     }
 
-    fn blob_path(&self, id: BlobId) -> PathBuf {
+    /// The path of the file of blob `id` (committed blobs).
+    pub fn blob_path(&self, id: BlobId) -> PathBuf {
         self.shard_dir(id).join(id.to_hex())
     }
 

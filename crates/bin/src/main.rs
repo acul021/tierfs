@@ -162,7 +162,11 @@ fn run_fsck(config: &Path) -> Result<bool> {
         use std::io::Write;
         writeln!(out, "{note}")?;
     }
-    report.print(&mut out, mounted, Some(&meta))?;
+    let files = fsck::StoreFiles {
+        l1: &l1,
+        l2: l2.as_ref(),
+    };
+    report.print(&mut out, mounted, Some(&meta), Some(&files))?;
     Ok(report.is_clean())
 }
 

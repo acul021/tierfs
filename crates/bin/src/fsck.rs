@@ -20,6 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use tierfs_core::{BlobId, BlobStore, ChunkMap, Error, FileKind, Ino, MetaStore, Result, ROOT_INO};
+use tierfs_store::LocalDirStore;
 
 /// What fsck found. Every list is sorted.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -94,11 +95,15 @@ impl Report {
     /// with `meta`, the paths of the files that use it
     /// (`MetaStore::blob_paths`; blobs unknown to the metadata have none).
     /// `mounted`: a tierfs instance may serve the database right now.
+    /// `files` gives the path of a blob's file in a store: the lines of
+    /// blobs whose store copy is unknown or surplus show it, so that the
+    /// store file, not a file of the filesystem, is what a cleanup removes.
     pub fn print(
         &self,
         out: &mut impl std::io::Write,
         mounted: bool,
         meta: Option<&dyn MetaStore>,
+        files: Option<&StoreFiles<'_>>,
     ) -> std::io::Result<()> {
         if mounted {
             writeln!(
@@ -113,63 +118,142 @@ impl Report {
         } else {
             "wasted space; only valid while the filesystem is not mounted"
         };
-        let l1_unmarked = format!("in L1 but not marked in L1 ({wasted})");
-        let l2_unmarked = format!("in L2 but not marked in L2 ({wasted})");
+        let surplus = |layer: &str| {
+            format!(
+                "in {layer} but not marked in {layer}: the {layer} blob file shown is a \
+                 surplus copy ({wasted}). The files of the filesystem that use the blob \
+                 are fine; do not delete them"
+            )
+        };
+        let l1_unmarked = surplus("L1");
+        let l2_unmarked = surplus("L2");
         writeln!(out, "{} blobs known to the metadata", self.known)?;
+        use Show::{Paths, StoreFile, Surplus};
         let sections = [
-            ("in L1 but unknown to the metadata", &self.l1_unknown),
-            ("in L2 but unknown to the metadata", &self.l2_unknown),
-            ("marked in L1 but missing from L1", &self.l1_missing),
-            ("marked in L2 but missing from L2", &self.l2_missing),
-            ("in neither layer", &self.no_copy),
+            (
+                "in L1 but unknown to the metadata",
+                &self.l1_unknown,
+                StoreFile(Layer::L1),
+            ),
+            (
+                "in L2 but unknown to the metadata",
+                &self.l2_unknown,
+                StoreFile(Layer::L2),
+            ),
+            ("marked in L1 but missing from L1", &self.l1_missing, Paths),
+            ("marked in L2 but missing from L2", &self.l2_missing, Paths),
+            ("in neither layer", &self.no_copy, Paths),
             (
                 "with a dirty chunk that is not in L1 and no L1 file (data lost)",
                 &self.dirty_lost,
+                Paths,
             ),
             (
                 "with a dirty chunk not marked in L1 whose L1 file has the newest data \
                  (the next mount marks it; do not delete the L1 file)",
                 &self.dirty_unmarked,
+                Paths,
             ),
-            (l1_unmarked.as_str(), &self.l1_unmarked),
-            (l2_unmarked.as_str(), &self.l2_unmarked),
+            (l1_unmarked.as_str(), &self.l1_unmarked, Surplus(Layer::L1)),
+            (l2_unmarked.as_str(), &self.l2_unmarked, Surplus(Layer::L2)),
             (
                 "in L1 but not marked in L1, and L2 lacks some chunk \
                  (the L1 file may hold the only copy; keep it)",
                 &self.l1_unmarked_keep,
+                Paths,
             ),
             (
                 "in L2 but not marked in L2, and L1 lacks some chunk \
                  (the L2 blob may hold the only copy; keep it)",
                 &self.l2_unmarked_keep,
+                Paths,
             ),
             (
                 "with a corrupt chunk state (not compared with the stores)",
                 &self.corrupt,
+                Paths,
             ),
         ];
-        for (what, ids) in sections {
+        for (what, ids, show) in sections {
             if ids.is_empty() {
                 continue;
             }
             writeln!(out, "{} blobs {what}:", ids.len())?;
             for id in ids {
-                let paths = meta
+                let paths: Vec<String> = meta
                     .and_then(|m| m.blob_paths(*id).ok())
-                    .unwrap_or_default();
-                if paths.is_empty() {
-                    writeln!(out, "  {id}")?;
-                } else {
-                    let paths: Vec<String> =
-                        paths.iter().map(|p| p.display().to_string()).collect();
-                    writeln!(out, "  {id}  {}", paths.join(", "))?;
-                }
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
+                let file = |layer| {
+                    files
+                        .and_then(|f| f.path(layer, *id))
+                        .map(|p| p.display().to_string())
+                };
+                let line = match (show, paths.is_empty()) {
+                    (Paths, true) => format!("  {id}"),
+                    (Paths, false) => format!("  {id}  {}", paths.join(", ")),
+                    (StoreFile(layer) | Surplus(layer), _) => {
+                        let mut line = format!("  {id}");
+                        if let Some(f) = file(layer) {
+                            let kind = if matches!(show, Surplus(_)) {
+                                "surplus blob file"
+                            } else {
+                                "blob file"
+                            };
+                            line.push_str(&format!("  {kind} {f}"));
+                        }
+                        if !paths.is_empty() {
+                            line.push_str(&format!(
+                                "  (used by {}; keep these files)",
+                                paths.join(", ")
+                            ));
+                        }
+                        line
+                    }
+                };
+                writeln!(out, "{line}")?;
             }
         }
         if self.is_clean() {
             writeln!(out, "no problems found")?;
         }
         Ok(())
+    }
+}
+
+/// A layer of the stores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layer {
+    L1,
+    L2,
+}
+
+/// What a line of `Report::print` shows after the blob id.
+#[derive(Clone, Copy)]
+enum Show {
+    /// The paths of the files that use the blob.
+    Paths,
+    /// The blob's file in the store of the layer.
+    StoreFile(Layer),
+    /// The blob's file in the store of the layer, a surplus copy, and the
+    /// paths of the files that use the blob.
+    Surplus(Layer),
+}
+
+/// The stores, for the paths of their blob files in `Report::print`.
+pub struct StoreFiles<'a> {
+    pub l1: &'a LocalDirStore,
+    pub l2: Option<&'a LocalDirStore>,
+}
+
+impl StoreFiles<'_> {
+    fn path(&self, layer: Layer, id: BlobId) -> Option<std::path::PathBuf> {
+        match layer {
+            Layer::L1 => Some(self.l1.blob_path(id)),
+            Layer::L2 => self.l2.map(|s| s.blob_path(id)),
+        }
     }
 }
 
@@ -319,7 +403,6 @@ mod tests {
     use std::ffi::OsStr;
     use tierfs_core::{LayerUpdate, NewNode, Policy};
     use tierfs_meta::SqliteMeta;
-    use tierfs_store::LocalDirStore;
 
     fn put(s: &LocalDirStore, id: BlobId, data: &[u8]) {
         let f = s.create(id).unwrap();
@@ -432,7 +515,7 @@ mod tests {
         assert_eq!(r.dirty_lost, vec![gone_id]);
         assert!(!r.is_clean());
         let mut out = Vec::new();
-        r.print(&mut out, false, Some(&m)).unwrap();
+        r.print(&mut out, false, Some(&m), None).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains(&stray1.to_hex()));
         // Known blobs show the paths of their files.
@@ -542,7 +625,7 @@ mod tests {
         assert!(r.l1_unmarked.is_empty(), "not wasted space");
         assert!(!r.is_clean());
         let mut out = Vec::new();
-        r.print(&mut out, false, None).unwrap();
+        r.print(&mut out, false, None, None).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("do not delete the L1 file"), "{text}");
     }
@@ -588,7 +671,7 @@ mod tests {
         };
         let text = |mounted: bool| {
             let mut out = Vec::new();
-            r.print(&mut out, mounted, None).unwrap();
+            r.print(&mut out, mounted, None, None).unwrap();
             String::from_utf8(out).unwrap()
         };
         let unmounted = text(false);
@@ -643,7 +726,7 @@ mod tests {
         assert_eq!(r.l2_unmarked_keep, vec![b_id]);
         assert!(r.l2_unmarked.is_empty(), "{r:?}");
         let mut out = Vec::new();
-        r.print(&mut out, false, None).unwrap();
+        r.print(&mut out, false, None, None).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("may hold the only copy"), "{text}");
         // With the other layer complete, the unmarked copies are wasted.
@@ -653,6 +736,37 @@ mod tests {
         assert_eq!(r.l1_unmarked, vec![a_id]);
         assert_eq!(r.l2_unmarked, vec![b_id]);
         assert!(r.l1_unmarked_keep.is_empty() && r.l2_unmarked_keep.is_empty());
+        // The lines name the surplus store file, and the files of the
+        // filesystem only as ones to keep.
+        let files = StoreFiles {
+            l1: &l1,
+            l2: Some(&l2),
+        };
+        let mut out = Vec::new();
+        r.print(&mut out, false, Some(&m), Some(&files)).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let line = |id: BlobId| {
+            text.lines()
+                .find(|l| l.starts_with(&format!("  {id}")))
+                .unwrap_or_else(|| panic!("no line of {id}: {text}"))
+                .to_string()
+        };
+        let a_file = l1.blob_path(a_id).display().to_string();
+        let b_file = l2.blob_path(b_id).display().to_string();
+        assert!(a_file.starts_with(&d1.path().display().to_string()));
+        assert_eq!(
+            line(a_id),
+            format!("  {a_id}  surplus blob file {a_file}  (used by /a; keep these files)")
+        );
+        assert_eq!(
+            line(b_id),
+            format!("  {b_id}  surplus blob file {b_file}  (used by /b; keep these files)")
+        );
+        assert_eq!(
+            text.matches("are fine; do not delete them").count(),
+            2,
+            "{text}"
+        );
     }
 
     /// Fails `chunks` of one blob with the error the function makes,
@@ -786,7 +900,7 @@ mod tests {
         assert!(r.l1_unknown.is_empty(), "a corrupt blob is still known");
         assert!(!r.is_clean());
         let mut out = Vec::new();
-        r.print(&mut out, false, None).unwrap();
+        r.print(&mut out, false, None, None).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("corrupt chunk state"), "{text}");
         assert!(text.contains(&bad.to_string()), "{text}");
