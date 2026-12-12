@@ -4425,6 +4425,7 @@ fn failed_l2_reopen_fails_the_read_instead_of_serving_old_bytes() {
 }
 
 mod chunks;
+mod noop;
 
 #[test]
 fn an_eviction_with_open_readers_does_not_wait_for_the_table_of_states() {

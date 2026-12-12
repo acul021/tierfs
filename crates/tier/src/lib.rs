@@ -444,6 +444,8 @@ use tierfs_metrics::{Admission, Metrics, RuleLabel};
 
 mod admission;
 mod chunked;
+#[cfg(any(test, feature = "test-hooks"))]
+mod hooks;
 
 use admission::{AdmitRule, BlobInfo, Episodes, Note, Reason};
 use chunked::ChunkCell;

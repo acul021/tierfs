@@ -399,9 +399,9 @@ The CI workflow has three jobs:
   `cargo clippy --workspace --all-targets --all-features -- -D warnings`.
 - `test` runs `cargo test --workspace --all-features`.
 - `mount` installs `fuse3`, checks that `/dev/fuse` exists, runs the ignored
-  mount tests (`cargo test --workspace --all-features -- --ignored`), builds
-  the `tierfs` binary and runs `tests/e2e.sh` with `TIERFS_BIN` set to the
-  debug binary.
+  mount tests (`cargo test --workspace --all-features -- --ignored --skip
+  noop`), builds the `tierfs` binary and runs `tests/e2e.sh` and
+  `tests/e2e_noop.sh` with `TIERFS_BIN` set to the debug binary.
 
 The `mount` job is required. GitHub-hosted Ubuntu runners are virtual
 machines with `/dev/fuse` and passwordless sudo, so a real FUSE mount is
@@ -611,14 +611,30 @@ This is a draft. Among others:
 
 ```sh
 cargo test --workspace --all-features
-cargo test --workspace --all-features -- --ignored   # mount tests
+cargo test --workspace --all-features -- --ignored --skip noop   # mount tests
 tests/e2e.sh                                          # real mount in a temp dir
+tests/e2e_noop.sh                                     # operations that change no data
 ```
 
 `tests/e2e.sh` needs `/dev/fuse`, `fusermount3`, `curl` and `sha256sum`. It
 mounts in a temporary directory with a local directory as an encrypted L2,
 and always unmounts, also on failure. Set `TIERFS_BIN` to test an existing
 binary and `E2E_KEEP=1` to keep the work directory.
+
+The no-op suites check that operations which leave a file's bytes as they
+are (open and close, `fsync`, attribute changes, renames, links, reads,
+whole-file copies, `fallocate` inside the size, truncation to the current
+size) cause no upload, no fetch beyond the bytes read, no dirty chunk and
+no new write time. They run for five states of a file: evicted, clean in
+both layers, partly punched (`upload_early`), pinned and never uploaded,
+and written within `upload_delay`. The engine suite is in
+`crates/tier/src/tests/noop.rs`, the FUSE suite in
+`crates/fuse/src/noop_tests.rs` (feature `real-tier`), and
+`tests/e2e_noop.sh` makes the same syscalls on a real mount (it also needs
+`python3`). Known bugs and documented costs that the property flags are
+ignored tests whose reason starts with `bug:` or `design:`. They fail by
+intent, which is why the mount tests skip the modules named `noop`.
+`E2E_KNOWN_BUGS=1 tests/e2e_noop.sh` runs the known bugs on the mount.
 
 ## License
 
