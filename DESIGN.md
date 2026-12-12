@@ -242,7 +242,8 @@ while any inode that uses it is pinned.
 Open read handles do not keep a blob in L1. The evictor marks the blob as
 not in L1, bumps an eviction counter of the blob, checks once more that no
 writer appeared and nothing was written (and undoes the eviction if one
-did), and deletes the L1 copy. A handle that reads from L1 compares that
+did), and deletes the L1 copy. The undo marks in L1 exactly the chunks that
+were in L1 before; chunks punched out earlier stay out. A handle that reads from L1 compares that
 counter with the value it saw when it opened the L1 file, one atomic load
 per read. When the value changed, it drops the L1 file and reads from L2,
 or from a new L1 copy if the blob was fetched back meanwhile. Idle handles

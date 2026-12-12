@@ -1046,6 +1046,11 @@ impl Tier {
         free: &mut i128,
     ) -> Result<u64> {
         let id = claim.id;
+        // A pending undo of an eviction or an upload may still change the
+        // bits: the metadata says nothing reliable until it is written.
+        if !self.repair_one(id) {
+            return Ok(0);
+        }
         let cell = self.chunk_cell(id)?;
         self.refresh_cell(&cell)?;
         // Readers in the middle of a read keep the blob for this pass.

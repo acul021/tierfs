@@ -643,6 +643,23 @@ impl MetaStore for FakeMeta {
         }
         Ok(())
     }
+    /// Runs the `on_update_layers` hook as for `L1_BACK`, the whole-blob
+    /// update it stands in for.
+    fn restore_l1(&self, id: BlobId, l1: &tierfs_core::Bits) -> Result<()> {
+        let hook = lock(&self.on_update_layers).clone();
+        if let Some(h) = &hook {
+            h(id, L1_BACK, Phase::Before)?;
+        }
+        {
+            let mut s = lock(&self.s);
+            s.map_mut(id).ok_or(Error::NotFound)?.restore_l1(l1);
+            s.sync(id);
+        }
+        if let Some(h) = &hook {
+            h(id, L1_BACK, Phase::After).ok();
+        }
+        Ok(())
+    }
     fn record_write(&self, id: BlobId, size: u64, now: SystemTime) -> Result<()> {
         let mut s = lock(&self.s);
         let map = s.map_mut(id).ok_or(Error::NotFound)?;
@@ -2008,7 +2025,7 @@ fn upload_undo_failing_until_shutdown_is_repaired() {
     });
     assert_eq!(e.tier.upload_pass().expect("upload"), 0);
     assert!(!e.meta.state(A).dirty, "metadata is wrong for now");
-    assert_eq!(lock(&e.tier.repair).get(&A), Some(&DIRTY_AGAIN));
+    assert_eq!(lock(&e.tier.repair).get(&A), Some(&DIRTY_AGAIN.into()));
     e.tier.stop.store(false, Ordering::SeqCst);
 
     // While the repair keeps failing, eviction leaves the blob alone.
@@ -2159,7 +2176,10 @@ fn evict_undo_failing_until_shutdown_is_repaired() {
     assert_eq!(e.tier.evict_pass().expect("evict"), 0);
     assert!(e.l1.has(A), "L1 copy kept");
     assert!(!e.meta.state(A).in_l1, "metadata is wrong for now");
-    assert_eq!(lock(&e.tier.repair).get(&A), Some(&L1_BACK));
+    assert_eq!(
+        lock(&e.tier.repair).get(&A),
+        Some(&Repair::l1_back(tierfs_core::Bits::new(1, true)))
+    );
 
     // Opening the blob repairs first and then reads from L1.
     e.tier.stop.store(false, Ordering::SeqCst);
@@ -2275,7 +2295,7 @@ fn ensure_l1_refuses_while_a_repair_is_pending() {
     e.l1.put(A, b"newer");
     e.l2.put(A, b"older");
     e.meta.add_blob(A, 5, false, true, false, 0);
-    lock(&e.tier.repair).insert(A, L1_BACK);
+    lock(&e.tier.repair).insert(A, L1_BACK.into());
     let broken = Arc::new(AtomicBool::new(true));
     let b = Arc::clone(&broken);
     set_layers_hook(&e, move |_, _, _, phase| {
@@ -2314,7 +2334,7 @@ fn evict_delete_retry_waits_for_a_pending_repair() {
     // valid after all.
     e.meta.update_layers(id, L1_OFF).expect("update");
     lock(&e.tier.evict_retry).insert(id);
-    lock(&e.tier.repair).insert(id, L1_BACK);
+    lock(&e.tier.repair).insert(id, L1_BACK.into());
     let broken = Arc::new(AtomicBool::new(true));
     let b = Arc::clone(&broken);
     set_layers_hook(&e, move |_, _, _, phase| {
@@ -2369,7 +2389,7 @@ fn shutdown_finishes_pending_repairs() {
     let e = env();
     e.l1.put(A, b"x");
     e.meta.add_blob(A, 1, true, true, false, 0);
-    lock(&e.tier.repair).insert(A, DIRTY_AGAIN);
+    lock(&e.tier.repair).insert(A, DIRTY_AGAIN.into());
     e.tier.shutdown();
     assert!(lock(&e.tier.repair).is_empty());
     assert!(e.meta.state(A).dirty);
@@ -2379,7 +2399,7 @@ fn shutdown_finishes_pending_repairs() {
 fn finish_repairs_gives_up_after_the_grace_time() {
     let e = env();
     e.meta.add_blob(A, 1, true, true, false, 0);
-    lock(&e.tier.repair).insert(A, DIRTY_AGAIN);
+    lock(&e.tier.repair).insert(A, DIRTY_AGAIN.into());
     set_layers_hook(&e, |_, _, _, phase| {
         if phase == Phase::Before {
             return Err(Error::Other("injected failure".into()));

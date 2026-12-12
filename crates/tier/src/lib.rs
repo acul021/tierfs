@@ -388,8 +388,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use log::{debug, error, info, warn};
 use tierfs_core::{
-    BlobFile, BlobId, BlobState, BlobStore, Error, Ino, Layer, LayerRole, LayerSpace, LayerUpdate,
-    MetaStore, Released, Result, Space, MAX_FILE_SIZE,
+    Bits, BlobFile, BlobId, BlobState, BlobStore, Error, Ino, Layer, LayerRole, LayerSpace,
+    LayerUpdate, MetaStore, Released, Result, Space, MAX_FILE_SIZE,
 };
 use tierfs_metrics::{Admission, Metrics, RuleLabel};
 
@@ -407,6 +407,59 @@ const UPLOAD_BATCH: usize = 64;
 const EVICT_BATCH: usize = 1024;
 /// A handle reports reads to `record_access` at most this often.
 const ACCESS_INTERVAL: Duration = Duration::from_secs(1);
+/// A layer change that undoes an optimistic flip (`undo_layers`), or a
+/// pending one in `Tier::repair`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Repair {
+    /// Chunks whose `l1` bit is set again, applied first: the chunks that
+    /// were in L1 before an eviction. Never a whole-blob `in_l1 = true`,
+    /// which would also mark chunks in L1 that were punched before.
+    l1: Option<Bits>,
+    /// Whole-blob flags, applied after `l1`.
+    update: LayerUpdate,
+}
+
+impl From<LayerUpdate> for Repair {
+    fn from(update: LayerUpdate) -> Self {
+        Repair { l1: None, update }
+    }
+}
+
+impl Repair {
+    /// The undo of an eviction that found the chunks `l1` in L1.
+    fn l1_back(l1: Bits) -> Self {
+        Repair {
+            l1: Some(l1),
+            update: LayerUpdate::default(),
+        }
+    }
+
+    /// Adds a later fix on top of this one: its values win.
+    fn merge(&mut self, later: &Repair) {
+        if let Some(b) = &later.l1 {
+            self.update.in_l1 = None;
+            self.l1 = Some(match self.l1.take() {
+                Some(mut old) if old.len() == b.len() => {
+                    for i in 0..b.len() {
+                        if b.get(i) {
+                            old.set(i, true);
+                        }
+                    }
+                    old
+                }
+                _ => b.clone(),
+            });
+        }
+        if later.update.in_l1.is_some() {
+            self.l1 = None;
+        }
+        let u = later.update;
+        self.update.in_l1 = u.in_l1.or(self.update.in_l1);
+        self.update.in_l2 = u.in_l2.or(self.update.in_l2);
+        self.update.dirty = u.dirty.or(self.update.dirty);
+    }
+}
+
 /// How long `shutdown` keeps retrying pending layer-flag repairs.
 const REPAIR_GRACE: Duration = Duration::from_secs(10);
 /// How often a write retries copy on write when the blob keeps changing.
@@ -656,7 +709,7 @@ pub struct Tier {
     fills: Mutex<HashSet<BlobId>>,
     /// Layer flag fixes that could not be written before shutdown (the undo
     /// of an optimistic flip). Applied before the blob is used again.
-    repair: Mutex<HashMap<BlobId, LayerUpdate>>,
+    repair: Mutex<HashMap<BlobId, Repair>>,
     /// Bumped after every completed fetch into L1. Lets handles reading
     /// from L2 skip the metadata check until something was fetched.
     fetch_gen: AtomicU64,
@@ -1438,9 +1491,9 @@ impl Tier {
             std::thread::sleep(delay);
             delay = (delay * 2).min(Duration::from_secs(1));
         }
-        for (id, update) in lock(&self.repair).iter() {
+        for (id, repair) in lock(&self.repair).iter() {
             error!(
-                "tier: abandoned layer flag repair of blob {id} ({update:?}): \
+                "tier: abandoned layer flag repair of blob {id} ({repair:?}): \
                  metadata may be wrong, run tierfs fsck"
             );
         }
@@ -1582,7 +1635,7 @@ impl Tier {
     /// and fails with `Error::NoSpace` if the blob still does not fit.
     pub fn ensure_l1(&self, id: BlobId) -> Result<()> {
         if !self.repair_one(id) {
-            // A pending in_l1 = true repair means L1 may hold newer data than
+            // A pending undo of an eviction means L1 may hold newer data than
             // L2: a fetch would overwrite it.
             return Err(Error::Other(format!(
                 "layer flags of blob {id} need repair"
@@ -2829,7 +2882,7 @@ impl Tier {
         let id = claim.id;
         let l2 = self.l2.as_ref().ok_or(Error::NotFound)?;
         if !self.repair_one(id) {
-            // A pending in_l1 = true repair means L1 may hold newer data
+            // A pending undo of an eviction means L1 may hold newer data
             // than L2: a fetch would overwrite it.
             return Err(Error::Other(format!(
                 "layer flags of blob {id} need repair"
@@ -3447,7 +3500,7 @@ impl Tier {
         };
         if let Err(e) = self.apply_layers(id, clean) {
             // We cannot tell whether the update was applied.
-            self.undo_layers(claim, dirty_again);
+            self.undo_layers(claim, dirty_again.into());
             return Err(e);
         }
         // A writer may have registered or written between the check and the
@@ -3469,7 +3522,7 @@ impl Tier {
             }
             Ok(true) | Err(_) => {
                 info!("tier: blob {id} may have changed during upload, marking dirty again");
-                self.undo_layers(claim, dirty_again);
+                self.undo_layers(claim, dirty_again.into());
                 raced(len);
                 Ok(false)
             }
@@ -3484,7 +3537,7 @@ impl Tier {
     ///
     /// Gives up without a repair entry once a delete cancelled the claim:
     /// the blob is going away.
-    fn undo_layers(&self, claim: &Claim<'_>, update: LayerUpdate) -> bool {
+    fn undo_layers(&self, claim: &Claim<'_>, fix: Repair) -> bool {
         let id = claim.id;
         let mut delay = Duration::from_millis(10);
         loop {
@@ -3492,16 +3545,12 @@ impl Tier {
                 debug!("tier: undo of layer flags of {id} dropped, blob is being deleted");
                 return false;
             }
-            match self.apply_layers(id, update) {
+            match self.apply_repair(id, &fix) {
                 Ok(()) | Err(Error::NotFound) => return true,
                 Err(e) => {
                     warn!("tier: undo of layer flags of {id} failed: {e}");
                     if self.stopping() {
-                        let mut repair = lock(&self.repair);
-                        let u = repair.entry(id).or_default();
-                        u.in_l1 = update.in_l1.or(u.in_l1);
-                        u.in_l2 = update.in_l2.or(u.in_l2);
-                        u.dirty = update.dirty.or(u.dirty);
+                        lock(&self.repair).entry(id).or_default().merge(&fix);
                         error!("tier: layer flags of {id} left for repair");
                         return false;
                     }
@@ -3515,13 +3564,19 @@ impl Tier {
     /// Applies a pending repair of `id`. Returns false if one is still
     /// pending afterwards.
     fn repair_one(&self, id: BlobId) -> bool {
-        let Some(update) = lock(&self.repair).get(&id).copied() else {
+        let Some(fix) = lock(&self.repair).get(&id).cloned() else {
             return true;
         };
-        match self.apply_layers(id, update) {
+        match self.apply_repair(id, &fix) {
             Ok(()) | Err(Error::NotFound) => {
-                lock(&self.repair).remove(&id);
-                if update.in_l1 == Some(true) {
+                {
+                    // A newer entry (merged in meanwhile) stays.
+                    let mut repair = lock(&self.repair);
+                    if repair.get(&id) == Some(&fix) {
+                        repair.remove(&id);
+                    }
+                }
+                if fix.l1.is_some() || fix.update.in_l1 == Some(true) {
                     // Handles reading from L2 may switch to L1 now.
                     self.fetch_gen.fetch_add(1, Ordering::SeqCst);
                 }
@@ -3533,6 +3588,26 @@ impl Tier {
                 false
             }
         }
+    }
+
+    /// Writes a fix to the metadata: first the saved `l1` bits, then the
+    /// whole-blob flags; then reloads the blob's cell (see `apply_layers`).
+    fn apply_repair(&self, id: BlobId, fix: &Repair) -> Result<()> {
+        if let Some(l1) = &fix.l1 {
+            let r = self.meta.restore_l1(id, l1);
+            self.cells_gen.fetch_add(1, Ordering::SeqCst);
+            if let Some(cell) = lock(&self.chunks).get(&id).cloned() {
+                match self.refresh_cell(&cell) {
+                    Ok(()) | Err(Error::NotFound) => {}
+                    Err(e) => warn!("tier: reloading the chunk state of {id} failed: {e}"),
+                }
+            }
+            r?;
+        }
+        if fix.update != LayerUpdate::default() {
+            self.apply_layers(id, fix.update)?;
+        }
+        Ok(())
     }
 
     fn repair_all(&self) {
@@ -3662,14 +3737,13 @@ impl Tier {
         let st = self.meta.blob(id)?;
         // A blob with punched chunks (`in_l1` false, the rest in L1) goes
         // whole as well.
-        let in_l1 = st.in_l1 || (!st.dirty && self.meta.chunks(id)?.l1.any());
-        if !in_l1 || !st.in_l2 || st.dirty || st.is_pinned() {
+        let map = self.meta.chunks(id)?;
+        if !map.l1.any() || !st.in_l2 || st.dirty || st.is_pinned() {
             return Ok(false);
         }
-        let back = LayerUpdate {
-            in_l1: Some(true),
-            ..Default::default()
-        };
+        // The undo brings back exactly the chunks that are in L1 now: the
+        // punched ones stay out (their L1 file has a hole there).
+        let back = Repair::l1_back(map.l1.clone());
         if let Err(e) = self.apply_layers(
             id,
             LayerUpdate {
@@ -3678,7 +3752,7 @@ impl Tier {
             },
         ) {
             // We cannot tell whether the update was applied.
-            self.undo_layers(claim, back);
+            self.undo_layers(claim, back.clone());
             return Err(e);
         }
         // From here on, a state that opens the blob sees in_l1 = false (it

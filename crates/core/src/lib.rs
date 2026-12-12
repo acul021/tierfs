@@ -454,6 +454,16 @@ pub trait MetaStore: Send + Sync {
         }
         self.update_layers(id, map.layers())
     }
+    /// Sets the `l1` bit of the chunks of blob `id` whose bit is set in
+    /// `l1` ([`ChunkMap::restore_l1`]) and derives the flags, in one
+    /// transaction: the undo of a whole-blob eviction, which must not mark
+    /// chunks in L1 that were punched before it. The default reads the bits
+    /// and writes them back with `write_chunks`.
+    fn restore_l1(&self, id: BlobId, l1: &Bits) -> Result<()> {
+        let mut map = self.chunks(id)?;
+        map.restore_l1(l1);
+        self.write_chunks(id, &map, None)
+    }
     /// Like `write_chunks(id, map, None)`, and stores the digests of the
     /// given chunks (index, digest) in the same transaction: the digests of
     /// what an upload wrote to L2. A digest describes the L2 copy of its

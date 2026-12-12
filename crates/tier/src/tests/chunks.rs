@@ -1243,3 +1243,85 @@ fn re_uploads_and_refills_are_counted() {
         "tierfs_chunks_reuploaded_total{rule=\"default\"} 2"
     ));
 }
+
+#[test]
+fn the_undo_of_an_eviction_restores_only_the_chunks_that_were_in_l1() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 1);
+    punched_tiered_file(&e, &data);
+    let before = e.meta.map(E).l1;
+    // A writer registers in the eviction window: the evictor undoes the
+    // flip.
+    set_layers_hook(&e, |tier, id, u, phase| {
+        if phase == Phase::After && u.in_l1 == Some(false) {
+            tier.register(id, 1, 1);
+        }
+        Ok(())
+    });
+    // Without the second stage, which would punch the chunks again.
+    e.tier.punch_unsupported.store(true, Ordering::SeqCst);
+    assert_eq!(e.tier.evict_to(u64::MAX, u64::MAX, 0).unwrap(), 0);
+    *lock(&e.meta.on_update_layers) = None;
+    let _ = e.tier.unregister(E, 1, 1);
+    // The punched chunks are still out of L1.
+    assert_eq!(e.meta.map(E).l1, before);
+    let r = e.tier.open_ino(EINO, false).expect("open");
+    assert_eq!(read_range(&r, 0, data.len()), data);
+}
+
+#[test]
+fn a_failed_undo_of_an_eviction_leaves_a_repair_of_the_saved_chunks() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 5);
+    punched_tiered_file(&e, &data);
+    let before = e.meta.map(E).l1;
+    set_layers_hook(&e, |tier, id, u, phase| {
+        if phase == Phase::After && u.in_l1 == Some(false) {
+            tier.register(id, 1, 1);
+        }
+        if phase == Phase::Before && u == L1_BACK {
+            tier.stop.store(true, Ordering::SeqCst);
+            return Err(Error::Other("injected undo failure".into()));
+        }
+        Ok(())
+    });
+    e.tier.punch_unsupported.store(true, Ordering::SeqCst);
+    assert_eq!(e.tier.evict_to(u64::MAX, u64::MAX, 0).unwrap(), 0);
+    *lock(&e.meta.on_update_layers) = None;
+    e.tier.stop.store(false, Ordering::SeqCst);
+    let _ = e.tier.unregister(E, 1, 1);
+    assert_eq!(
+        lock(&e.tier.repair).get(&E),
+        Some(&Repair::l1_back(before.clone()))
+    );
+    assert!(!e.meta.map(E).l1.any(), "metadata is wrong for now");
+    e.tier.repair_all();
+    assert!(lock(&e.tier.repair).is_empty());
+    assert_eq!(e.meta.map(E).l1, before);
+    let r = e.tier.open_ino(EINO, false).expect("open");
+    assert_eq!(read_range(&r, 0, data.len()), data);
+}
+
+#[test]
+fn the_second_stage_skips_a_blob_with_a_pending_repair() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 6);
+    let w = early_file(&e, &data);
+    e.tier.upload_pass().expect("upload");
+    // An upload's undo (L1 is newer than L2) is still pending.
+    lock(&e.tier.repair).insert(E, DIRTY_AGAIN.into());
+    set_layers_hook(&e, |_, _, u, phase| {
+        if phase == Phase::Before && u == DIRTY_AGAIN {
+            return Err(Error::Other("still failing".into()));
+        }
+        Ok(())
+    });
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).expect("punch"), 0);
+    assert!(e.meta.map(E).l1.all());
+    *lock(&e.meta.on_update_layers) = None;
+    // Once it is written, nothing is clean to punch.
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).expect("punch"), 0);
+    assert!(lock(&e.tier.repair).is_empty());
+    assert!(e.meta.map(E).dirty.all());
+    drop(w);
+}

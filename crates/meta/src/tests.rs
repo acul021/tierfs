@@ -1427,3 +1427,36 @@ fn dirty_chunk_counts_of_uploaded_blobs() {
     uploaded(&m, tid);
     assert_eq!(m.dirty_chunk_counts(10).unwrap(), vec![(aid, 2)]);
 }
+
+#[test]
+fn restore_l1_sets_only_the_saved_bits() {
+    let m = meta();
+    let f = mkfile(&m, ROOT_INO, "f", Policy::Tiered);
+    let id = m.blob_of(f).unwrap();
+    m.record_write(id, 3 * MB4 + 1, t(5)).unwrap();
+    let mut map = m.chunks(id).unwrap();
+    for i in 0..4 {
+        map.l2.set(i, true);
+        map.dirty.set(i, false);
+    }
+    map.l1.set(0, false);
+    map.l1.set(2, false);
+    m.write_chunks(id, &map, None).unwrap();
+    let saved = map.l1.clone();
+    m.update_layers(
+        id,
+        LayerUpdate {
+            in_l1: Some(false),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!m.chunks(id).unwrap().l1.any());
+    m.restore_l1(id, &saved).unwrap();
+    assert_eq!(m.chunks(id).unwrap().l1, saved);
+    assert!(!m.blob(id).unwrap().in_l1);
+    assert!(matches!(
+        m.restore_l1(BlobId(7), &saved),
+        Err(Error::NotFound)
+    ));
+}

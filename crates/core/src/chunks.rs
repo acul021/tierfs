@@ -298,7 +298,9 @@ impl ChunkMap {
     }
 
     /// Applies a whole-blob change: each given flag sets the bit of every
-    /// chunk.
+    /// chunk, except that `dirty = true` marks only the chunks in L1 (after
+    /// `in_l1` is applied): a dirty chunk is in L1, and a chunk punched out
+    /// of L1 has no newer bytes there.
     pub fn apply(&mut self, u: LayerUpdate) {
         if let Some(v) = u.in_l1 {
             self.l1.fill(v);
@@ -306,8 +308,28 @@ impl ChunkMap {
         if let Some(v) = u.in_l2 {
             self.l2.fill(v);
         }
-        if let Some(v) = u.dirty {
-            self.dirty.fill(v);
+        match u.dirty {
+            Some(true) => {
+                for i in 0..self.count() {
+                    if self.l1.get(i) {
+                        self.dirty.set(i, true);
+                    }
+                }
+            }
+            Some(false) => self.dirty.fill(false),
+            None => {}
+        }
+    }
+
+    /// Sets the `l1` bit of every chunk whose bit is set in `l1` (the bits
+    /// of an earlier state; bits past the current chunks are ignored).
+    /// Undoes a whole-blob eviction without marking chunks in L1 that were
+    /// punched before it.
+    pub fn restore_l1(&mut self, l1: &Bits) {
+        for i in 0..self.count().min(l1.len()) {
+            if l1.get(i) {
+                self.l1.set(i, true);
+            }
         }
     }
 
@@ -478,6 +500,29 @@ mod tests {
         let mut m = ChunkMap::uniform(0, Geometry::DEFAULT, true, true, false);
         m.resize(5);
         assert!(m.dirty.get(0));
+    }
+
+    #[test]
+    fn apply_marks_only_chunks_in_l1_dirty_and_restore_l1_sets_saved_bits() {
+        let mut m = ChunkMap::uniform(3 * M, Geometry::DEFAULT, true, true, false);
+        m.l1.set(1, false);
+        let saved = m.l1.clone();
+        m.apply(LayerUpdate {
+            dirty: Some(true),
+            ..Default::default()
+        });
+        assert!(m.dirty.get(0) && !m.dirty.get(1) && m.dirty.get(2));
+        m.apply(LayerUpdate {
+            in_l1: Some(false),
+            dirty: Some(false),
+            ..Default::default()
+        });
+        m.restore_l1(&saved);
+        assert_eq!(m.l1, saved);
+        // Saved bits of chunks that no longer exist are ignored.
+        let mut short = ChunkMap::uniform(M, Geometry::DEFAULT, false, true, false);
+        short.restore_l1(&Bits::new(3, true));
+        assert!(short.l1.all() && short.l1.len() == 1);
     }
 
     #[test]

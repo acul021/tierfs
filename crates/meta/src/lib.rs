@@ -1588,6 +1588,15 @@ impl MetaStore for SqliteMeta {
         })
     }
 
+    fn restore_l1(&self, id: BlobId, l1: &Bits) -> Result<()> {
+        self.write(|c| {
+            let mut map = load_map(c, id)?;
+            map.restore_l1(l1);
+            store_map(c, id, &map)?;
+            Ok(())
+        })
+    }
+
     fn write_chunks_hashed(
         &self,
         id: BlobId,
