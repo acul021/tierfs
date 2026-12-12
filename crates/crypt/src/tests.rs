@@ -97,6 +97,13 @@ impl BlobFile for MemFile {
     fn sync(&self) -> Result<()> {
         Ok(())
     }
+    fn punch_hole(&self, offset: u64, len: u64) -> Result<()> {
+        let mut data = self.data.lock().unwrap();
+        let start = (offset as usize).min(data.len());
+        let end = (offset.saturating_add(len) as usize).min(data.len());
+        data[start..end].fill(0);
+        Ok(())
+    }
 }
 
 impl MemStore {
@@ -1247,4 +1254,109 @@ fn allocated_approximates_plaintext_bytes() {
     make_blob(&enc, id, &vec![3u8; 2 * C + 100]);
     // MemStore counts its whole buffer as allocated (the default impl).
     assert_eq!(enc.allocated(id).unwrap(), 2 * C as u64 + 100);
+}
+
+#[test]
+fn punch_hole_frees_whole_chunks_only() {
+    let (mem, enc) = setup();
+    let id = BlobId(900);
+    let data = pattern(5 * CHUNK + 100, 3);
+    make_blob(&enc, id, &data);
+    let f = enc.open(id, true).unwrap();
+    // Covers chunk 1 fully and parts of chunks 0 and 2.
+    f.punch_hole(CHUNK_SIZE - 10, CHUNK_SIZE + 20).unwrap();
+    // Covers chunks 3 and 4 and the short last chunk 5.
+    let raw_before = mem.raw(id);
+    f.punch_hole(3 * CHUNK_SIZE, 10 * CHUNK_SIZE).unwrap();
+    assert_eq!(f.len().unwrap(), data.len() as u64);
+    let got = read_all(&*f).unwrap();
+    let mut want = data.clone();
+    want[CHUNK..2 * CHUNK].fill(0);
+    want[3 * CHUNK..].fill(0);
+    assert_eq!(got, want);
+    let raw = mem.raw(id);
+    assert_eq!(
+        raw.len(),
+        raw_before.len(),
+        "punching keeps the inner length"
+    );
+    assert!(chunk_area(&raw, 1).iter().all(|&b| b == 0));
+    assert!(chunk_area(&raw, 0).iter().any(|&b| b != 0));
+    assert!(chunk_area(&raw, 2).iter().any(|&b| b != 0));
+    // A write into a punched chunk encrypts it again.
+    f.write_at(b"xyz", CHUNK_SIZE + 5).unwrap();
+    let got = read_all(&*f).unwrap();
+    assert_eq!(&got[CHUNK + 5..CHUNK + 8], b"xyz");
+    assert!(got[CHUNK..CHUNK + 5].iter().all(|&b| b == 0));
+}
+
+/// The tier engine uploads a blob to L2 in pieces (4 MiB chunks there; two
+/// encrypted chunks here), in any order, while the source keeps growing:
+/// it sets the length of the L2 blob to the current source length and then
+/// writes one piece. Every piece written before must read back intact,
+/// unless it holds the old length (its encrypted tail is rewritten on
+/// growth, and the engine keeps such a piece dirty).
+#[test]
+fn piecewise_upload_out_of_order_while_growing() {
+    let (mem, enc) = setup();
+    let id = BlobId(901);
+    let piece = 2 * CHUNK;
+    let f = enc.create(id).unwrap();
+    f.sync().unwrap();
+    drop(f);
+    enc.commit(id).unwrap();
+    let f = enc.open(id, true).unwrap();
+    let mut src = pattern(3 * piece + 777, 9);
+    // (source length at the time, piece index)
+    let steps: [(usize, usize); 6] = [
+        (2 * piece + 500, 1),
+        (2 * piece + 500, 2),
+        (3 * piece + 777, 0),
+        (3 * piece + 777, 2),
+        (3 * piece + 777, 3),
+        (3 * piece + 777, 1),
+    ];
+    let mut uploaded: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut old_len = 0usize;
+    for (round, &(len, p)) in steps.iter().enumerate() {
+        // The source changes between rounds (a writer), also in pieces
+        // uploaded before.
+        src[round * 3] ^= 0x55;
+        let raw_before = mem.raw(id);
+        f.set_len(len as u64).unwrap();
+        let a = p * piece;
+        let b = ((p + 1) * piece).min(len);
+        f.write_at(&src[a..b], a as u64).unwrap();
+        f.sync().unwrap();
+        uploaded.retain(|(q, _)| *q != p);
+        uploaded.push((p, src[a..b].to_vec()));
+        // Every piece uploaded so far reads back as uploaded, also through
+        // a fresh handle (a reader). The piece that held the old length
+        // got its encrypted tail rewritten, with the same plaintext.
+        let reader = enc.open(id, false).unwrap();
+        for (q, bytes) in &uploaded {
+            let mut buf = vec![0u8; bytes.len()];
+            assert_eq!(
+                reader.read_at(&mut buf, (q * piece) as u64).unwrap(),
+                bytes.len()
+            );
+            assert_eq!(&buf, bytes, "piece {q} after round {round}");
+        }
+        // Pieces other than the written one and the one holding the old
+        // length keep their ciphertext on disk.
+        for q in 0..p {
+            if q == old_len / piece {
+                continue;
+            }
+            let (s, e) = (
+                (HEADER_SIZE + (q * 2) as u64 * SLOT_SIZE) as usize,
+                (HEADER_SIZE + (q * 2 + 2) as u64 * SLOT_SIZE) as usize,
+            );
+            let now = mem.raw(id);
+            if e <= raw_before.len() && e <= now.len() {
+                assert_eq!(raw_before[s..e], now[s..e], "piece {q} re-encrypted");
+            }
+        }
+        old_len = len;
+    }
 }

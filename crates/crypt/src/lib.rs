@@ -116,13 +116,40 @@
 //! Handles from different store instances or processes are not coordinated
 //! and would see a stale cache.
 //!
+//! # Writing a blob in pieces
+//!
+//! The tier engine uploads a blob to L2 chunk by chunk (4 MiB of plaintext,
+//! 64 encrypted chunks), in any order and while the source still grows. It
+//! writes into the committed blob in place: `create` and `commit` once,
+//! then for each piece `set_len` to the current source length and
+//! `write_at` of the piece, then `sync`. The format needs nothing extra for
+//! this:
+//!
+//! - The salt stays the same for the life of the committed blob, and the
+//!   associated data binds the chunk index, so a piece can be written at
+//!   any time and position.
+//! - Chunks never written read as holes (zeros). The engine never reads a
+//!   piece it has not marked as uploaded, so a hole is never mistaken for
+//!   data.
+//! - Every chunk except the physically last one is stored full. Growing
+//!   the blob re-encrypts only the partial chunk at the old length, with
+//!   the same plaintext. The engine keeps the piece that holds that length
+//!   dirty (and in L1) until it is uploaded again, so a crash in the middle
+//!   of that rewrite never hits a piece it reads from L2.
+//! - A piece is marked as uploaded only after `sync` returned, so after a
+//!   crash a marked piece holds complete chunks and the header covers it.
+//!
+//! [`BlobFile::punch_hole`] of an encrypted file punches the slots of the
+//! chunks that lie entirely inside the range: they become holes.
+//!
 //! # Integrity limits
 //!
 //! The format detects forged, moved and spliced data, with these exceptions:
 //!
-//! - in-place rollback of a chunk: a blob edited in place (L1 random writes)
-//!   keeps its salt, so an older ciphertext of chunk `i` from the same file
-//!   still authenticates at position `i`.
+//! - in-place rollback of a chunk: a blob edited in place (L1 random writes,
+//!   and L2 blobs uploaded or re-uploaded piece by piece) keeps its salt, so
+//!   an older ciphertext of chunk `i` from the same file still authenticates
+//!   at position `i`.
 //! - whole-file rollback: an entire older version of the file (header and
 //!   chunks together) is accepted.
 //! - header slot rollback: damaging the newer header slot rolls the length
@@ -1073,6 +1100,34 @@ impl BlobFile for EncryptedFile {
 
     fn sync(&self) -> Result<()> {
         self.inner.sync()
+    }
+
+    /// Punches the slots of the chunks that lie entirely inside the range
+    /// and inside the plaintext length. A punched slot is all zeros on
+    /// disk, a hole, and reads as zeros. Partly covered chunks at the edges
+    /// are left alone.
+    fn punch_hole(&self, offset: u64, len: u64) -> Result<()> {
+        let end = offset.saturating_add(len);
+        self.with_state_mut(|st| {
+            let first = offset.div_ceil(CHUNK_SIZE);
+            let mut last = end.min(st.hdr.len) / CHUNK_SIZE;
+            // Chunk `last` is fully covered only if the range reaches its
+            // end, or the blob ends inside it and the range reaches that.
+            if end >= st.hdr.len && st.hdr.len % CHUNK_SIZE != 0 {
+                last += 1;
+            }
+            if first >= last {
+                return Ok(());
+            }
+            let start = slot_off(first)?;
+            let stop = slot_off(last - 1)?
+                .saturating_add(SLOT_SIZE)
+                .min(st.inner_len);
+            if stop > start {
+                self.inner.punch_hole(start, stop - start)?;
+            }
+            Ok(())
+        })
     }
 }
 

@@ -398,6 +398,43 @@ impl BlobFile for LocalBlobFile {
     fn sync(&self) -> Result<()> {
         self.file.sync_all().map_err(io_err)
     }
+
+    /// `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)`: the range
+    /// reads as zeros and its whole blocks are freed. Filesystems without
+    /// hole punching return `EOPNOTSUPP` (`Error::Unsupported` here).
+    fn punch_hole(&self, offset: u64, len: u64) -> Result<()> {
+        use std::os::fd::AsRawFd;
+        if len == 0 {
+            return Ok(());
+        }
+        let (Ok(off), Ok(n)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) else {
+            return Err(Error::Invalid(format!(
+                "punch of {len} bytes at offset {offset} is out of range"
+            )));
+        };
+        loop {
+            // SAFETY: fallocate on a descriptor this file owns.
+            let rc = unsafe {
+                libc::fallocate(
+                    self.file.as_raw_fd(),
+                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    off,
+                    n,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            let e = io::Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(code) if code == libc::EOPNOTSUPP || code == libc::ENOSYS => {
+                    return Err(Error::Unsupported)
+                }
+                _ => return Err(io_err(e)),
+            }
+        }
+    }
 }
 
 /// Converts an I/O error. ENOSPC and EDQUOT become `Error::NoSpace`, so the
@@ -465,6 +502,24 @@ mod tests {
         let a = s.allocated(b).unwrap();
         assert!(a < 1 << 20, "sparse tail counted as allocated: {a}");
         assert!(matches!(s.allocated(id(8)), Err(Error::NotFound)));
+    }
+
+    #[test]
+    fn punch_hole_frees_blocks_and_keeps_length() {
+        let (_dir, s) = store();
+        let b = id(77);
+        put(&s, b, &vec![7u8; 4 << 20]);
+        let f = s.open(b, true).unwrap();
+        f.punch_hole(1 << 20, 2 << 20).unwrap();
+        assert_eq!(f.len().unwrap(), 4 << 20);
+        let data = read_all(&*f);
+        assert!(data[..1 << 20].iter().all(|&x| x == 7));
+        assert!(data[1 << 20..3 << 20].iter().all(|&x| x == 0));
+        assert!(data[3 << 20..].iter().all(|&x| x == 7));
+        f.punch_hole(0, 0).unwrap();
+        drop(f);
+        let a = s.allocated(b).unwrap();
+        assert!(a <= (2 << 20) + 65536, "punched range still allocated: {a}");
     }
 
     #[test]

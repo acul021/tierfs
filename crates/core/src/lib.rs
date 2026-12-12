@@ -24,7 +24,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+mod chunks;
 mod space;
+pub use chunks::{Bits, ChunkMap, Geometry, CHUNK_SIZE};
 pub use space::{fs_space, FsSpace, LayerRole, LayerSpace};
 
 // ---------------------------------------------------------------------------
@@ -153,6 +155,13 @@ pub enum Policy {
 /// Implemented by `tierfs-config`.
 pub trait PolicyResolver: Send + Sync {
     fn policy_for(&self, path: &Path) -> Policy;
+    /// True if blobs written under `path` are uploaded chunk by chunk while
+    /// they are still being written (the `upload_early` rule option). The
+    /// default is false.
+    fn upload_early_for(&self, path: &Path) -> bool {
+        let _ = path;
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -183,6 +192,15 @@ pub trait BlobFile: Send + Sync {
     fn len(&self) -> Result<u64>;
     /// Flushes data and metadata to stable storage.
     fn sync(&self) -> Result<()>;
+    /// Frees the storage of the plaintext bytes `offset..offset + len`
+    /// without changing the length: they read as zeros afterwards. An
+    /// implementation may free less than the range (for example only whole
+    /// blocks) but never anything outside it. The default returns
+    /// `Error::Unsupported`.
+    fn punch_hole(&self, offset: u64, len: u64) -> Result<()> {
+        let _ = (offset, len);
+        Err(Error::Unsupported)
+    }
 }
 
 /// A flat store of blobs keyed by [`BlobId`]. One instance per layer.
@@ -287,11 +305,12 @@ pub struct BlobState {
     pub id: BlobId,
     /// Plaintext size.
     pub size: u64,
-    /// L1 holds a complete, current copy.
+    /// L1 holds every chunk (see [`ChunkMap`]): a complete, current copy.
     pub in_l1: bool,
-    /// L2 holds a complete copy (current unless `dirty`).
+    /// L2 holds a copy of every chunk (current where the chunk is not dirty).
     pub in_l2: bool,
-    /// L1 was modified after the last successful upload (or was never uploaded).
+    /// Some chunk was modified in L1 after its last upload (or was never
+    /// uploaded).
     pub dirty: bool,
     /// Number of inodes referencing this blob.
     pub refs: u32,
@@ -316,7 +335,8 @@ pub struct Released {
     pub orphaned: Vec<BlobId>,
 }
 
-/// Change of a blob's layer flags. `None` leaves a flag alone.
+/// Change of a blob's layer flags. `None` leaves a flag alone. A given flag
+/// sets the bit of every chunk ([`ChunkMap::apply`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LayerUpdate {
     pub in_l1: Option<bool>,
@@ -384,8 +404,11 @@ pub trait MetaStore: Send + Sync {
     /// the given size. Used for copy on write when a shared blob is written.
     fn replace_blob(&self, ino: Ino, new: BlobId, size: u64) -> Result<Released>;
     fn update_layers(&self, id: BlobId, update: LayerUpdate) -> Result<()>;
-    /// Records a write: sets dirty, last_write = now, and the blob size (also
-    /// the size of every inode referencing it).
+    /// Records a write of the whole blob: sets the blob size (also the size
+    /// of every inode referencing it, with the chunk bits resized as in
+    /// [`ChunkMap::resize`]), marks every chunk in L1 dirty, and sets
+    /// last_write = now. The tier engine uses `write_chunks`, which marks
+    /// only the chunks a write touched.
     fn record_write(&self, id: BlobId, size: u64, now: SystemTime) -> Result<()>;
     fn record_access(&self, id: BlobId, now: SystemTime) -> Result<()>;
     /// refs > pinned_refs (at least one Tiered reference), dirty, in L1,
@@ -395,6 +418,47 @@ pub trait MetaStore: Send + Sync {
     fn eviction_candidates(&self, limit: usize) -> Result<Vec<BlobState>>;
     /// Sum of sizes of blobs in L1.
     fn l1_bytes(&self) -> Result<u64>;
+
+    // -- chunks --
+    /// The chunk bits of blob `id` (see [`ChunkMap`]). The default derives
+    /// uniform bits from the blob-level flags, for stores that keep no
+    /// chunk state.
+    fn chunks(&self, id: BlobId) -> Result<ChunkMap> {
+        let b = self.blob(id)?;
+        Ok(ChunkMap::uniform(
+            b.size,
+            Geometry::DEFAULT,
+            b.in_l1,
+            b.in_l2,
+            b.dirty,
+        ))
+    }
+    /// Replaces the chunk bits and the size of blob `id` with `map` and
+    /// derives `in_l1`, `in_l2` and `dirty` from them, in one transaction.
+    /// With `write`, it also records a write at that time: `last_write` of
+    /// the blob, and size, mtime and ctime of every inode that uses it.
+    /// The default maps this onto `record_write` and `update_layers`.
+    fn write_chunks(&self, id: BlobId, map: &ChunkMap, write: Option<SystemTime>) -> Result<()> {
+        if let Some(now) = write {
+            self.record_write(id, map.size, now)?;
+        }
+        self.update_layers(id, map.layers())
+    }
+    /// Dirty blobs that an inode with the `upload_early` option uses,
+    /// oldest write first. Their chunks are uploaded while the blob is
+    /// still written. The default has none.
+    fn early_upload_candidates(&self, limit: usize) -> Result<Vec<BlobState>> {
+        let _ = limit;
+        Ok(Vec::new())
+    }
+    /// Blobs with chunks that may be punched out of L1 (in L1 and L2, not
+    /// dirty, not the last chunk) and no inode that pins them without the
+    /// `upload_early` option, least recently accessed first. The default
+    /// has none.
+    fn punch_candidates(&self, limit: usize) -> Result<Vec<BlobState>> {
+        let _ = limit;
+        Ok(Vec::new())
+    }
 
     // -- reservations (fallocate) --
     /// Sets the reservation of blob `id` to `bytes`: the L1 space a
