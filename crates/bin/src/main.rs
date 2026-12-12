@@ -149,7 +149,7 @@ fn run_fsck(config: &Path) -> Result<bool> {
 
 /// `run_fsck`, with the report written to `out`.
 fn fsck_to(config: &Path, out: &mut impl std::io::Write) -> Result<bool> {
-    let cfg = Config::load(config)?;
+    let cfg = load_config(config)?;
     let l1 = LocalDirStore::new(&cfg.l1.path).map_err(|e| fsck::open_hint("l1.path", e))?;
     let l2 = match &cfg.l2 {
         Some(c) => Some(LocalDirStore::new(&c.path).map_err(|e| fsck::open_hint("l2.path", e))?),
@@ -589,11 +589,18 @@ fn instance_running(db: &Path) -> Result<Probe> {
     Ok(Probe { running, starts })
 }
 
-fn run_mount(config: &Path) -> Result<()> {
-    let cfg = Arc::new(Config::load(config)?);
+/// Loads the config and logs a warning for each deprecated key it uses.
+/// Every subcommand that reads the config loads it this way.
+fn load_config(path: &Path) -> Result<Config> {
+    let cfg = Config::load(path)?;
     for w in &cfg.deprecated {
         warn!("config: {w}");
     }
+    Ok(cfg)
+}
+
+fn run_mount(config: &Path) -> Result<()> {
+    let cfg = Arc::new(load_config(config)?);
     // Held until this function returns, after the unmount and shutdown.
     let _instance = lock_instance(&cfg.db, LOCK_RETRY)?;
 

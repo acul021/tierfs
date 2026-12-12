@@ -103,7 +103,7 @@ The main keys:
 | `[tiering]` | `episode_gap`, `admit_window`, `admit_bytes`, `max_fetch_fraction`: when a read fetches a whole blob (defaults `60s`, `30m`, `64M`, `0.25`) |
 | `[tiering]` | `chunk_quiet`: a 64 KiB slot of an `upload_early` file is uploaded once it was not written for this long (default `45s`, greater than 0) |
 | `[tiering]` | `sync_max_bytes`, `sync_max_age`: a file whose uploads wait for a sync point gets one once they wrote this many bytes or the first of them is this old (defaults `1G`, `10m`, both greater than 0) |
-| `[tiering]` | `chunk_hole_wait`: deprecated since 0.3.0 and ignored (accepted with a warning); slots no longer wait for the holes of their chunk |
+| `[tiering]` | `chunk_hole_wait`: deprecated since 0.3.0 and ignored (any value is accepted with a warning, also by `tierfs fsck`); slots no longer wait for the holes of their chunk |
 | `[tiering]` | `write_wait_timeout`: how long a write waits for L1 space before it fails (default `3m`, greater than 0, at most `15m`) |
 | `[[rule]] path`, `policy` | prefix rules; the longest matching prefix wins |
 | `[[rule]] name` | optional value of the `rule` metrics label (default: the path) |

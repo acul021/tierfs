@@ -31,8 +31,9 @@
 //!   uploads of a file that wait for a sync point; both must be greater
 //!   than 0. `write_wait_timeout` must be greater than 0 and at most 15
 //!   minutes. `chunk_hole_wait` is deprecated and ignored (0.3.0 uploads
-//!   slots, so a chunk with holes no longer waits); it is accepted with a
-//!   warning ([`Config::deprecated`]).
+//!   slots, so a chunk with holes no longer waits); it is accepted with any
+//!   value and a warning ([`Config::deprecated`]), which `tierfs` and
+//!   `tierfs fsck` log.
 //! - `[[rule]] upload_early`: `false`. With `true`, files under the rule
 //!   are uploaded slot by slot while they are still being written (each
 //!   64 KiB slot once it was not written for `chunk_quiet`), also under a
@@ -400,8 +401,8 @@ struct RawTiering {
     admit_bytes: Option<RawSize>,
     max_fetch_fraction: Option<RawNumber>,
     chunk_quiet: Option<String>,
-    /// Deprecated, ignored.
-    chunk_hole_wait: Option<String>,
+    /// Deprecated, ignored: any value is accepted with a warning.
+    chunk_hole_wait: Option<toml::Value>,
     sync_max_bytes: Option<RawSize>,
     sync_max_age: Option<String>,
     write_wait_timeout: Option<String>,
@@ -609,9 +610,7 @@ impl RawConfig {
                     // that is still at work, and again after every write.
                     return Err(invalid("tiering.chunk_quiet must be greater than 0"));
                 }
-                if let Some(s) = raw.chunk_hole_wait {
-                    parse_duration(&s)
-                        .map_err(|m| invalid(format!("tiering.chunk_hole_wait: {m}")))?;
+                if raw.chunk_hole_wait.is_some() {
                     deprecated.push(
                         "tiering.chunk_hole_wait is deprecated and ignored: early uploads \
                          take each slot once it is quiet, so a chunk with holes no longer \
@@ -1054,10 +1053,15 @@ path = "/srv/tierfs/l1"
         .unwrap();
         assert_eq!(c.deprecated.len(), 1);
         assert!(c.deprecated[0].contains("chunk_hole_wait"));
-        assert_invalid(
-            &example_with("max_fetch_fraction = 0.25", "chunk_hole_wait = \"soon\""),
-            "chunk_hole_wait",
-        );
+        // With any value, since it is ignored.
+        for v in ["\"soon\"", "5", "false"] {
+            let c = parse(&example_with(
+                "max_fetch_fraction = 0.25",
+                &format!("max_fetch_fraction = 0.25\nchunk_hole_wait = {v}"),
+            ))
+            .unwrap();
+            assert_eq!(c.deprecated.len(), 1, "{v}");
+        }
         let c = parse(&example_with(
             "max_fetch_fraction = 0.25",
             "max_fetch_fraction = 0.25\nsync_max_bytes = \"256M\"\nsync_max_age = \"30s\"",
