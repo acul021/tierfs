@@ -5,6 +5,11 @@
 //! reference). So fsck walks the namespace from the root, collects the blob
 //! of every file, and compares that set with what each store lists.
 //!
+//! A blob counts as present in a layer if any of its chunks is (see
+//! `tierfs_core::ChunkMap`): a blob whose uploaded chunks were punched out
+//! of L1 has an L1 file with the rest. It has no copy if some chunk is in
+//! neither layer.
+//!
 //! It opens the database read-only and changes nothing, so it is safe to
 //! run while the filesystem is mounted. Its results are only exact while it
 //! is not: uploads, fetches, evictions and deletions in progress show up as
@@ -13,7 +18,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use tierfs_core::{
-    BlobId, BlobState, BlobStore, Error, FileKind, Ino, MetaStore, Result, ROOT_INO,
+    BlobId, BlobState, BlobStore, ChunkMap, Error, FileKind, Geometry, Ino, MetaStore, Result,
+    ROOT_INO,
 };
 
 /// What fsck found. Every list is sorted.
@@ -25,13 +31,15 @@ pub struct Report {
     pub l1_unknown: Vec<BlobId>,
     /// In the L2 store but unknown to the metadata.
     pub l2_unknown: Vec<BlobId>,
-    /// The metadata says L1 has them, the L1 store does not. Empty blobs
-    /// are left out: the engine creates their L1 file on first open.
+    /// The metadata says L1 has them (or some of their chunks), the L1
+    /// store does not. Empty blobs are left out: the engine creates their
+    /// L1 file on first open.
     pub l1_missing: Vec<BlobId>,
-    /// The metadata says L2 has them, the L2 store does not (or there is no
-    /// L2 store).
+    /// The metadata says L2 has them (or some of their chunks), the L2
+    /// store does not (or there is no L2 store).
     pub l2_missing: Vec<BlobId>,
-    /// Non-empty blobs that the metadata places in neither layer.
+    /// Non-empty blobs with a chunk that the metadata places in neither
+    /// layer.
     pub no_copy: Vec<BlobId>,
     /// In the L1 store and known, but the metadata does not mark them as in
     /// L1 (for example an L1 delete after eviction that failed). Wasted
@@ -88,8 +96,10 @@ impl Report {
     }
 }
 
-/// Collects the blob of every file reachable from the root, with its state.
-fn known_blobs(meta: &dyn MetaStore) -> Result<BTreeMap<BlobId, BlobState>> {
+/// Collects the blob of every file reachable from the root, with its chunk
+/// state. A database of schema version 1 has no chunk state: the bits are
+/// derived from the blob's flags then.
+fn known_blobs(meta: &dyn MetaStore) -> Result<BTreeMap<BlobId, ChunkMap>> {
     let mut blobs = BTreeMap::new();
     let mut seen: HashSet<Ino> = HashSet::new();
     let mut stack = vec![ROOT_INO];
@@ -103,7 +113,8 @@ fn known_blobs(meta: &dyn MetaStore) -> Result<BTreeMap<BlobId, BlobState>> {
                 FileKind::File => {
                     let id = meta.blob_of(e.ino)?;
                     if let std::collections::btree_map::Entry::Vacant(v) = blobs.entry(id) {
-                        v.insert(meta.blob(id)?);
+                        let st = meta.blob(id)?;
+                        v.insert(meta.chunks(id).unwrap_or_else(|_| uniform(&st)));
                     }
                 }
                 FileKind::Symlink => {}
@@ -111,6 +122,10 @@ fn known_blobs(meta: &dyn MetaStore) -> Result<BTreeMap<BlobId, BlobState>> {
         }
     }
     Ok(blobs)
+}
+
+fn uniform(st: &BlobState) -> ChunkMap {
+    ChunkMap::uniform(st.size, Geometry::DEFAULT, st.in_l1, st.in_l2, st.dirty)
 }
 
 fn listed(store: &dyn BlobStore) -> Result<BTreeSet<BlobId>> {
@@ -143,20 +158,21 @@ pub fn fsck(
         .filter(|id| !known.contains_key(id))
         .copied()
         .collect();
-    for (id, st) in &known {
-        if st.in_l1 && st.size > 0 && !in_l1.contains(id) {
+    for (id, map) in &known {
+        let (l1_any, l2_any) = (map.l1.any(), map.l2.any());
+        if l1_any && map.size > 0 && !in_l1.contains(id) {
             r.l1_missing.push(*id);
         }
-        if st.in_l2 && !in_l2.contains(id) {
+        if l2_any && !in_l2.contains(id) {
             r.l2_missing.push(*id);
         }
-        if !st.in_l1 && !st.in_l2 && st.size > 0 {
+        if map.size > 0 && (0..map.count()).any(|i| !map.l1.get(i) && !map.l2.get(i)) {
             r.no_copy.push(*id);
         }
-        if !st.in_l1 && in_l1.contains(id) {
+        if !l1_any && in_l1.contains(id) {
             r.l1_unmarked.push(*id);
         }
-        if !st.in_l2 && in_l2.contains(id) {
+        if !l2_any && in_l2.contains(id) {
             r.l2_unmarked.push(*id);
         }
     }
@@ -291,6 +307,49 @@ mod tests {
         r.print(&mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains(&stray1.to_hex()));
+    }
+
+    #[test]
+    fn partly_punched_blobs_count_in_both_layers() {
+        let d1 = tempfile::tempdir().unwrap();
+        let d2 = tempfile::tempdir().unwrap();
+        let l1 = LocalDirStore::new(d1.path()).unwrap();
+        let l2 = LocalDirStore::new(d2.path()).unwrap();
+        let m = SqliteMeta::open_in_memory(Policy::Tiered).unwrap();
+        let chunk = tierfs_core::CHUNK_SIZE;
+        // Chunk 0 only in L2, chunk 1 in both: fine.
+        let f = file(&m, ROOT_INO, "f");
+        let id = m.blob_of(f).unwrap();
+        m.record_write(id, 2 * chunk, std::time::SystemTime::now())
+            .unwrap();
+        let mut map = m.chunks(id).unwrap();
+        map.l2.fill(true);
+        map.dirty.fill(false);
+        map.l1.set(0, false);
+        m.write_chunks(id, &map, None).unwrap();
+        put(&l1, id, b"sparse");
+        put(&l2, id, b"full");
+        // Chunk 0 only in L2, chunk 1 dirty in L1 and never uploaded: a
+        // partial L2 blob is fine too.
+        let g = file(&m, ROOT_INO, "g");
+        let gid = m.blob_of(g).unwrap();
+        m.record_write(gid, 2 * chunk, std::time::SystemTime::now())
+            .unwrap();
+        let mut map = m.chunks(gid).unwrap();
+        map.l2.set(0, true);
+        map.dirty.set(0, false);
+        map.l1.set(0, false);
+        m.write_chunks(gid, &map, None).unwrap();
+        put(&l1, gid, b"sparse");
+        put(&l2, gid, b"part");
+        let r = fsck(&m, &l1, Some(&l2)).unwrap();
+        assert!(r.is_clean(), "{r:?}");
+        // A chunk in neither layer is lost data.
+        map.l2.set(0, false);
+        m.write_chunks(gid, &map, None).unwrap();
+        let r = fsck(&m, &l1, Some(&l2)).unwrap();
+        assert_eq!(r.no_copy, vec![gid]);
+        assert_eq!(r.l2_unmarked, vec![gid]);
     }
 
     #[test]

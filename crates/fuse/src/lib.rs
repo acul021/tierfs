@@ -314,6 +314,11 @@ impl PolicyResolver for HiddenPinned {
             self.0.policy_for(path)
         }
     }
+
+    /// Files in the hidden directory are on their way out: no uploads.
+    fn upload_early_for(&self, path: &Path) -> bool {
+        !path.starts_with(Path::new("/").join(UNLINKED_DIR)) && self.0.upload_early_for(path)
+    }
 }
 
 /// Drops the kernel's cached pages and attributes of an inode. Implemented
@@ -940,10 +945,18 @@ impl<E: Engine> TierFs<E> {
         gid: u32,
     ) -> Result<Attr> {
         Self::check_name(parent, name)?;
-        let policy = self.resolver.policy_for(&self.child_path(parent, name)?);
+        let path = self.child_path(parent, name)?;
+        let policy = self.resolver.policy_for(&path);
         let node = self.new_node(FileKind::File, mode, umask, uid, gid);
         let _ns = self.lock_ns();
-        self.meta.create(parent, name, &node, policy)
+        let attr = self.meta.create(parent, name, &node, policy)?;
+        if self.resolver.upload_early_for(&path) {
+            // `create` knows only the policy; retag sets the early flag.
+            if let Err(e) = self.meta.retag(attr.ino, &*self.resolver) {
+                warn!("marking inode {} for early upload failed: {e}", attr.ino);
+            }
+        }
+        Ok(attr)
     }
 
     pub fn op_mkdir(

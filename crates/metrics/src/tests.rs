@@ -801,7 +801,9 @@ fn admissions_open_evictions_and_reads_with_a_rule() {
 fn chunk_and_write_wait_series() {
     let m = ruled();
     let id = BlobId(42);
-    m.l1_resident(id, 8 * MIB, || m.rule_for_paths(&[PathBuf::from("/bulk/x")]));
+    m.l1_resident(id, 8 * MIB, || {
+        m.rule_for_paths(&[PathBuf::from("/bulk/x")])
+    });
     m.chunk_uploaded(id, 4 * MIB, true);
     m.chunk_uploaded(id, MIB, false);
     m.chunk_punched(id);

@@ -189,6 +189,23 @@ impl MetaStore for HookMeta {
     fn reservations(&self) -> Result<Vec<(BlobId, u64)>> {
         self.inner.reservations()
     }
+    fn chunks(&self, id: BlobId) -> Result<tierfs_core::ChunkMap> {
+        self.inner.chunks(id)
+    }
+    fn write_chunks(
+        &self,
+        id: BlobId,
+        map: &tierfs_core::ChunkMap,
+        write: Option<std::time::SystemTime>,
+    ) -> Result<()> {
+        self.inner.write_chunks(id, map, write)
+    }
+    fn early_upload_candidates(&self, limit: usize) -> Result<Vec<BlobState>> {
+        self.inner.early_upload_candidates(limit)
+    }
+    fn punch_candidates(&self, limit: usize) -> Result<Vec<(BlobState, u64)>> {
+        self.inner.punch_candidates(limit)
+    }
 }
 
 struct Env {
@@ -226,6 +243,8 @@ fn env() -> Env {
         admit_window: Duration::from_secs(1800),
         admit_bytes: 0,
         max_fetch_fraction: 1.0,
+        chunk_quiet: Duration::ZERO,
+        write_wait_timeout: Duration::from_secs(5),
     };
     let tier = Tier::new(meta.clone(), l1.clone(), Some(l2.clone()), cfg);
     tier.start().unwrap();
@@ -679,6 +698,8 @@ fn many_open_files_do_not_fill_a_small_l1() {
         admit_window: Duration::from_secs(10),
         admit_bytes: 64 * MIB,
         max_fetch_fraction: 0.25,
+        chunk_quiet: Duration::ZERO,
+        write_wait_timeout: Duration::from_secs(5),
     };
     let metrics = Arc::new(tierfs_metrics::Metrics::new());
     let tier = Tier::with_metrics(
@@ -776,5 +797,101 @@ fn many_open_files_do_not_fill_a_small_l1() {
     }
     fs.wait_reaper();
     drop(fs);
+    tier.shutdown();
+}
+
+/// `/in` is pinned with `upload_early`, `/arch` is tiered.
+struct EarlyRules;
+
+impl PolicyResolver for EarlyRules {
+    fn policy_for(&self, path: &std::path::Path) -> Policy {
+        if path.starts_with("/in") {
+            Policy::Pinned
+        } else {
+            Policy::Tiered
+        }
+    }
+    fn upload_early_for(&self, path: &std::path::Path) -> bool {
+        path.starts_with("/in")
+    }
+}
+
+/// A file under an `upload_early` rule is uploaded chunk by chunk while it
+/// stays open for writing, through SQLite and directory stores. Moved to a
+/// tiered path afterwards, it is clean at once, and the evictor takes it
+/// whole.
+#[test]
+fn early_upload_while_open_then_move_to_a_tiered_path() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("l1")).unwrap();
+    std::fs::create_dir(dir.path().join("l2")).unwrap();
+    let meta = Arc::new(SqliteMeta::open_in_memory(Policy::Tiered).unwrap());
+    let l1 = Arc::new(LocalDirStore::new(dir.path().join("l1")).unwrap());
+    let l2 = Arc::new(LocalDirStore::new(dir.path().join("l2")).unwrap());
+    let cfg = TierConfig {
+        min_free: 0,
+        target_free: 0,
+        upload_delay: Duration::ZERO,
+        upload_workers: 1,
+        fetch_workers: 1,
+        evict_interval: Duration::from_secs(3600),
+        episode_gap: Duration::from_secs(60),
+        admit_window: Duration::from_secs(1800),
+        admit_bytes: 64 << 20,
+        max_fetch_fraction: 1.0,
+        chunk_quiet: Duration::ZERO,
+        write_wait_timeout: Duration::from_secs(5),
+    };
+    let tier = Tier::new(meta.clone(), l1.clone(), Some(l2.clone()), cfg);
+    tier.start().unwrap();
+    let fs = TierFs::new(meta.clone(), tier.clone(), Arc::new(EarlyRules));
+    let inbox = fs.op_mkdir(ROOT_INO, n("in"), 0o755, 0, 0, 0).unwrap().ino;
+    let arch = fs
+        .op_mkdir(ROOT_INO, n("arch"), 0o755, 0, 0, 0)
+        .unwrap()
+        .ino;
+    let (attr, fh) = fs.op_create(inbox, n("f"), 0o644, 0, RW, 0, 0).unwrap();
+    assert_eq!(attr.policy, Policy::Pinned);
+    let data: Vec<u8> = (0..(2 * CHUNK_SIZE as usize + 4096))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    fs.op_write(fh, 0, &data).unwrap();
+    let id = meta.blob_of(attr.ino).unwrap();
+    // Uploaded while the file is still open for writing.
+    let start = Instant::now();
+    loop {
+        let map = meta.chunks(id).unwrap();
+        if map.l2.all() && !map.dirty.any() {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "not uploaded: {map:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let raw = std::fs::read(
+        dir.path()
+            .join("l2/blobs")
+            .join(&id.to_hex()[..2])
+            .join(id.to_hex()),
+    )
+    .unwrap();
+    assert_eq!(raw, data);
+    fs.op_release(fh).unwrap();
+    fs.wait_reaper();
+    // The move retags the file: tiered and clean, no upload needed.
+    fs.op_rename(inbox, n("f"), arch, n("f"), 0).unwrap();
+    let st = meta.blob(id).unwrap();
+    assert!(st.in_l2 && !st.dirty && st.pinned_refs == 0, "{st:?}");
+    assert!(meta.early_upload_candidates(10).unwrap().is_empty());
+    assert_eq!(
+        meta.eviction_candidates(10)
+            .unwrap()
+            .into_iter()
+            .map(|b| b.id)
+            .collect::<Vec<_>>(),
+        vec![id]
+    );
     tier.shutdown();
 }
