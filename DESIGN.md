@@ -179,7 +179,10 @@ not dirty is in L2, and a chunk is read from L2 only if its `l2` bit is
 set. In memory, each chunk also has a write generation, a count of writes
 in progress, and its last write and upload time. The engine changes the
 bits under a lock per blob and persists them before it releases the lock,
-so the metadata never has less than memory.
+so the metadata never has less than memory. A whole-blob change writes the
+metadata without that lock and then reloads the bits; the reload keeps the
+chunks of writes in progress dirty, and every write marks its chunks dirty
+again when it ends, so such a change cannot leave a written chunk clean.
 
 Writes. A write first brings the chunks it touches back from L2 if they
 are not in L1. Then it marks them dirty. If that changed a bit, the bits

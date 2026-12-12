@@ -248,7 +248,10 @@
 //! upload order. Every change of the bits by the engine is persisted under
 //! the cell lock, so the metadata always has at least what memory has;
 //! whole-blob changes (`apply_layers`: fetch, eviction, whole uploads,
-//! repairs) write the metadata first and then reload the cell.
+//! repairs) write the metadata first and then reload the cell. The reload
+//! keeps every chunk with a write in progress dirty (and persists that), and
+//! the end of a write marks its chunks dirty again, so a whole-blob flip to
+//! clean that overlaps a write cannot leave a written chunk clean.
 //!
 //! Invariants: a dirty chunk is in L1, a chunk that is not dirty is in L2,
 //! and L2 is only read where `l2` is set.

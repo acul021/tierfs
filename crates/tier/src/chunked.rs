@@ -222,9 +222,16 @@ impl WriteMark<'_> {
             bump.insert(ChunkMap::boundary(st.map.geometry, old_size, size));
             bump.extend(old_count..st.map.count());
         }
+        let count = st.map.count();
         for &i in &self.touched {
             if let Some(m) = st.mem.get_mut(i as usize) {
                 m.writing = m.writing.saturating_sub(1);
+            }
+            // The data may be in L1 now: the chunk is dirty, whatever a
+            // whole-blob change (an upload's flip to clean, say) did to the
+            // bits since `begin_write`.
+            if i < count {
+                st.map.dirty.set(i, true);
             }
         }
         for i in bump {
@@ -325,9 +332,27 @@ impl Tier {
 
     /// Reloads the bits of a cell from the metadata, which has every change
     /// the engine made (it persists under the cell lock) and possibly more.
+    ///
+    /// A whole-blob change (`apply_layers`) writes the metadata without the
+    /// cell lock, so it can clear the dirty bit of a chunk that a write has
+    /// marked and not finished yet. The reload keeps such chunks dirty (and
+    /// persists that), so a flip to clean between a write's marking and its
+    /// end cannot lose the write. `WriteMark::end` marks its chunks dirty
+    /// again as well.
     pub(crate) fn refresh_cell(&self, cell: &ChunkCell) -> Result<()> {
         let mut st = cell.lock();
-        let map = self.meta.chunks(cell.id)?;
+        let mut map = self.meta.chunks(cell.id)?;
+        let mut kept = false;
+        for (i, m) in st.mem.iter().enumerate() {
+            let i = i as u64;
+            if m.writing > 0 && i < map.count() && !map.dirty.get(i) {
+                map.dirty.set(i, true);
+                kept = true;
+            }
+        }
+        if kept {
+            self.meta.write_chunks(cell.id, &map, None)?;
+        }
         if map != st.map {
             st.map = map;
             st.fit_mem();

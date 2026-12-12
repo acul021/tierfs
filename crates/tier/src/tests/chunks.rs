@@ -676,3 +676,57 @@ fn the_retry_of_an_eviction_delete_keeps_a_partly_punched_l1_file() {
     want[3 * CU + 10..3 * CU + 17].copy_from_slice(b"NEWDATA");
     assert_eq!(read_range(&w, 0, want.len()), want);
 }
+
+/// A tiered file (whole-blob uploads) written with `len` bytes, and its
+/// chunk cell and L1 file.
+fn tiered_file(e: &Env, len: usize) -> (Handle, Arc<ChunkCell>, Arc<dyn BlobFile>) {
+    e.l1.put(E, b"");
+    e.meta.add_blob(E, 0, true, false, true, 0);
+    e.meta.add_inode(EINO, E, Policy::Tiered);
+    let w = e.tier.open_ino(EINO, true).expect("open");
+    w.write_at(&pattern(len, 1), 0).unwrap();
+    let st = w.ready(true).unwrap();
+    let cell = st.chunks.clone().unwrap();
+    let file = st.file.clone().unwrap();
+    drop(st);
+    (w, cell, file)
+}
+
+#[test]
+fn the_end_of_a_write_marks_its_chunks_dirty_again() {
+    let e = env();
+    let old = C + 100;
+    let (_w, cell, file) = tiered_file(&e, old as usize);
+    // A write from C-10 to C+200: touches chunk 0 (not the boundary) and
+    // grows the blob.
+    let mark = e
+        .tier
+        .begin_write(&cell, &*file, C - 10, C + 200, None)
+        .unwrap();
+    // An upload's flip to clean lands in between ...
+    e.tier.apply_layers(E, CLEAN).unwrap();
+    file.write_at(&[0xAA; 210], C - 10).unwrap();
+    // ... and its undo writes the metadata, but the write ends before the
+    // undo reloads the cell.
+    e.meta.update_layers(E, DIRTY_AGAIN).unwrap();
+    mark.finish(C + 200).unwrap();
+    e.tier.refresh_cell(&cell).unwrap();
+    let map = e.meta.map(E);
+    assert!(map.dirty.get(0), "chunk 0 written in L1 but clean");
+    assert!(cell.lock().map.dirty.get(0));
+}
+
+#[test]
+fn a_flip_to_clean_during_a_write_keeps_its_chunks_dirty() {
+    let e = env();
+    let (_w, cell, file) = tiered_file(&e, 2 * CU);
+    let mark = e.tier.begin_write(&cell, &*file, 10, 20, None).unwrap();
+    // A whole-blob flip to clean and its reload while the write runs: the
+    // reload keeps the chunk of the write dirty, in memory and metadata.
+    e.tier.apply_layers(E, CLEAN).unwrap();
+    assert_eq!(bits(&e.meta.map(E).dirty), vec![true, false]);
+    assert_eq!(bits(&cell.lock().map.dirty), vec![true, false]);
+    file.write_at(b"0123456789", 10).unwrap();
+    mark.finish(2 * C).unwrap();
+    assert_eq!(bits(&e.meta.map(E).dirty), vec![true, false]);
+}
