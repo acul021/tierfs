@@ -521,13 +521,20 @@ fn statfs_answers_while_l2_space_hangs() {
         assert!(Instant::now() < deadline, "no refresh of the L2 space");
         std::thread::sleep(Duration::from_millis(10));
     }
-    let t0 = Instant::now();
-    let s = e.fs.op_statfs().unwrap();
-    assert!(
-        t0.elapsed() < Duration::from_millis(500),
-        "{:?}",
-        t0.elapsed()
-    );
+    // On its own thread, so a regression fails the test instead of hanging
+    // it. On a timeout L2 is released first, so the scope can join.
+    let s = std::thread::scope(|sc| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fs = &e.fs;
+        sc.spawn(move || tx.send(fs.op_statfs().unwrap()).unwrap());
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(s) => s,
+            Err(_) => {
+                e.l2.hang_space.store(false, Ordering::SeqCst);
+                panic!("statfs blocked on the hanging L2 for more than 500 ms");
+            }
+        }
+    });
     // The last known L2 space.
     assert_eq!(s.blocks, before.blocks);
     e.l2.hang_space.store(false, Ordering::SeqCst);

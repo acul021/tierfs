@@ -214,8 +214,11 @@ space minus the pending bytes, and `f_bavail` also subtracts `min_free`.
 
 `statfs` runs on the FUSE threads and never waits for L2 or runs a
 metadata query over all blobs. A background thread recounts the evictable
-and dirty bytes every 2 seconds. A second thread asks L2 for its space at
-the same interval. `shutdown` does not join it, so a hanging network mount
+and dirty bytes every 2 seconds, but only if `statfs` or the gauges read
+them since its last pass, so an idle mount runs no queries. The counts can
+be two intervals old and look at 100,000 blobs at most. `reserve` and
+`make_room` do not use them; they count for themselves. A second thread
+asks L2 for its space at the same interval. `shutdown` does not join it, so a hanging network mount
 blocks only that thread. `statfs` uses the last known L2 space; until L2
 has answered once, it reports L1 alone as the storage. `start` waits up to
 1 second for that first answer. A failing L2 is logged when it starts and

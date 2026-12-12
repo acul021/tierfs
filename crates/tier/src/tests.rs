@@ -1105,8 +1105,10 @@ fn shutdown_joins_threads() {
     e.tier.start().expect("start");
     assert_eq!(lock(&e.tier.workers).len(), 2 + 2 + 1 + 1);
     // Each joined worker holds a reference to the engine. The L2 space
-    // thread holds only a weak one while it sleeps.
-    assert_eq!(Arc::strong_count(&e.tier), 1 + 6);
+    // thread holds one only while it refreshes, so wait for it to settle.
+    wait_until("strong count settles", || {
+        Arc::strong_count(&e.tier) == 1 + 6
+    });
 
     let t0 = Instant::now();
     e.tier.shutdown();
@@ -2353,15 +2355,38 @@ fn layer_spaces_do_not_wait_for_a_hanging_l2() {
         // Blocks until the test releases it (or drops the sender).
         let _ = lock(&release_rx).recv();
     }));
-    let t0 = Instant::now();
-    e.tier.start().expect("start");
+    // Runs `f` on its own thread and fails the test, instead of hanging it,
+    // if `f` does not return within `limit`. On a timeout the hanging L2
+    // call is released first.
+    let within = |what: &str, limit: Duration, f: Box<dyn FnOnce() + Send>| {
+        let (tx, rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        if rx.recv_timeout(limit).is_err() {
+            *lock(&e.l2.s.on_space) = None;
+            let _ = release_tx.send(());
+            panic!("{what} blocked on the hanging L2 for more than {limit:?}");
+        }
+    };
+    let tier = e.tier.clone();
     // `start` waits for the first answer at most SPACE_SEED_WAIT.
-    assert!(t0.elapsed() < SPACE_SEED_WAIT + Duration::from_secs(2));
+    within(
+        "start",
+        SPACE_SEED_WAIT + Duration::from_secs(2),
+        Box::new(move || tier.start().expect("start")),
+    );
     wait_until("L2 space call", || calls.load(Ordering::SeqCst) == 1);
     // L2 hangs: statfs answers at once and reports L1 alone.
-    let t1 = Instant::now();
-    let v = e.tier.layer_spaces().expect("spaces");
-    assert!(t1.elapsed() < Duration::from_millis(500));
+    let tier = e.tier.clone();
+    let (vtx, vrx) = mpsc::channel();
+    within(
+        "layer_spaces",
+        Duration::from_millis(500),
+        Box::new(move || vtx.send(tier.layer_spaces().expect("spaces")).unwrap()),
+    );
+    let v = vrx.recv().unwrap();
     assert_eq!(v.len(), 1);
     // Once L2 answers, L2 is the storage.
     *lock(&e.l2.s.on_space) = None;

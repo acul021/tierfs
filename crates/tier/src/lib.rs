@@ -289,8 +289,11 @@ const REPAIR_GRACE: Duration = Duration::from_secs(10);
 const COW_ATTEMPTS: usize = 8;
 /// How long a computed total of outstanding reservations is reused.
 const RESERVATION_TTL: Duration = Duration::from_secs(2);
-/// How many blobs `update_gauges` and the evictable-bytes check of
-/// `reserve` look at most.
+/// How many blobs `update_gauges`, the evictable-bytes check of `reserve`
+/// and `make_room`, and `refresh_spaces` (the evictable and dirty bytes
+/// that `statfs` reports) look at most. Beyond it the counts are too low:
+/// fewer evictable bytes make `statfs` and the reserve check more cautious,
+/// fewer dirty bytes make `statfs` report a little more L2 space.
 const GAUGE_DIRTY_LIMIT: usize = 100_000;
 /// How often the background threads refresh what `layer_spaces` reads from
 /// the cache: the evictable and dirty bytes, and the space of L2.
@@ -530,6 +533,8 @@ pub struct Tier {
     /// Bumped by every `start`, so the L2 space thread of an earlier start
     /// ends after a restart.
     space_gen: AtomicU64,
+    /// `layer_spaces` read the cache since the last pass of `space_loop`.
+    space_wanted: AtomicBool,
     /// Threads waiting for `reserving` (tests only).
     #[cfg(test)]
     reserving_waiters: AtomicUsize,
@@ -1119,6 +1124,7 @@ impl Tier {
             outstanding: Mutex::new(Outstanding::default()),
             space_cache: Mutex::new(SpaceCache::default()),
             space_gen: AtomicU64::new(0),
+            space_wanted: AtomicBool::new(false),
             cow_inflight: AtomicU64::new(0),
             #[cfg(test)]
             reserving_waiters: AtomicUsize::new(0),
@@ -1602,7 +1608,10 @@ impl Tier {
     /// bytes, the dirty bytes and the space of L2 come from the cache that
     /// the background threads refresh every `SPACE_REFRESH`
     /// ([`Tier::refresh_spaces`], [`Tier::refresh_l2_space`]). So a hanging
-    /// L2 cannot block `statfs`. Until L2 has answered once, L1 is reported
+    /// L2 cannot block `statfs`. The evictable and dirty bytes are only
+    /// recounted after a call of this function, so they can be up to two
+    /// refresh intervals old; `statfs` is advisory, and `reserve` and
+    /// `make_room` count for themselves. Until L2 has answered once, L1 is reported
     /// alone, as storage.
     pub fn layer_spaces(&self) -> Result<Vec<LayerSpace>> {
         let s1 = self.l1.space()?;
@@ -1620,6 +1629,7 @@ impl Tier {
         if self.l2.is_none() {
             return Ok(vec![l1]);
         }
+        self.space_wanted.store(true, Ordering::Relaxed);
         let c = lock(&self.space_cache);
         let Some(s2) = c.l2 else {
             return Ok(vec![l1]);
@@ -2840,11 +2850,15 @@ impl Tier {
         }
     }
 
-    /// Refreshes the evictable and dirty bytes for `layer_spaces`.
+    /// Refreshes the evictable and dirty bytes for `layer_spaces`, but only
+    /// if `layer_spaces` was called since the last pass. An idle mount
+    /// (no `statfs`, no gauges) runs no candidate queries.
     fn space_loop(&self) {
         while !self.stopping() {
             self.sleep_for(SPACE_REFRESH);
-            self.refresh_spaces();
+            if self.space_wanted.swap(false, Ordering::Relaxed) {
+                self.refresh_spaces();
+            }
         }
     }
 
