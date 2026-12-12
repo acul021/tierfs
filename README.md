@@ -21,19 +21,21 @@ Every path has a policy, set by prefix rules in the config:
   has not been written for `upload_delay`, and its L1 copy is evicted (least
   recently used first) when L1 runs low on space.
 
-A rule can add `upload_early = true`. Files under it are uploaded in 4 MiB
-chunks while they are still being written, also under a pinned rule: each
-chunk once it was not written for `chunk_quiet`. A chunk that still has
-holes (a file written out of order, such as a download, where part of the
-chunk has not arrived yet) waits until it is complete, until it was not
-written for `chunk_hole_wait`, until L1 runs short of space, or until the
-file leaves the rule. The last chunk of a file that ends inside the chunk
-counts as one with a hole only while a handle that wrote to the file is
-still open, since the writer may grow the file; once the file is closed,
-its last chunk is uploaded once quiet. A chunk written again after its
-upload is uploaded again. Uploaded chunks stay in L1 as cache and
-leave it only under space pressure. A finished file whose chunks are all
-uploaded is clean at once when it moves to a tiered path.
+A rule can add `upload_early = true`. Files under it are uploaded while
+they are still being written, also under a pinned rule: each 64 KiB slot
+once it was not written for `chunk_quiet`. A file written out of order (a
+download that gets its pieces in random order) uploads every piece once
+it is quiet; only a slot that a piece boundary splits goes up twice, with
+its zeros first. Slots of zeros are holes in L2 and cost no upload. The
+uploads write into L2 without a sync. A sync point then syncs L2 and the
+L1 file and marks the uploaded 4 MiB chunks clean in one durable commit:
+when every slot of the file is uploaded and no handle that wrote to it is
+open, on `fsync`, before the evictor punches or evicts, on shutdown, and
+at the latest after `sync_max_bytes` or `sync_max_age` of uploads. A
+crash before a sync point only means that the slots go up again.
+Uploaded chunks stay in L1 as cache and leave it only under space
+pressure. A finished file whose chunks are all uploaded is clean at once
+when it moves to a tiered path.
 
 File contents live in blobs with random ids, names live in a SQLite
 database. So:
@@ -55,8 +57,11 @@ database. So:
 - With `encrypt = true`, a layer stores each blob in a chunked
   XChaCha20-Poly1305 format (64 KiB chunks, random access). L2 then only sees
   random blob names and ciphertext.
-- A file that was uploaded once is uploaded again chunk by chunk: only the
-  4 MiB chunks written since go to L2, into the existing L2 blob.
+- A file that was uploaded once is uploaded again slot by slot: only the
+  64 KiB slots written since go to L2, into the existing L2 blob.
+- The metadata knows which slots of an uploaded chunk hold data. A read
+  from L2 of such a slot that comes back as a hole fails with `EIO`
+  (`tierfs_slot_hole_errors_total`): L2 lost data it had confirmed.
 
 `statfs` (`df`) reports the size and free space of L2, so Used is what
 tierfs stores. Avail is what a write can use now: the free space of L2
@@ -96,12 +101,13 @@ The main keys:
 | `[l2] path`, `encrypt`, `key_file` | remote layer, optional |
 | `[tiering]` | `upload_delay`, `upload_workers`, `fetch_workers`, `evict_interval` |
 | `[tiering]` | `episode_gap`, `admit_window`, `admit_bytes`, `max_fetch_fraction`: when a read fetches a whole blob (defaults `60s`, `30m`, `64M`, `0.25`) |
-| `[tiering]` | `chunk_quiet`: a chunk of an `upload_early` file is uploaded once it was not written for this long (default `45s`, greater than 0) |
-| `[tiering]` | `chunk_hole_wait`: such a chunk that still has holes in L1 waits until it was not written for this long, unless L1 runs short of space (default `30m`, `0s` uploads it at once). The last chunk of a file that ends inside the chunk waits too, but only while a handle that wrote to the file is open |
+| `[tiering]` | `chunk_quiet`: a 64 KiB slot of an `upload_early` file is uploaded once it was not written for this long (default `45s`, greater than 0) |
+| `[tiering]` | `sync_max_bytes`, `sync_max_age`: a file whose uploads wait for a sync point gets one once they wrote this many bytes or the first of them is this old (defaults `1G`, `10m`, both greater than 0) |
+| `[tiering]` | `chunk_hole_wait`: deprecated since 0.3.0 and ignored (accepted with a warning); slots no longer wait for the holes of their chunk |
 | `[tiering]` | `write_wait_timeout`: how long a write waits for L1 space before it fails (default `3m`, greater than 0, at most `15m`) |
 | `[[rule]] path`, `policy` | prefix rules; the longest matching prefix wins |
 | `[[rule]] name` | optional value of the `rule` metrics label (default: the path) |
-| `[[rule]] upload_early` | upload the chunks of files under the rule while they are written (default `false`, needs `[l2]`) |
+| `[[rule]] upload_early` | upload the slots of files under the rule while they are written (default `false`, needs `[l2]`) |
 
 `episode_gap` must be greater than 0, `admit_window` at least
 `episode_gap`, and `max_fetch_fraction` greater than 0 and at most 1.
@@ -161,6 +167,8 @@ a writer, a dirty file and a pinned file are never evicted. A handle
 opened for writing becomes a writer with its first write, truncation to
 another size or `fallocate`, and stays one until it is closed.
 
+Before it evicts anything, the evictor runs the sync points of the files
+whose uploads wait for one, so their uploaded chunks count as clean.
 If evicting whole files does not free enough, a second stage punches
 uploaded, unchanged 4 MiB chunks out of the L1 copies of `upload_early`
 files (with `fallocate` hole punching): files by their last access, oldest
@@ -251,32 +259,36 @@ The fetch admission has its own series:
 Chunks and write waits, all with a `rule` label:
 
 - `tierfs_chunks_dirty`: chunks waiting for upload.
+- `tierfs_slots_uploaded_total`: 64 KiB slots written to L2 by uploads in
+  place (slots of zeros are holes and do not count), and
+  `tierfs_slots_reuploaded_total` those of them that L2 had data for
+  already: written again after their upload, or the second part of a slot
+  that a write boundary split. Their ratio shows how much of the uploading
+  is repeated.
 - `tierfs_chunks_uploaded_early_total`: chunks of `upload_early` files
-  uploaded while the file could still be written.
+  that a sync point made clean with data uploaded while the file could
+  still be written.
 - `tierfs_chunks_punched_total`: uploaded chunks punched out of L1 since
   the start of the daemon.
-- `tierfs_chunks_reuploaded_total`: chunk uploads of chunks that were
-  uploaded before and written again since. Compared with
+- `tierfs_chunks_reuploaded_total`: chunks that a sync point made clean
+  with new data and that were clean in L2 before. Compared with
   `tierfs_chunks_uploaded_early_total`, it shows how often writes come back
   to a chunk after `chunk_quiet`.
-- `tierfs_chunks_deferred_holes_total`: chunks of `upload_early` files that
-  an early upload skipped because they still had holes in L1, counted once
-  per deferral episode (from the first skip until the chunk is clean). A
-  restart, or a reload of the file's chunk state, may count a chunk again.
-- `tierfs_chunks_holes_forced_total{reason}`: chunks with holes uploaded
-  early anyway: after `chunk_hole_wait` (`reason="hole_wait"`), or because
-  a write waited for space or L1 was below `min_free`
-  (`reason="pressure"`). Under pressure the upload does not look for holes,
-  so `pressure` counts only chunks that an earlier pass skipped for their
-  holes.
 - `tierfs_chunks_refilled_total{cause}`: punched chunks brought back from
   L2, because a write touched them (`cause="write"`) or the whole file was
   brought back into L1 (`cause="fill"`, a fetch for a writer, the pin thread
   or an admitted read).
-- `tierfs_chunk_hash_mismatches_total`: chunks read back from L2 that did
-  not match the digest of their upload (the read failed with `EIO`).
+- `tierfs_slot_hole_errors_total`: reads from L2 of a slot uploaded with
+  data that came back as a hole (the read failed with `EIO`). Anything
+  above 0 means L2 lost data.
 - `tierfs_write_wait_seconds`: how long writes waited for L1 space, and
   `tierfs_write_wait_timeouts_total` the writes that gave up.
+
+Sync points have series without a `rule` label:
+`tierfs_sync_points_total{reason}` and `tierfs_sync_point_seconds{reason}`
+count them and their duration by reason (`complete`, `bound`, `fsync`,
+`evict`, `shutdown`), and `tierfs_unsynced_bytes` is the bytes uploaded to
+L2 that no sync point covers yet.
 
 Every tiering series has a `rule` label: the `name` of the `[[rule]]` that
 matches the file (its path if it has no name), `default` for paths no rule
@@ -564,17 +576,24 @@ do it in a maintenance window:
 
 A version that changes the schema of the metadata database migrates it on
 its first start, and the previous binary refuses the migrated database.
-The migration from schema version 1 (releases before chunk tracking) to
-version 2 first copies the database to `<db>.v1.bak` next to it (`<db>` is
-the `db` path of the config, after symbolic links), and does not start if
-the copy fails. The copy is consistent and includes what the WAL file held.
-It gets the file mode of the database. The copy and the migration each need
-free space of about the size of the database in its directory; if either
-fails, the error says which step failed and how many bytes it needs, and
-the database stays at version 1. Free space and start the service again.
-`<db>.v1.bak` is only useful for a rollback (below). Delete it once the
-upgrade works: after the first punched chunk, write or change of a name, a
-rollback to it is no longer safe anyway.
+Before a migration the database is copied to `<db>.v<version>.bak` next to
+it (`<db>` is the `db` path of the config, after symbolic links): the
+migration from schema version 1 (releases before chunk tracking) writes
+`<db>.v1.bak`, the one from version 2 (0.2.x) to version 3 (0.3.0, slot
+bits instead of chunk digests) writes `<db>.v2.bak`. A version 1 database
+migrates to version 3 in one step and leaves `<db>.v1.bak`. The service
+does not start if the copy fails. The copy is consistent and includes what
+the WAL file held. It gets the file mode of the database. The copy and the
+migration each need free space of about the size of the database in its
+directory; if either fails, the error says which step failed and how many
+bytes it needs, and the database stays at its old version. Free space and
+start the service again. The copy is only useful for a rollback (below).
+Delete it once the upgrade works: after the first upload, punched chunk,
+write or change of a name, a rollback to it is no longer safe anyway.
+
+The migration to version 3 drops the chunk digests of 0.2.x. Chunks that
+were in L2 before it have no slot bits: they are read as they are, without
+the check for holes, until their next upload.
 
 #### Rollback
 
@@ -592,7 +611,8 @@ above.
 
 A rollback across a schema migration also needs the old database, since
 the previous binary does not start with the migrated one. The migration is
-one-way, and a rollback to `<db>.v1.bak` is only safe if nothing changed
+one-way, and a rollback to the copy (`<db>.v2.bak` from 0.2.x,
+`<db>.v1.bak` from older releases) is only safe if nothing changed
 since the upgrade: no chunk was punched, no file, directory or link was
 created, written, renamed, linked or deleted, no mode, owner or mtime
 changed, and nothing was uploaded or evicted. The counter
@@ -600,9 +620,12 @@ changed, and nothing was uploaded or evicted. The counter
 0 there does not show that no chunk was punched since the upgrade; the
 fsck line below is the check. Names created since the upgrade would be
 gone after a rollback, and their store files would hold the only copy of
-their data. The previous binary knows only whole-file flags. It would take a file with punched chunks for wholly in
-L1, read the punched ranges as zeros and may upload those zeros over the
-good copy in L2. Its fsck would call the L2 copy that holds the only copy
+their data. A binary before 0.2.0 knows only whole-file flags. It would
+take a file with punched chunks for wholly in L1, read the punched ranges
+as zeros and may upload those zeros over the good copy in L2. A 0.2.x
+binary would not know the slot bits of uploads since the upgrade, and a
+chunk uploaded slot by slot after the upgrade has no digest it could
+check. Its fsck would call the L2 copy that holds the only copy
 of those chunks wasted space. It would take a file written since the
 upgrade but not yet uploaded for clean, and may evict it before it is
 uploaded. If any of this may have happened, do not roll back the database.
@@ -611,14 +634,15 @@ Keep the migrated database and the newer binary, or fix the problem forward.
 To check, run `tierfs fsck` with the newer binary while the service is
 stopped (after `install.sh --rollback` that binary is
 `/usr/local/bin/tierfs.prev`). It ends with a line on the rollback of the
-database to `<db>.v1.bak`: "safe now" if every blob still has the size and
+database to the newest copy (`<db>.v2.bak` or `<db>.v1.bak`): "safe now"
+if every blob still has the size and
 chunk state of the copy and every file, directory and link reachable from
 the root its entries, kind, size, mode, owner, mtime and link target,
 otherwise "NOT safe" with the number of blobs that changed, are new or are
 gone and the number of inodes that differ. Roll back the database only
 after "safe now": with the service stopped, move the migrated database
-aside (`<db>`, and `<db>-wal` and `<db>-shm` if they exist), copy
-`<db>.v1.bak` to `<db>`, then start the service.
+aside (`<db>`, and `<db>-wal` and `<db>-shm` if they exist), copy the
+copy (`<db>.v2.bak` or `<db>.v1.bak`) to `<db>`, then start the service.
 
 The metadata then goes back to its state at the upgrade; after "safe now"
 that is the state the migrated database had. Run `tierfs fsck` (the
@@ -642,6 +666,13 @@ This is a draft. Among others:
 - A fetch brings a whole file back into L1. Eviction punches chunks only
   out of `upload_early` files; the last chunk of such a file stays.
 - Write metrics use the policy a file had when it was opened.
+- A crash between an upload and its sync point makes the next run upload
+  every slot with data of the affected chunks again, not only the slots
+  that the crash lost.
+- After a crash between a shrink of a file and its next upload, L2 may
+  keep old bytes in slots that are zeros now, until they are written
+  again; reads return zeros there (the slot bits say so), only the space
+  stays used.
 - The crate docs (`cargo doc --open`) list the known gaps of each layer.
   [DESIGN.md](DESIGN.md) summarizes them.
 
@@ -657,7 +688,11 @@ tests/e2e_noop.sh                                    # operations that change no
 `tests/e2e.sh` needs `/dev/fuse`, `fusermount3`, `curl` and `sha256sum`. It
 mounts in a temporary directory with a local directory as an encrypted L2,
 and always unmounts, also on failure. Set `TIERFS_BIN` to test an existing
-binary and `E2E_KEEP=1` to keep the work directory.
+binary and `E2E_KEEP=1` to keep the work directory. Step 4c reports the
+rate of early uploads of a file being written against the rate of a
+whole-file upload on the local machine (`E2E_THROUGHPUT_MB`, default 256);
+it checks nothing about speed. Run it with a release binary
+(`TIERFS_BIN=target/release/tierfs`) for numbers that mean something.
 
 The no-op suites check that operations which leave a file's bytes as they
 are (open and close, `fsync`, attribute changes, renames, links, reads,

@@ -86,22 +86,32 @@ counter can drift. Deleting the last reference deletes the blob row in the
 same transaction.
 
 The schema has a version (`PRAGMA user_version`). Version 2 added the chunk
-state and the early flag of inodes. Opening a version 1 database migrates
-it in one transaction: each blob gets chunk bits that repeat its old layer
-flags. A blob larger than the largest file size (16 TiB) stops the
-migration with an error that names it, and the database stays at version
-1; `tierfs fsck` reports such blobs as having a corrupt chunk state and
-goes on with the others. Before the migration the database is copied to
-`<db>.v1.bak` with `VACUUM INTO` (into an empty file created with the
+state and the early flag of inodes. Version 3 replaced the digests of
+version 2 with the slot bits (see [Chunks](#chunks)): a table
+`chunk_slots` with one row per chunk that has a slot with data, a bitmap
+of unchecked chunks per blob, and an empty table `geometry_hints` for a
+later version. Opening an older database migrates it in one transaction.
+From version 2, every chunk with an L2 copy becomes unchecked (nothing
+says which of its slots hold data) and the digests go. From version 1,
+each blob gets chunk bits that repeat its old layer flags, and its chunks
+in L2 are unchecked; the migration goes through version 2 in the same
+transaction. A blob larger than the largest file size (16 TiB) stops the
+migration from version 1 with an error that names it, and the database
+stays at version 1; `tierfs fsck` reports such blobs as having a corrupt
+chunk state and goes on with the others. Before the migration the
+database is copied to `<db>.v<version>.bak` (`<db>.v1.bak` or
+`<db>.v2.bak`) with `VACUUM INTO` (into an empty file created with the
 database's mode, synced, then renamed into place), for a rollback to the
-previous binary, which refuses version 2. If the copy fails, the open
-fails and the database stays at version 1; the error of the copy or the
-migration names the step and the free space it needs. The rollback is safe
-only while every blob has the size and chunk state of the copy (the
-previous binary reads a punched chunk as data in L1) and every inode
-reachable from the root has the directory entries, kind, size, mode,
-owner, mtime, link target and blob of the copy (the copy lacks names
-created since). `tierfs fsck` compares the two and says whether it is.
+previous binary, which refuses the new version. If the copy fails, the
+open fails and the database stays at its version; the error of the copy
+or the migration names the step and the free space it needs. The rollback
+is safe only while every blob has the size and chunk state of the copy (a
+version 1 binary reads a punched chunk as data in L1, a version 2 one
+does not know the slot bits of uploads since) and every inode reachable
+from the root has the directory entries, kind, size, mode, owner, mtime,
+link target and blob of the copy (the copy lacks names created since).
+`tierfs fsck` compares the database with the newest copy and says whether
+it is.
 
 ## Whole-file copies and copy on write
 
@@ -250,6 +260,16 @@ chunks without a schema change) and three bitmaps:
 - `l2`: L2 holds a synced copy of the chunk, current unless `dirty`.
 - `dirty`: L1 is newer than L2, or L2 has no copy yet.
 
+Below the chunks, a blob is split into slots of 64 KiB, the plaintext
+chunks of the encrypted format. A chunk holds whole slots, and slots do
+not depend on the chunk geometry. The slot is the unit of an upload; the
+chunk stays the unit of the bits, of loading and of punching. The
+metadata keeps one `data` bit per slot, in a row per chunk: the slot was
+uploaded with data. A slot of zeros is uploaded as a hole and has no bit.
+The bits of a clean chunk describe its L2 copy, those of a dirty chunk
+nothing. A chunk uploaded before the bits existed is `unchecked`: its
+bits are unknown until its next upload.
+
 A blob of length 0 has one empty chunk. The bitmaps grow with the file,
 so a file may be at most 16 TiB (`MAX_FILE_SIZE`, 4 Mi chunks); a write or
 truncation beyond that fails with `EFBIG`. The blob-level flags follow from
@@ -281,22 +301,23 @@ the last commits on a power failure. So the commits that the stores act
 on right after them are made durable (`synchronous = FULL`): a chunk that
 becomes dirty (before its data write; a growth marks the chunk at the old
 end dirty, so it is durable if that chunk was clean), a chunk that becomes
-clean with its new digest (it may be punched next, and its digest must
+clean with its slot bits (it may be punched next, and its bits must
 describe the L2 bytes), a chunk or blob that leaves L1 (before the hole
 punch or the delete), a dirty chunk that comes back into L1 (the undo of
 an eviction that a write overlapped), and a shrink (a chunk upload may cut
 the L2 blob to the new length next). Without that, a lost dirty mark could
-leave a chunk clean with its old digest while L2 already holds newer bytes
-from an in-place upload, and every later read of it from L2 would fail the
-digest check; a lost undo would leave the only current copy of a chunk
-unmarked in L1. Each such commit syncs the WAL file once: about 1 ms
+leave a chunk clean with its old slot bits while L2 already holds newer
+bytes from an in-place upload; a lost undo would leave the only current
+copy of a chunk unmarked in L1. Each such commit syncs the WAL file once: about 1 ms
 against 0.1 ms on an NVMe SSD, at most three times per chunk and upload
 cycle. Growing a file inside dirty chunks, write times and clean chunks
 coming back into L1 keep the cheap commit. `fsync` and `fdatasync` of a
 file sync its L1 data and then the WAL file of the database, if anything
 was committed with `NORMAL` since the last durable commit (about 0.5 ms;
 nothing otherwise), so the size and the chunk bits of the writes before
-it survive a power failure. Namespace changes (create, rename, unlink,
+it survive a power failure. If uploads of the file wait for a sync point,
+`fsync` runs it (below); its failure does not fail the `fsync`, since L1
+has the data. Namespace changes (create, rename, unlink,
 whole-file copies) keep the cheap commit too; `fsync` of a directory syncs
 the WAL file the same way. Before the files of a blob that such a change
 orphaned are deleted from L1 and L2, the WAL file is synced (once for a
@@ -308,9 +329,11 @@ while the bits in memory are all in the metadata, so it never cuts the L2
 blob to a length the metadata does not have.
 
 After the data write the write bumps
-the generation of each chunk it touched and persists the new length. A
+the generation of each chunk it touched, marks the slots it wrote as
+waiting for an upload, with the time, and persists the new length. A
 length change also marks the chunk that holds the end of the shorter
-length, and new chunks are dirty holes in L1. If persisting the bits
+length, and new chunks are dirty holes in L1. A shrink that ends inside a
+slot marks that slot too: its `data` bit described bytes that are gone. If persisting the bits
 fails, memory never stays more dirty than the metadata unnoticed: a write
 that could not mark its chunks restores the bits and fails; otherwise the
 blob is flagged, and its bits are written again with the next change or
@@ -324,114 +347,115 @@ blob's L1 file exists (a crash lost the undo of an eviction), and logs
 those without an L1 file as lost; `tierfs fsck` reports both, the first
 kind as data to keep, not as wasted space.
 
-Early uploads. An upload worker uploads the dirty chunks of `upload_early`
-files that were not written for `chunk_quiet`, while writers are still at
-work. It writes each chunk directly into the final L2 blob: the first chunk
-of a blob creates and commits an empty L2 blob (once: the engine remembers
-it, also when no chunk could be marked uploaded yet), and every chunk upload
-opens the current L2 blob, sets its length to the blob's length, writes the
-chunk in place and syncs. It also syncs the L1 file it read the chunk from,
-since the chunk may be punched or evicted once it is clean: after a power
-failure, L1 must not have lost bytes that the metadata calls current.
-A whole-blob upload syncs its L1 file before the flip to clean as well. One worker at a time uploads the chunks of a
-blob. Only then does it mark the chunk clean and in L2, and only if
-the chunk's generation did not change and no write is in progress, so a
-write during or after the upload leaves the chunk dirty. Generations come
-from one counter per blob and never repeat, so a chunk that a truncation
-removed and a growth created again during the upload does not match. A delete cancels
-the upload at its next 1 MiB piece. A tiered blob that has chunks in L2
-already uploads only its dirty chunks the same way (after `upload_delay`,
-without writers). A blob with no chunk in L2 and no `upload_early`
-inode is uploaded whole, as before. It is marked clean only if the
-blob's generation counter did not move since the copy started, no write is
-in progress and no change of the bits is unsaved: a write whose record
-failed does not change `last_write`. A blob whose chunks are all uploaded is
-clean, so moving a finished early file to a tiered path uploads nothing.
+Uploads of slots. An upload worker uploads the dirty slots of
+`upload_early` files once they were not written for `chunk_quiet`, while
+writers are still at work. In memory, each slot of a dirty chunk has a
+bit that says it was written since its upload, and its last write time.
+The bit is set when a write ends (and when one fails, since its data may
+have reached L1 partly), for every slot of a chunk that a whole-blob
+change made dirty, and for every slot of a chunk that was dirty or
+unchecked when the engine loaded the blob's chunk state: after a crash
+nothing says which slots of a dirty chunk L2 already has, so all of them
+go up again. A chunk upload holds the blob's claim for one chunk. It takes
+the chunk's quiet dirty slots (clears their bits), reads them from L1,
+sets the length of the L2 blob to the blob's length, and writes the slots
+that hold a byte other than zero into the final L2 blob in place. A slot
+of zeros is not written: L2 keeps a hole there (the upload punches the
+slot in L2 if L2 may have data in it from an earlier upload). The first
+upload of a blob creates and commits an empty L2 blob (once: the engine
+remembers it, also when no chunk could be marked clean yet). A write that
+lands in a taken slot sets its bit again when it ends, so the slot is
+uploaded again; a write that ends before the read of L1 makes the slot go
+up twice, which is harmless. A slot that a write boundary splits (the end
+of one piece of a file and the start of another that arrives later) goes
+up with its zeros and once more when the rest is written: at most 64 KiB.
+One worker at a time uploads the chunks of a blob, and a chunk with a
+write in progress waits for the next pass. A delete cancels the upload at
+its next slot. A tiered blob that has chunks in L2 already, or whose L2
+blob chunk uploads write into, uploads only its dirty slots the same way
+(after `upload_delay`, without writers). A blob without either and
+without an `upload_early` inode is uploaded whole, as before; the copy
+also gives each slot its `data` bit. It is marked clean only if the
+blob's generation counter did not move since the copy started, no write
+is in progress and no change of the bits is unsaved: a write whose record
+failed does not change `last_write`.
 
-A chunk that is a hole in the L1 file (`SEEK_DATA` finds no data in it:
-the file grew over it with `truncate` or after a `fallocate` reservation,
-and nothing was written there) is uploaded without data. If it lies past
-the old length of the L2 blob, growing the L2 blob made it a hole there
-too, which reads as zeros in both stores; inside the old length the upload
-punches the range in L2 (or writes zeros where L2 cannot punch). The chunk
-is then clean with the digest of its zeros. On stores that cannot tell
-holes (the default of `BlobFile::has_data`), every chunk counts as data.
-`SEEK_DATA` is only a hint: some filesystems had bugs that reported fresh
-data as a hole. The upload reads such a chunk anyway (a hole costs no
-device I/O) and treats it as a hole only if it holds nothing but zeros.
+Sync points. An upload syncs nothing. The engine keeps in memory which
+slots were uploaded since the blob's last sync point (with the `data` bit
+each gets), the L2 blob they were written into, and their bytes. A sync
+point of a blob runs under the blob's claim, in this order:
 
-Chunks with holes. A writer that fills a file out of order (pieces in
-random order, without preallocation) leaves chunks that hold one piece and
-wait for the next. Pieces need not line up with the 4 MiB chunks, so a
-chunk often holds the end of one piece and the start of another that
-arrives minutes later. Uploaded once quiet, such a chunk would be dirty
-again when the second piece arrives, and uploaded twice. An early upload
-therefore skips a quiet chunk that still has a hole in L1: some range of
-the chunk inside the file that `BlobFile::has_hole` reports as a hole
-(`SEEK_HOLE` on a plain L1 file; on an encrypted one, a 64 KiB slot whose
-inside has no data), or a chunk that holds the end of the file before the
-end of the chunk while the blob has a registered writer (a handle that
-wrote to it, registered on its first write), since a writer that grows the
-file fills the rest. Without a registered writer the file counts as
-finished, and its last chunk goes up once quiet, so a small finished file
-does not stay dirty in L1 for `chunk_hole_wait`. A
-chunk that is a hole as a whole (no data at all, see above) is not
-skipped; it is uploaded without data. A skipped chunk is uploaded once it
-has no hole, while a write waits for space or L1 is below `min_free`, once
-it was not written for `chunk_hole_wait` (default 30 minutes, so a stalled
-writer does not keep the data in L1 only), or by the usual path once the
-file left its `upload_early` rule (moved away, then after `upload_delay`).
-`chunk_hole_wait = 0` turns the check off. The check is a hint for skipping,
-never for correctness: a hole it misses uploads the chunk early as before,
-a hole it reports wrongly delays the upload, and skipping an upload is
-always safe. Stores that cannot tell holes (the default of
-`BlobFile::has_hole`) report none, so every quiet chunk goes up as before.
-If the L1 file cannot be opened for the check, every quiet chunk goes up.
-Under pressure the upload does not look for holes at all: it takes every
-quiet chunk.
-`tierfs_chunks_deferred_holes_total` counts the skipped chunks, each once
-per deferral episode: a flag in memory, set on the first skip and cleared
-whenever the chunk becomes clean, by its own upload or a whole-blob one. A
-restart or a reload of the cell starts without the flags and may count a
-chunk again. `tierfs_chunks_holes_forced_total{reason}` counts the chunks
-uploaded with holes after `chunk_hole_wait`, and, as `pressure`, the
-chunks with the flag set that an upload under pressure took.
+1. The L2 blob gets the blob's length if the engine did not give it that
+   one last (a shrink to a slot boundary changes no slot, only the
+   length).
+2. The L2 blob that the uploads since the last sync point wrote into is
+   synced.
+3. The L1 file they read from is synced: a chunk that becomes clean may
+   be punched or evicted next, and after a power failure L1 must not have
+   lost bytes that the metadata calls current.
+4. One durable commit marks every chunk clean and in L2 whose slots are
+   all uploaded, that no write is in and that is not waiting for any slot
+   (an unchecked chunk needs all its slots uploaded), with the `data` bits
+   of its slots, and the chunk is checked from then on.
 
-The check has a cost per pass: each pass visits each blob that was a
-dirty early blob when the pass started, once, and, for each quiet dirty chunk, asks L1 for its data and holes
-(`SEEK_DATA` and `SEEK_HOLE` on a plain L1 file). On some filesystems
-these calls flush the file's dirty pages first, so a pass over many large
-files being written can cause writeback that the writers would otherwise
-have batched. This is a known cost, not a correctness issue.
+A failed sync of L2 or L1 sends the uploaded slots back to their upload
+(L2 or L1 may have dropped them); a failed commit leaves the chunks dirty,
+and the next sync point commits them. A crash before a sync point leaves
+the chunks dirty, and the next run uploads all their slots with data
+again. Nothing that relies on L2 being the only copy happens before the
+commit: a punch and an eviction need clean chunks.
+
+Sync points run on demand, not on a timer:
+
+- when every dirty chunk of a blob waits only for one and no writer is
+  registered (an upload pass checks it after the uploads of the blob);
+- on `fsync` of the file;
+- before the evictor evicts or punches: it runs the sync points of all
+  blobs with uploads that wait for one, so their chunks are candidates of
+  both stages;
+- on shutdown;
+- as a bound: once the uploads of a blob since its last sync point wrote
+  `sync_max_bytes` (default 1 GiB) or the first of them is `sync_max_age`
+  (default 10 minutes) old. Every upload pass checks it, also for blobs it
+  does not upload now.
+
+Kernel writeback pushes the cached writes of a network mount to the server
+in the background, so a sync point usually costs only the round trip of
+the flush. Before 0.3.0 each chunk upload synced the whole L1 file, the
+L2 blob and the metadata: on a file still being written that flushed far
+more than the chunk.
+
+A blob whose chunks are all uploaded is clean, so moving a finished early
+file to a tiered path uploads nothing.
 
 Upload passes. Each upload worker runs passes: first the early blobs, then
 the others. At its start a pass reads the ids of all dirty early blobs in
 one query, oldest write first, and then visits each of them once, so blobs
-with no chunk to upload yet (being written, or with holes) cannot hide the
-blobs behind them. Writes during the pass do not change that list: a blob
-written all the time is visited like the others, and the walk ends after
-as many visits as the list has ids, so the rest of the pass runs. A blob
-that becomes a dirty early blob during the pass waits for the next
-pass. The other blobs are those quiet for `upload_delay` before the pass
-started. A blob whose chunks another worker is uploading is skipped. A
-whole-blob upload of the second part can take minutes; while early blobs are dirty, at most
-`upload_workers - 1` workers are in the second part at a time, and a worker
-there goes back to the early blobs after `chunk_quiet`, so the early
-uploads do not stall behind them. With one upload worker only the second
-rule applies.
+with no slot to upload yet (being written) cannot hide the blobs behind
+them. Writes during the pass do not change that list: a blob written all
+the time is visited like the others, and the walk ends after as many
+visits as the list has ids, so the rest of the pass runs. A blob that
+becomes a dirty early blob during the pass waits for the next pass. The
+other blobs are those quiet for `upload_delay` before the pass started. A
+blob whose chunks another worker is uploading is skipped. A whole-blob
+upload of the second part can take minutes; while early blobs are dirty,
+at most `upload_workers - 1` workers are in the second part at a time, and
+a worker there goes back to the early blobs after `chunk_quiet`, so the
+early uploads do not stall behind them. With one upload worker only the
+second rule applies.
 
-Writing an encrypted L2 blob chunk by chunk needs no format change. The
+Writing an encrypted L2 blob slot by slot needs no format change. The
 blob keeps its salt from its creation on, and the associated data of every
-64 KiB chunk binds the chunk index, so chunks can be written in any order
-and at any time. Chunks never written are holes and read as zeros, which
-the engine never reads because their `l2` bit is not set. Every encrypted
-chunk except the physically last one is stored full. Growing the L2 blob
-re-encrypts only the partial chunk at its old length. That chunk lies in
-the 4 MiB chunk that held the old end, which every growth of the file marks
-dirty, so the rewrite never touches a chunk that is read from L2, and a
-crash in the middle of it leaves a chunk that is uploaded again. A chunk is
-marked uploaded only after `sync`, so a marked chunk is complete on disk and
-the header covers it.
+64 KiB slot binds its index, so slots can be written in any order and at
+any time. Slots never written are holes and read as zeros. Every encrypted
+slot except the physically last one is stored full, so a slot upload
+writes one whole slot and reads nothing. Growing the L2 blob re-encrypts
+only the partial slot at its old length. That slot lies in the 4 MiB chunk
+that held the old end, which every growth of the file marks dirty, so the
+rewrite never touches a chunk that is read from L2, and a crash in the
+middle of it leaves a chunk that is uploaded again. A chunk is marked
+uploaded only after the sync point synced L2, so a clean chunk is complete
+on disk and the header covers it.
 
 Reads. A read of a file whose chunks are all in L1 reads the L1 file. If
 some chunks were punched out of L1, the read is split by chunk: chunks in
@@ -461,12 +485,25 @@ locks the file's state, so other reads and writes of the file go on
 meanwhile; a write that would itself copy a chunk back lets go of the
 state and waits for the truncation first.
 
+Every read from L2 goes slot by slot by the bits of its chunk: the reads
+of punched chunks, of handles that read the file from L2, partial reads,
+the copies that bring chunks back into L1, and whole-blob fetches. A slot
+of a clean, checked chunk without its `data` bit reads as zeros without a
+read of L2 (L2 may hold old bytes there: an upload before a crash, or a
+slot that became zeros where L2 cannot punch). A slot with the bit that L2
+returns as zeros, or that the L2 blob ends before, is a hole where data
+was confirmed: the read fails with `EIO`, the engine logs it and counts it
+in `tierfs_slot_hole_errors_total`, and nothing of it reaches L1. A read of
+a few bytes that are zeros reads the whole slot to tell. Slots of dirty or
+unchecked chunks are read as L2 has them.
+
 ## Eviction
 
 An eviction thread checks the free space of the L1 filesystem every
-`evict_interval`. When free space drops below `min_free`, it evicts the L1
-copies of clean tiered blobs, least recently used first, until `target_free`
-is free again. "Used" means opened or read. Writes and closes do not count.
+`evict_interval`. When free space drops below `min_free`, it first runs
+the sync points of the blobs whose uploads wait for one (see
+[Chunks](#chunks)), then evicts the L1 copies of clean tiered blobs, least
+recently used first, until `target_free` is free again. "Used" means opened or read. Writes and closes do not count.
 A blob is never evicted while it has a writer (a handle opened for
 writing counts from its first operation that needs write access, see
 "Opening a file for writing"), while it is dirty, or while any inode
@@ -621,32 +658,27 @@ format that supports random reads and writes:
 With L2 encrypted, the remote side sees random blob names and ciphertext,
 and the sizes of the blobs. The format does not detect the rollback of a
 chunk or of a whole file to an older valid version, or a chunk zeroed into a
-hole. A blob uploaded or re-uploaded chunk by chunk keeps its salt, so an
-older ciphertext of one of its chunks from the same L2 blob is accepted
+hole. A blob uploaded or re-uploaded slot by slot keeps its salt, so an
+older ciphertext of one of its slots from the same L2 blob is accepted
 too.
 
-The metadata closes most of that gap for data that comes back into L1.
-Every upload stores the digest of each 4 MiB chunk it wrote (the first 16
-bytes of the SHA-256 of the plaintext; a chunk upload stores it together
-with the chunk's bits, a whole-blob upload before it marks the blob clean).
-Whenever a whole chunk is read from L2 to land in L1 (a write or `ensure_l1`
-that brings punched chunks back, a fill after a read admission, and a
-whole-blob fetch before it commits), the engine compares the digest. On a
-mismatch the operation fails with `EIO`, logs an error and counts
-`tierfs_chunk_hash_mismatches_total`, and nothing of the chunk reaches L1.
-This holds for an unencrypted L2 as well. What it does not cover:
+The threat model is that tierfs is the only process that reads or writes
+the layers, and the storage is trusted: the design does not defend
+against a party with write access to L2. What it detects are accidents:
+storage faults and its own bugs. AEAD catches corrupted and moved slots.
+The `data` bits catch the other kind, a slot that reads as a hole where
+data was uploaded and synced (a lost write, a truncation in the storage,
+an upload into the wrong object): such a read fails with `EIO` (see
+[Chunks](#chunks)). This holds for an unencrypted L2 as well, and for
+every read, partial ones included. What it does not cover:
 
-- Reads served from L2 without landing in L1 (read-through without a fetch,
-  reads of punched chunks, and reads through a running fetch before it
-  commits) return what L2 returns, unchecked: checking them would need the
-  whole 4 MiB chunk for every small read.
-- Blobs uploaded before the digests existed (migrated from schema version
-  1) have none, and their chunks are not checked. A later upload stores
-  digests only for what it writes: a whole-blob upload for every chunk, a
-  chunk upload only for the chunks it uploads. The chunks of a migrated
-  blob that are never written again stay unchecked for good.
-- The digests live in the metadata on L1. They guard against L2 returning
-  old or foreign data, not against changes of the metadata.
+- An older but well-formed copy of a slot (a rollback), or wrong data that
+  tierfs itself uploaded. Per-slot digests or a generation in the
+  associated data would catch these; they are not planned.
+- Chunks uploaded before schema version 3 (`unchecked`) until their next
+  upload.
+- The bits live in the metadata on L1. They guard against L2 losing data,
+  not against changes of the metadata.
 
 ## Metrics
 
@@ -662,13 +694,19 @@ fetched back soon after they were evicted), and the idle time at eviction.
 The fetch admission reports its decisions by reason
 (`tierfs_fetch_admissions_total`), and evictions of open files have their
 own counter (`tierfs_evict_open_blobs_total`). The chunk series count dirty
-chunks (`tierfs_chunks_dirty`), early chunk uploads
-(`tierfs_chunks_uploaded_early_total`), uploads of chunks that were
-written again after their upload (`tierfs_chunks_reuploaded_total`), punched
+chunks (`tierfs_chunks_dirty`), slots written to L2
+(`tierfs_slots_uploaded_total`) and those of them that L2 had data for
+already (`tierfs_slots_reuploaded_total`), chunks that sync points made
+clean after early uploads (`tierfs_chunks_uploaded_early_total`) or that
+were clean in L2 before (`tierfs_chunks_reuploaded_total`), punched
 chunks (`tierfs_chunks_punched_total`), punched chunks brought back from L2
 by a write or a fill of the whole file (`tierfs_chunks_refilled_total`,
-label `cause`), and how long writes waited for space
-(`tierfs_write_wait_seconds`, `tierfs_write_wait_timeouts_total`).
+label `cause`), slots that read as holes where data was uploaded
+(`tierfs_slot_hole_errors_total`), and how long writes waited for space
+(`tierfs_write_wait_seconds`, `tierfs_write_wait_timeouts_total`). The
+sync points have their own series without a rule:
+`tierfs_sync_points_total{reason}`, `tierfs_sync_point_seconds{reason}`
+and the gauge `tierfs_unsynced_bytes`.
 Every tiering series has a `rule` label taken from the matching
 `[[rule]]`, so the answer can differ per directory. The number of series
 grows with the number of rules, not the number of files.
@@ -737,13 +775,14 @@ with the locks it holds.
    `reserving`, only tries state locks (also under a claim, in
    `drop_l1_files`).
 6. The claim of a blob (the `busy` map). A fetch, an upload of a chunk or
-   a whole blob, an eviction, a punch, a fill (`fill_l1`) and a delete
-   each hold one.
+   a whole blob, a sync point, an eviction, a punch, a fill (`fill_l1`)
+   and a delete each hold one.
 7. The `punch` lock of a blob: shared by reads of its L1 file, exclusive
    by the second eviction stage, which only tries it and skips a blob that
    is being read.
-8. The `rewrite` lock of a blob: shared by reads from L2, exclusive by a
-   chunk upload under its claim.
+8. The `rewrite` lock of a blob: shared by reads from L2 (which plan the
+   slots of their read under it), exclusive by a chunk upload or a sync
+   point that changes the length of the L2 blob, under the claim.
 9. The cell lock of a blob (one at a time; the table of cells is never
    held with it), or the state of a fetch. Every change of the blob's
    chunk bits, the whole-blob ones included, holds it.
@@ -810,7 +849,16 @@ The waits, with what the waiting thread holds:
 - A chunk upload waits for the reads from L2 in progress in steps of
   100 ms under its claim, checking the cancel flag. Reads that start while
   it waits wait for it. Those reads hold at most the `punch` lock, which
-  the upload does not take.
+  the upload does not take. A sync point waits for them the same way when
+  it changes the length of the L2 blob.
+- A sync point holds the blob's claim across the syncs of L2 and L1 and its
+  commit, and holds nothing else while it syncs. An `fsync` waits for the
+  claim holding nothing (it dropped the state lock), and so does the
+  shutdown, after the workers stopped. The upload workers and the evictor
+  only try it and skip a busy blob. The evictor runs its sync points
+  first in every pass that evicts; inside `make_room` or `reserve` that is
+  under `reserving`, so admissions and reservations wait for the syncs of
+  L2 then.
 - A fetch's runner and its readers wait for chunks that another of them
   copies, and the end of a fetch waits for the readers inside it; they
   hold no lock while they copy. `ensure_l1` waits for a fetch it joined.
