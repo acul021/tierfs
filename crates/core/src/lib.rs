@@ -446,6 +446,14 @@ pub trait MetaStore: Send + Sync {
         }
         self.update_layers(id, map.layers())
     }
+    /// Records a write that changed neither the size nor the chunk bits of
+    /// blob `id`: sets `last_write`, and mtime and ctime of every inode that
+    /// uses it, to `now`. The default rewrites the chunk bits as they are
+    /// with `write_chunks`.
+    fn touch_write(&self, id: BlobId, now: SystemTime) -> Result<()> {
+        let map = self.chunks(id)?;
+        self.write_chunks(id, &map, Some(now))
+    }
     /// Dirty blobs that an inode with the `upload_early` option uses,
     /// oldest write first. Their chunks are uploaded while the blob is
     /// still written. The default has none.

@@ -198,10 +198,21 @@ impl WriteMark<'_> {
     /// Records the write with the blob's length after it: resizes the
     /// bits, marks the touched and new chunks, and persists them with the
     /// write time.
-    pub(crate) fn finish(mut self, size: u64) -> Result<()> {
+    pub(crate) fn finish(self, size: u64) -> Result<()> {
+        self.end(size, false)
+    }
+
+    /// Like `finish` after a failed write: always writes the bits and the
+    /// size, since the write may have changed the length partway.
+    pub(crate) fn fix_up(self, size: u64) -> Result<()> {
+        self.end(size, true)
+    }
+
+    fn end(mut self, size: u64, force: bool) -> Result<()> {
         self.done = true;
         let now = Instant::now();
         let mut st = self.cell.lock();
+        let before = st.map.clone();
         let old_count = st.map.count();
         let old_size = st.map.size;
         st.map.resize(size);
@@ -223,10 +234,16 @@ impl WriteMark<'_> {
             }
         }
         self.cell.set_holes(&st);
-        let r = self
-            .tier
-            .meta
-            .write_chunks(self.cell.id, &st.map, Some(SystemTime::now()));
+        // Most writes land in chunks that are dirty already: then only the
+        // times change, which is a much smaller update than the bitmaps.
+        let wall = SystemTime::now();
+        let r = if st.map == before && !force {
+            self.tier.meta.touch_write(self.cell.id, wall)
+        } else {
+            self.tier
+                .meta
+                .write_chunks(self.cell.id, &st.map, Some(wall))
+        };
         drop(st);
         if r.is_ok() {
             self.tier.chunk_written();

@@ -3914,7 +3914,7 @@ impl Handle {
                 // The op may have changed the length partway.
                 match file.len() {
                     Ok(len) => {
-                        if let Err(e2) = mark.finish(len) {
+                        if let Err(e2) = mark.fix_up(len) {
                             warn!("tier: size fix-up of {} failed: {e2}", st.id);
                         }
                     }

@@ -1218,3 +1218,22 @@ fn migrates_a_version_1_database() {
     let m = SqliteMeta::open(&path, Policy::Tiered).unwrap();
     assert!(m.blob(BlobId(100)).unwrap().dirty);
 }
+
+#[test]
+fn touch_write_sets_only_the_times() {
+    let m = meta();
+    let f = mkfile(&m, ROOT_INO, "f", Policy::Tiered);
+    let id = m.blob_of(f).unwrap();
+    m.record_write(id, 10, t(5)).unwrap();
+    uploaded(&m, id);
+    let map = m.chunks(id).unwrap();
+    m.touch_write(id, t(9)).unwrap();
+    assert_eq!(m.chunks(id).unwrap(), map);
+    let st = m.blob(id).unwrap();
+    assert_eq!((st.size, st.dirty, st.last_write), (10, false, t(9)));
+    assert_eq!(m.getattr(f).unwrap().mtime, t(9));
+    assert!(matches!(
+        m.touch_write(BlobId(7), t(1)),
+        Err(Error::NotFound)
+    ));
+}

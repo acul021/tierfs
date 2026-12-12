@@ -200,6 +200,9 @@ impl MetaStore for HookMeta {
     ) -> Result<()> {
         self.inner.write_chunks(id, map, write)
     }
+    fn touch_write(&self, id: BlobId, now: std::time::SystemTime) -> Result<()> {
+        self.inner.touch_write(id, now)
+    }
     fn early_upload_candidates(&self, limit: usize) -> Result<Vec<BlobState>> {
         self.inner.early_upload_candidates(limit)
     }

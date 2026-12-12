@@ -1517,6 +1517,21 @@ impl MetaStore for SqliteMeta {
         })
     }
 
+    fn touch_write(&self, id: BlobId, now: SystemTime) -> Result<()> {
+        self.write(|c| {
+            let now = to_ns(now);
+            let n = c
+                .prepare_cached("UPDATE blobs SET last_write = ?2 WHERE id = ?1")?
+                .execute(params![&id_bytes(id)[..], now])?;
+            if n == 0 {
+                return fail(Error::NotFound);
+            }
+            c.prepare_cached("UPDATE inodes SET mtime = ?2, ctime = ?2 WHERE blob = ?1")?
+                .execute(params![&id_bytes(id)[..], now])?;
+            Ok(())
+        })
+    }
+
     fn early_upload_candidates(&self, limit: usize) -> Result<Vec<BlobState>> {
         self.read(|c| {
             let rows = c
