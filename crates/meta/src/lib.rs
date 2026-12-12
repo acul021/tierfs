@@ -9,6 +9,23 @@
 //! - `blobs`: one row per blob with its size, layer flags, timestamps, and
 //!   the bytes a `fallocate` reserved for it (`reserved`, see
 //!   [`MetaStore::set_reservation`]). The reservation is deleted with the row.
+//!   The row also holds the chunk state ([`ChunkMap`]): the geometry
+//!   (`chunk_size`, `chunk_offset`) and one bitmap each for `l1`, `l2` and
+//!   `dirty` (`chunk_l1`, `chunk_l2`, `chunk_dirty`, little-endian bytes).
+//!   The layer flags `in_l1`, `in_l2` and `dirty`, and the helper columns
+//!   `l1_part` (some but not all chunks in L1) and `punchable` (bytes of
+//!   chunks that may be punched out of L1), are derived from the bitmaps
+//!   whenever they change, so the queries stay plain column filters.
+//!
+//! Every change of the bits goes through one function (`store_map`) and
+//! the transitions of [`ChunkMap`]: `update_layers` applies a whole-blob
+//! change to every chunk, `record_write` and `setattr` resize the bitmaps
+//! (and `record_write` marks every chunk in L1 dirty), and `write_chunks`
+//! stores the bits the tier engine computed.
+//!
+//! Inodes carry an `early` flag next to their policy: an inode with a path
+//! under a rule with `upload_early` (`PolicyResolver::upload_early_for`).
+//! `retag` maintains it like the policy.
 //!
 //! `refs` and `pinned_refs` of a blob are not stored. They are computed from
 //! `inodes` with an index on `(blob, policy)`, so no counter can drift.
@@ -35,8 +52,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior};
 use tierfs_core::{
-    Attr, BlobId, BlobState, DirEntry, Error, FileKind, Ino, LayerUpdate, MetaStore, NewNode,
-    Policy, PolicyResolver, Released, Result, SetAttr, ROOT_INO,
+    Attr, Bits, BlobId, BlobState, ChunkMap, DirEntry, Error, FileKind, Geometry, Ino, LayerUpdate,
+    MetaStore, NewNode, Policy, PolicyResolver, Released, Result, SetAttr, ROOT_INO,
 };
 
 #[cfg(test)]
@@ -44,11 +61,10 @@ mod tests;
 
 /// Value of `PRAGMA user_version` for the schema this code writes.
 ///
-/// The schema is frozen at version 1 from the first release on. Until then
-/// it may still change in place (nothing is deployed). After the first
-/// release, every schema change needs a new version and a migration from the
-/// previous one in `setup`.
-pub const SCHEMA_VERSION: i64 = 1;
+/// Every schema change needs a new version and a migration from the
+/// previous one in `setup`. Version 2 added the chunk state of blobs and
+/// the `early` flag of inodes (`migrate_v1`).
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// How long `record_access` may buffer access times before writing them.
 pub const ACCESS_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
@@ -72,7 +88,14 @@ CREATE TABLE blobs (
     dirty       INTEGER NOT NULL,
     last_access INTEGER NOT NULL,
     last_write  INTEGER NOT NULL,
-    reserved    INTEGER NOT NULL DEFAULT 0
+    reserved    INTEGER NOT NULL DEFAULT 0,
+    chunk_size   INTEGER NOT NULL DEFAULT 4194304,
+    chunk_offset INTEGER NOT NULL DEFAULT 0,
+    chunk_l1     BLOB NOT NULL DEFAULT x'',
+    chunk_l2     BLOB NOT NULL DEFAULT x'',
+    chunk_dirty  BLOB NOT NULL DEFAULT x'',
+    l1_part      INTEGER NOT NULL DEFAULT 0,
+    punchable    INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 
 CREATE TABLE inodes (
@@ -87,7 +110,8 @@ CREATE TABLE inodes (
     ctime  INTEGER NOT NULL,
     policy INTEGER NOT NULL,
     blob   BLOB REFERENCES blobs(id),
-    target BLOB
+    target BLOB,
+    early  INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX inodes_blob ON inodes(blob, policy) WHERE blob IS NOT NULL;
 
@@ -99,19 +123,46 @@ CREATE TABLE dentries (
 ) WITHOUT ROWID;
 CREATE INDEX dentries_ino ON dentries(ino);
 
-CREATE INDEX blobs_upload ON blobs(last_write) WHERE dirty = 1 AND in_l1 = 1;
 CREATE INDEX blobs_evict ON blobs(last_access) WHERE in_l1 = 1 AND in_l2 = 1 AND dirty = 0;
-CREATE INDEX blobs_l1 ON blobs(size) WHERE in_l1 = 1;
 CREATE INDEX blobs_reserved ON blobs(reserved) WHERE reserved > 0;
+";
+
+/// Indexes of version 2 (also created by the migration from version 1).
+const SCHEMA_V2_INDEXES: &str = "
+CREATE INDEX blobs_upload ON blobs(last_write) WHERE dirty = 1;
+CREATE INDEX blobs_l1 ON blobs(size) WHERE in_l1 = 1 OR l1_part = 1;
+CREATE INDEX blobs_punch ON blobs(last_access) WHERE punchable > 0;
+CREATE INDEX inodes_early ON inodes(blob) WHERE early = 1;
+";
+
+/// Migration from version 1: chunk columns, the `early` flag, and the
+/// indexes that changed. The bits are filled in by `migrate_v1`.
+const MIGRATE_V1: &str = "
+ALTER TABLE blobs ADD COLUMN chunk_size INTEGER NOT NULL DEFAULT 4194304;
+ALTER TABLE blobs ADD COLUMN chunk_offset INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE blobs ADD COLUMN chunk_l1 BLOB NOT NULL DEFAULT x'';
+ALTER TABLE blobs ADD COLUMN chunk_l2 BLOB NOT NULL DEFAULT x'';
+ALTER TABLE blobs ADD COLUMN chunk_dirty BLOB NOT NULL DEFAULT x'';
+ALTER TABLE blobs ADD COLUMN l1_part INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE blobs ADD COLUMN punchable INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE inodes ADD COLUMN early INTEGER NOT NULL DEFAULT 0;
+DROP INDEX blobs_upload;
+DROP INDEX blobs_l1;
 ";
 
 /// Columns of a blob row plus its computed reference counts. Used with
 /// `FROM blobs b`.
-const BLOB_SELECT: &str = "
+macro_rules! blob_columns {
+    () => {
+        "
 SELECT b.id, b.size, b.in_l1, b.in_l2, b.dirty, b.last_access, b.last_write,
        (SELECT COUNT(*) FROM inodes i WHERE i.blob = b.id),
-       (SELECT COUNT(*) FROM inodes i WHERE i.blob = b.id AND i.policy = 0)
-FROM blobs b";
+       (SELECT COUNT(*) FROM inodes i WHERE i.blob = b.id AND i.policy = 0)"
+    };
+}
+const BLOB_SELECT: &str = concat!(blob_columns!(), "\nFROM blobs b");
+/// `BLOB_SELECT` plus the punchable bytes as column 9.
+const PUNCH_SELECT: &str = concat!(blob_columns!(), ", b.punchable\nFROM blobs b");
 
 const INODE_SELECT: &str = "
 SELECT ino, kind, perm, uid, gid, size, atime, mtime, ctime, policy, blob, target
@@ -432,12 +483,117 @@ fn blob_exists(c: &Connection, id: BlobId) -> R<bool> {
     Ok(v.is_some())
 }
 
+/// Inserts a new blob: every chunk in L1 and dirty, nothing in L2.
 fn insert_blob(c: &Connection, id: BlobId, size: u64, now: i64) -> R<()> {
     c.prepare_cached(
         "INSERT INTO blobs (id, size, in_l1, in_l2, dirty, last_access, last_write)
          VALUES (?1, ?2, 1, 0, 1, ?3, ?3)",
     )?
     .execute(params![&id_bytes(id)[..], size_i64(size)?, now])?;
+    let map = ChunkMap::uniform(size, Geometry::DEFAULT, true, false, true);
+    store_map(c, id, &map)?;
+    Ok(())
+}
+
+/// The chunk state of a blob. `NotFound` if there is no such blob.
+fn load_map(c: &Connection, id: BlobId) -> R<ChunkMap> {
+    type Row = (i64, i64, i64, Vec<u8>, Vec<u8>, Vec<u8>);
+    let row: Option<Row> = c
+        .prepare_cached(
+            "SELECT size, chunk_size, chunk_offset, chunk_l1, chunk_l2, chunk_dirty
+             FROM blobs WHERE id = ?1",
+        )?
+        .query_row([&id_bytes(id)[..]], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .optional()?;
+    let Some((size, csize, coff, l1, l2, dirty)) = row else {
+        return fail(Error::NotFound);
+    };
+    let geometry = Geometry {
+        size: i64_u64(csize),
+        offset: i64_u64(coff),
+    };
+    if !geometry.is_valid() {
+        return fail(Error::Corrupt(format!(
+            "blob {id} has an invalid chunk geometry ({csize}, {coff})"
+        )));
+    }
+    let size = i64_u64(size);
+    let n = geometry.count(size);
+    Ok(ChunkMap {
+        geometry,
+        size,
+        l1: Bits::from_bytes(&l1, n),
+        l2: Bits::from_bytes(&l2, n),
+        dirty: Bits::from_bytes(&dirty, n),
+    })
+}
+
+/// Writes the chunk state and size of a blob and the flags derived from
+/// them. Returns the number of rows changed (0 if there is no such blob).
+fn store_map(c: &Connection, id: BlobId, map: &ChunkMap) -> R<usize> {
+    let n = c
+        .prepare_cached(
+            "UPDATE blobs SET size = ?2, chunk_size = ?3, chunk_offset = ?4,
+                chunk_l1 = ?5, chunk_l2 = ?6, chunk_dirty = ?7,
+                in_l1 = ?8, in_l2 = ?9, dirty = ?10, l1_part = ?11, punchable = ?12
+             WHERE id = ?1",
+        )?
+        .execute(params![
+            &id_bytes(id)[..],
+            size_i64(map.size)?,
+            size_i64(map.geometry.size)?,
+            size_i64(map.geometry.offset)?,
+            map.l1.to_bytes(),
+            map.l2.to_bytes(),
+            map.dirty.to_bytes(),
+            map.in_l1(),
+            map.in_l2(),
+            map.is_dirty(),
+            map.l1_partial(),
+            size_i64(map.punchable_bytes())?,
+        ])?;
+    Ok(n)
+}
+
+/// Sets the size of a blob as a write or truncation does: resizes the
+/// chunk bits, and with `dirty_all` marks every chunk in L1 dirty.
+fn resize_blob(c: &Connection, id: BlobId, size: u64, dirty_all: bool) -> R<()> {
+    let mut map = load_map(c, id)?;
+    map.resize(size);
+    if dirty_all {
+        for i in 0..map.count() {
+            if map.l1.get(i) {
+                map.dirty.set(i, true);
+            }
+        }
+    }
+    store_map(c, id, &map)?;
+    Ok(())
+}
+
+/// Fills in the chunk bits of the blobs of a version 1 database from their
+/// layer flags.
+fn migrate_v1(c: &Connection) -> R<()> {
+    c.execute_batch(MIGRATE_V1)?;
+    let rows: Vec<([u8; 16], i64, bool, bool, bool)> = c
+        .prepare("SELECT id, size, in_l1, in_l2, dirty FROM blobs")?
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, size, in_l1, in_l2, dirty) in rows {
+        let map = ChunkMap::uniform(i64_u64(size), Geometry::DEFAULT, in_l1, in_l2, dirty);
+        store_map(c, id_from(id), &map)?;
+    }
     Ok(())
 }
 
@@ -657,7 +813,9 @@ impl SqliteMeta {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(Fail::from)?;
-        if version != SCHEMA_VERSION {
+        // fsck reads only columns that version 1 has too, so it can check a
+        // database that the daemon has not migrated yet.
+        if version != SCHEMA_VERSION && version != 1 {
             return Err(Error::Other(format!(
                 "metadata schema version {version} is not supported (expected {SCHEMA_VERSION})"
             )));
@@ -705,6 +863,7 @@ impl SqliteMeta {
         match version {
             0 => {
                 tx.execute_batch(SCHEMA)?;
+                tx.execute_batch(SCHEMA_V2_INDEXES)?;
                 let now = now_ns();
                 tx.execute(
                     "INSERT INTO inodes (ino, kind, perm, uid, gid, size, atime, mtime, ctime, policy)
@@ -719,7 +878,12 @@ impl SqliteMeta {
                 )?;
                 tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
             }
-            SCHEMA_VERSION => {
+            1 | SCHEMA_VERSION => {
+                if version == 1 {
+                    migrate_v1(&tx)?;
+                    tx.execute_batch(SCHEMA_V2_INDEXES)?;
+                    tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+                }
                 let n = tx.execute(
                     "UPDATE inodes SET policy = ?2 WHERE ino = ?1 AND kind = ?3",
                     params![size_i64(ROOT_INO)?, policy_code(root_policy), KIND_DIR],
@@ -846,13 +1010,14 @@ impl MetaStore for SqliteMeta {
             let mut mtime = set.mtime.map(to_ns);
             if let Some(size) = set.size {
                 let id = node.file_blob()?;
-                let size = size_i64(size)?;
                 // The blob and every inode sharing it change size. The
-                // content changed, so the blob needs a new upload.
-                c.prepare_cached(
-                    "UPDATE blobs SET size = ?2, dirty = 1, last_write = ?3 WHERE id = ?1",
-                )?
-                .execute(params![&id_bytes(id)[..], size, now])?;
+                // chunk at the new end changed, so it needs a new upload
+                // (`ChunkMap::resize`). The engine resized the blob through
+                // a handle before, so usually the size is the same here.
+                resize_blob(c, id, size, false)?;
+                let size = size_i64(size)?;
+                c.prepare_cached("UPDATE blobs SET last_write = ?2 WHERE id = ?1")?
+                    .execute(params![&id_bytes(id)[..], now])?;
                 c.prepare_cached("UPDATE inodes SET size = ?2, ctime = ?3 WHERE blob = ?1")?
                     .execute(params![&id_bytes(id)[..], size, now])?;
                 mtime = mtime.or(Some(now));
@@ -1111,7 +1276,9 @@ impl MetaStore for SqliteMeta {
         self.write(|c| {
             let mut queue: VecDeque<(Ino, Vec<PathBuf>)> = VecDeque::new();
             queue.push_back((ino, paths_c(c, ino)?));
-            let mut update = c.prepare_cached("UPDATE inodes SET policy = ?2 WHERE ino = ?1")?;
+            let mut update =
+                c.prepare_cached("UPDATE inodes SET policy = ?2, early = ?3 WHERE ino = ?1")?;
+            let mut early_of = c.prepare_cached("SELECT early FROM inodes WHERE ino = ?1")?;
             let mut children = c.prepare_cached(
                 "SELECT d.name, d.ino, i.kind, (SELECT COUNT(*) FROM dentries d2 WHERE d2.ino = d.ino)
                  FROM dentries d JOIN inodes i ON i.ino = d.ino WHERE d.parent = ?1",
@@ -1125,8 +1292,15 @@ impl MetaStore for SqliteMeta {
                 } else {
                     Policy::Tiered
                 };
-                if policy != node.policy {
-                    update.execute(params![size_i64(cur)?, policy_code(policy)])?;
+                let early = if paths.is_empty() {
+                    None
+                } else {
+                    Some(paths.iter().any(|p| resolver.upload_early_for(p)))
+                };
+                let was_early: bool = early_of.query_row([size_i64(cur)?], |r| r.get(0))?;
+                let early = early.unwrap_or(was_early);
+                if policy != node.policy || early != was_early {
+                    update.execute(params![size_i64(cur)?, policy_code(policy), early])?;
                 }
                 if !node.is_dir() {
                     continue;
@@ -1233,39 +1407,20 @@ impl MetaStore for SqliteMeta {
 
     fn update_layers(&self, id: BlobId, update: LayerUpdate) -> Result<()> {
         self.write(|c| {
-            let n = c
-                .prepare_cached(
-                    "UPDATE blobs SET
-                        in_l1 = COALESCE(?2, in_l1),
-                        in_l2 = COALESCE(?3, in_l2),
-                        dirty = COALESCE(?4, dirty)
-                     WHERE id = ?1",
-                )?
-                .execute(params![
-                    &id_bytes(id)[..],
-                    update.in_l1,
-                    update.in_l2,
-                    update.dirty
-                ])?;
-            if n == 0 {
-                return fail(Error::NotFound);
-            }
+            let mut map = load_map(c, id)?;
+            map.apply(update);
+            store_map(c, id, &map)?;
             Ok(())
         })
     }
 
     fn record_write(&self, id: BlobId, size: u64, now: SystemTime) -> Result<()> {
         self.write(|c| {
+            resize_blob(c, id, size, true)?;
             let size = size_i64(size)?;
             let now = to_ns(now);
-            let n = c
-                .prepare_cached(
-                    "UPDATE blobs SET size = ?2, dirty = 1, last_write = ?3 WHERE id = ?1",
-                )?
-                .execute(params![&id_bytes(id)[..], size, now])?;
-            if n == 0 {
-                return fail(Error::NotFound);
-            }
+            c.prepare_cached("UPDATE blobs SET last_write = ?2 WHERE id = ?1")?
+                .execute(params![&id_bytes(id)[..], now])?;
             c.prepare_cached(
                 "UPDATE inodes SET size = ?2, mtime = ?3, ctime = ?3 WHERE blob = ?1",
             )?
@@ -1296,7 +1451,7 @@ impl MetaStore for SqliteMeta {
             let rows = c
                 .prepare_cached(&format!(
                     "{BLOB_SELECT}
-                     WHERE b.dirty = 1 AND b.in_l1 = 1 AND b.last_write <= ?1
+                     WHERE b.dirty = 1 AND (b.in_l1 = 1 OR b.l1_part = 1) AND b.last_write <= ?1
                        AND EXISTS (SELECT 1 FROM inodes i WHERE i.blob = b.id AND i.policy = 1)
                      ORDER BY b.last_write, b.id LIMIT ?2"
                 ))?
@@ -1327,9 +1482,76 @@ impl MetaStore for SqliteMeta {
     fn l1_bytes(&self) -> Result<u64> {
         self.read(|c| {
             let n: i64 = c
-                .prepare_cached("SELECT COALESCE(SUM(size), 0) FROM blobs WHERE in_l1 = 1")?
+                .prepare_cached(
+                    "SELECT COALESCE(SUM(size), 0) FROM blobs WHERE in_l1 = 1 OR l1_part = 1",
+                )?
                 .query_row([], |r| r.get(0))?;
             Ok(i64_u64(n))
+        })
+    }
+
+    fn chunks(&self, id: BlobId) -> Result<ChunkMap> {
+        self.read(|c| load_map(c, id))
+    }
+
+    fn write_chunks(&self, id: BlobId, map: &ChunkMap, write: Option<SystemTime>) -> Result<()> {
+        if !map.geometry.is_valid() || map.l1.len() != map.count() {
+            return Err(Error::Invalid(format!(
+                "chunk map of blob {id} does not match its size"
+            )));
+        }
+        self.write(|c| {
+            if store_map(c, id, map)? == 0 {
+                return fail(Error::NotFound);
+            }
+            if let Some(now) = write {
+                let now = to_ns(now);
+                c.prepare_cached("UPDATE blobs SET last_write = ?2 WHERE id = ?1")?
+                    .execute(params![&id_bytes(id)[..], now])?;
+                c.prepare_cached(
+                    "UPDATE inodes SET size = ?2, mtime = ?3, ctime = ?3 WHERE blob = ?1",
+                )?
+                .execute(params![&id_bytes(id)[..], size_i64(map.size)?, now])?;
+            }
+            Ok(())
+        })
+    }
+
+    fn early_upload_candidates(&self, limit: usize) -> Result<Vec<BlobState>> {
+        self.read(|c| {
+            let rows = c
+                .prepare_cached(&format!(
+                    "{BLOB_SELECT}
+                     WHERE b.id IN (SELECT blob FROM inodes WHERE early = 1) AND b.dirty = 1
+                     ORDER BY b.last_write, b.id LIMIT ?1"
+                ))?
+                .query_map([limit_i64(limit)], blob_from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows.into_iter().map(blob_state).collect())
+        })
+    }
+
+    fn punch_candidates(&self, limit: usize) -> Result<Vec<(BlobState, u64)>> {
+        let mut c = self.conn()?;
+        // The order needs the buffered access times.
+        self.flush_access(&mut c)?;
+        Self::read_tx(&mut c, |c| {
+            let rows = c
+                .prepare_cached(&format!(
+                    "{PUNCH_SELECT}
+                     WHERE b.punchable > 0
+                       AND NOT EXISTS (SELECT 1 FROM inodes i
+                                       WHERE i.blob = b.id AND i.policy = 0 AND i.early = 0)
+                     ORDER BY b.last_access, b.id LIMIT ?1"
+                ))?
+                .query_map([limit_i64(limit)], |r| {
+                    Ok((blob_from_row(r)?, r.get::<_, i64>(9)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows
+                .into_iter()
+                .map(|(b, n)| (blob_state(b), i64_u64(n)))
+                .collect())
         })
     }
 

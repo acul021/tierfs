@@ -391,7 +391,9 @@ pub trait MetaStore: Send + Sync {
     }
     /// Recomputes the policy of `ino` and everything below it with
     /// `resolver` (an inode is Pinned if any of its paths is) and updates the
-    /// pinned_refs of the affected blobs.
+    /// pinned_refs of the affected blobs. It also recomputes whether each
+    /// inode uploads early (`PolicyResolver::upload_early_for` of any of its
+    /// paths).
     fn retag(&self, ino: Ino, resolver: &dyn PolicyResolver) -> Result<()>;
 
     // -- blobs --
@@ -452,10 +454,11 @@ pub trait MetaStore: Send + Sync {
         Ok(Vec::new())
     }
     /// Blobs with chunks that may be punched out of L1 (in L1 and L2, not
-    /// dirty, not the last chunk) and no inode that pins them without the
-    /// `upload_early` option, least recently accessed first. The default
-    /// has none.
-    fn punch_candidates(&self, limit: usize) -> Result<Vec<BlobState>> {
+    /// dirty, not the last chunk, see [`ChunkMap::punchable`]) and no inode
+    /// that pins them without the `upload_early` option, least recently
+    /// accessed first, each with the bytes of those chunks. The default has
+    /// none.
+    fn punch_candidates(&self, limit: usize) -> Result<Vec<(BlobState, u64)>> {
         let _ = limit;
         Ok(Vec::new())
     }

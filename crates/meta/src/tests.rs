@@ -890,3 +890,331 @@ fn blob_paths_lists_every_name_of_every_sharing_inode() {
     );
     assert!(m.blob_paths(BlobId(12345)).unwrap().is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// Chunk state (schema version 2)
+// ---------------------------------------------------------------------------
+
+const MB4: u64 = tierfs_core::CHUNK_SIZE;
+
+/// Rules with an `upload_early` prefix.
+struct EarlyRules;
+
+impl PolicyResolver for EarlyRules {
+    fn policy_for(&self, path: &Path) -> Policy {
+        if path.starts_with("/in") || path.starts_with("/hold") {
+            Policy::Pinned
+        } else {
+            Policy::Tiered
+        }
+    }
+    fn upload_early_for(&self, path: &Path) -> bool {
+        path.starts_with("/in")
+    }
+}
+
+#[test]
+fn new_blob_has_one_dirty_chunk_in_l1() {
+    let m = meta();
+    let f = mkfile(&m, ROOT_INO, "f", Policy::Tiered);
+    let id = m.blob_of(f).unwrap();
+    let map = m.chunks(id).unwrap();
+    assert_eq!(map.count(), 1);
+    assert_eq!(map.geometry, Geometry::DEFAULT);
+    assert!(map.l1.all() && map.dirty.all() && !map.l2.any());
+    assert!(matches!(m.chunks(BlobId(7)), Err(Error::NotFound)));
+}
+
+#[test]
+fn write_chunks_stores_bits_and_derives_flags() {
+    let m = meta();
+    let f = mkfile(&m, ROOT_INO, "f", Policy::Tiered);
+    let id = m.blob_of(f).unwrap();
+    m.record_write(id, 3 * MB4 + 1, t(5)).unwrap();
+    let mut map = m.chunks(id).unwrap();
+    assert_eq!(map.count(), 4);
+    assert!(map.dirty.all());
+    // Chunks 0 and 1 uploaded, chunk 0 punched.
+    for i in 0..2 {
+        map.l2.set(i, true);
+        map.dirty.set(i, false);
+    }
+    map.l1.set(0, false);
+    m.write_chunks(id, &map, None).unwrap();
+    assert_eq!(m.chunks(id).unwrap(), map);
+    let st = m.blob(id).unwrap();
+    assert!(!st.in_l1 && !st.in_l2 && st.dirty);
+    assert_eq!(st.last_write, t(5));
+    assert_eq!(m.l1_bytes().unwrap(), 3 * MB4 + 1, "partial blobs count");
+
+    // All uploaded: clean and in L2, but not in L1.
+    for i in 0..4 {
+        map.l2.set(i, true);
+        map.dirty.set(i, false);
+    }
+    map.resize(3 * MB4 + 10);
+    map.dirty.set(3, false);
+    m.write_chunks(id, &map, Some(t(9))).unwrap();
+    let st = m.blob(id).unwrap();
+    assert!(!st.in_l1 && st.in_l2 && !st.dirty);
+    assert_eq!(st.size, 3 * MB4 + 10);
+    assert_eq!(st.last_write, t(9));
+    assert_eq!(m.getattr(f).unwrap().size, 3 * MB4 + 10);
+    assert_eq!(m.getattr(f).unwrap().mtime, t(9));
+
+    // A map that does not fit its size is refused.
+    let mut bad = map.clone();
+    bad.size = 9 * MB4;
+    assert!(matches!(
+        m.write_chunks(id, &bad, None),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        m.write_chunks(BlobId(7), &map, None),
+        Err(Error::NotFound)
+    ));
+}
+
+#[test]
+fn whole_blob_updates_set_every_chunk() {
+    let m = meta();
+    let f = mkfile(&m, ROOT_INO, "f", Policy::Tiered);
+    let id = m.blob_of(f).unwrap();
+    m.record_write(id, 2 * MB4 + 1, t(5)).unwrap();
+    uploaded(&m, id);
+    let map = m.chunks(id).unwrap();
+    assert!(map.l2.all() && !map.dirty.any() && map.l1.all());
+    m.update_layers(
+        id,
+        LayerUpdate {
+            in_l1: Some(false),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!m.chunks(id).unwrap().l1.any());
+    m.update_layers(
+        id,
+        LayerUpdate {
+            in_l1: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // A write of the whole blob marks every chunk in L1 dirty; growth adds
+    // dirty chunks.
+    m.record_write(id, 3 * MB4 + 1, t(6)).unwrap();
+    let map = m.chunks(id).unwrap();
+    assert_eq!(map.count(), 4);
+    assert!(map.dirty.all());
+    assert!(map.l2.get(2) && !map.l2.get(3));
+    // A truncation through setattr marks only the chunk at the new end.
+    uploaded(&m, id);
+    m.setattr(
+        f,
+        &SetAttr {
+            size: Some(MB4 + 5),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let map = m.chunks(id).unwrap();
+    assert_eq!(map.count(), 2);
+    assert!(!map.dirty.get(0) && map.dirty.get(1));
+}
+
+#[test]
+fn early_flag_and_candidates() {
+    let m = meta();
+    let r = EarlyRules;
+    let inbox = mkdir(&m, ROOT_INO, "in");
+    let hold = mkdir(&m, ROOT_INO, "hold");
+    let arch = mkdir(&m, ROOT_INO, "arch");
+    let a = mkfile(&m, inbox, "a", Policy::Pinned);
+    let h = mkfile(&m, hold, "h", Policy::Pinned);
+    let t1 = mkfile(&m, arch, "t", Policy::Tiered);
+    m.retag(ROOT_INO, &r).unwrap();
+    let (aid, hid, tid) = (
+        m.blob_of(a).unwrap(),
+        m.blob_of(h).unwrap(),
+        m.blob_of(t1).unwrap(),
+    );
+    let ids = |v: Vec<BlobState>| v.into_iter().map(|b| b.id).collect::<Vec<_>>();
+    // Only the blob of the early path; pinned or not.
+    assert_eq!(ids(m.early_upload_candidates(10).unwrap()), vec![aid]);
+
+    // Make chunk 0 of each blob punchable: two chunks, chunk 0 clean in L2.
+    for id in [aid, hid, tid] {
+        m.record_write(id, MB4 + 1, t(1)).unwrap();
+        let mut map = m.chunks(id).unwrap();
+        map.l2.set(0, true);
+        map.dirty.set(0, false);
+        m.write_chunks(id, &map, None).unwrap();
+    }
+    {
+        let c = m.conn().unwrap();
+        c.execute("UPDATE blobs SET last_access = 0", []).unwrap();
+    }
+    m.record_access(tid, t(100)).unwrap();
+    m.record_access(aid, t(200)).unwrap();
+    let p = m.punch_candidates(10).unwrap();
+    // The pinned blob without the early option stays whole.
+    assert_eq!(
+        p.iter().map(|(b, n)| (b.id, *n)).collect::<Vec<_>>(),
+        vec![(tid, MB4), (aid, MB4)]
+    );
+
+    // Moving the early file under a plain pinned path ends both.
+    m.rename(inbox, os("a"), hold, os("a")).unwrap();
+    m.retag(a, &r).unwrap();
+    assert!(m.early_upload_candidates(10).unwrap().is_empty());
+    assert_eq!(
+        ids(m
+            .punch_candidates(10)
+            .unwrap()
+            .into_iter()
+            .map(|x| x.0)
+            .collect()),
+        vec![tid]
+    );
+    // A hard link into the early path brings it back.
+    m.link(a, inbox, os("a2")).unwrap();
+    m.retag(a, &r).unwrap();
+    assert_eq!(ids(m.early_upload_candidates(10).unwrap()), vec![aid]);
+}
+
+/// Schema of version 1, before the chunk state.
+const SCHEMA_V1: &str = "
+CREATE TABLE blobs (
+    id          BLOB PRIMARY KEY NOT NULL CHECK (length(id) = 16),
+    size        INTEGER NOT NULL,
+    in_l1       INTEGER NOT NULL,
+    in_l2       INTEGER NOT NULL,
+    dirty       INTEGER NOT NULL,
+    last_access INTEGER NOT NULL,
+    last_write  INTEGER NOT NULL,
+    reserved    INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+CREATE TABLE inodes (
+    ino    INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind   INTEGER NOT NULL,
+    perm   INTEGER NOT NULL,
+    uid    INTEGER NOT NULL,
+    gid    INTEGER NOT NULL,
+    size   INTEGER NOT NULL,
+    atime  INTEGER NOT NULL,
+    mtime  INTEGER NOT NULL,
+    ctime  INTEGER NOT NULL,
+    policy INTEGER NOT NULL,
+    blob   BLOB REFERENCES blobs(id),
+    target BLOB
+);
+CREATE INDEX inodes_blob ON inodes(blob, policy) WHERE blob IS NOT NULL;
+CREATE TABLE dentries (
+    parent INTEGER NOT NULL REFERENCES inodes(ino),
+    name   BLOB NOT NULL,
+    ino    INTEGER NOT NULL REFERENCES inodes(ino),
+    PRIMARY KEY (parent, name)
+) WITHOUT ROWID;
+CREATE INDEX dentries_ino ON dentries(ino);
+CREATE INDEX blobs_upload ON blobs(last_write) WHERE dirty = 1 AND in_l1 = 1;
+CREATE INDEX blobs_evict ON blobs(last_access) WHERE in_l1 = 1 AND in_l2 = 1 AND dirty = 0;
+CREATE INDEX blobs_l1 ON blobs(size) WHERE in_l1 = 1;
+CREATE INDEX blobs_reserved ON blobs(reserved) WHERE reserved > 0;
+";
+
+#[test]
+fn migrates_a_version_1_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.sqlite");
+    // (name, size, in_l1, in_l2, dirty)
+    let files: [(&str, u64, bool, bool, bool); 4] = [
+        ("dirty", 2 * MB4 + 1, true, false, true),
+        ("clean", 3 * MB4, true, true, false),
+        ("evicted", MB4 + 1, false, true, false),
+        ("stale", 10, true, true, true),
+    ];
+    {
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(SCHEMA_V1).unwrap();
+        c.execute(
+            "INSERT INTO inodes (ino, kind, perm, uid, gid, size, atime, mtime, ctime, policy)
+             VALUES (1, 1, 493, 0, 0, 0, 0, 0, 0, 1)",
+            [],
+        )
+        .unwrap();
+        for (i, (name, size, l1, l2, dirty)) in files.iter().enumerate() {
+            let id = id_bytes(BlobId(100 + i as u128));
+            c.execute(
+                "INSERT INTO blobs (id, size, in_l1, in_l2, dirty, last_access, last_write)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, 0)",
+                params![&id[..], *size as i64, l1, l2, dirty],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO inodes (kind, perm, uid, gid, size, atime, mtime, ctime, policy, blob)
+                 VALUES (0, 420, 0, 0, ?1, 0, 0, 0, 1, ?2)",
+                params![*size as i64, &id[..]],
+            )
+            .unwrap();
+            let ino = c.last_insert_rowid();
+            c.execute(
+                "INSERT INTO dentries (parent, name, ino) VALUES (1, ?1, ?2)",
+                params![name.as_bytes(), ino],
+            )
+            .unwrap();
+        }
+        c.execute_batch("PRAGMA user_version = 1").unwrap();
+    }
+    // fsck reads a version 1 database without changing it.
+    drop(SqliteMeta::open_read_only(&path).unwrap());
+
+    let m = SqliteMeta::open(&path, Policy::Tiered).unwrap();
+    {
+        let c = m.conn().unwrap();
+        let v: i64 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+    }
+    for (i, (name, size, l1, l2, dirty)) in files.iter().enumerate() {
+        let id = BlobId(100 + i as u128);
+        let st = m.blob(id).unwrap();
+        assert_eq!(
+            (st.size, st.in_l1, st.in_l2, st.dirty),
+            (*size, *l1, *l2, *dirty),
+            "{name}"
+        );
+        let map = m.chunks(id).unwrap();
+        assert_eq!(map.count(), Geometry::DEFAULT.count(*size), "{name}");
+        assert_eq!(map.l1.all(), *l1, "{name}");
+        assert_eq!(map.l1.any(), *l1, "{name}");
+        assert_eq!(map.l2.all(), *l2, "{name}");
+        assert_eq!(map.dirty.all(), *dirty, "{name}");
+        assert_eq!(m.lookup(ROOT_INO, os(name)).unwrap().size, *size);
+    }
+    // The queries of version 2 work on the migrated rows.
+    let ids = |v: Vec<BlobState>| v.into_iter().map(|b| b.id).collect::<Vec<_>>();
+    let all = SystemTime::now() + Duration::from_secs(3600);
+    assert_eq!(
+        ids(m.upload_candidates(all, 10).unwrap()),
+        vec![BlobId(100), BlobId(103)]
+    );
+    assert_eq!(ids(m.eviction_candidates(10).unwrap()), vec![BlobId(101)]);
+    // Tiered clean blob with three chunks: chunks 0 and 1 punchable.
+    assert_eq!(
+        m.punch_candidates(10)
+            .unwrap()
+            .into_iter()
+            .map(|(b, n)| (b.id, n))
+            .collect::<Vec<_>>(),
+        vec![(BlobId(101), 2 * MB4)]
+    );
+    // A new file in the migrated database works as usual.
+    let f = mkfile(&m, ROOT_INO, "new", Policy::Tiered);
+    assert!(m.chunks(m.blob_of(f).unwrap()).unwrap().dirty.all());
+    drop(m);
+    // Reopening does not migrate again.
+    let m = SqliteMeta::open(&path, Policy::Tiered).unwrap();
+    assert!(m.blob(BlobId(100)).unwrap().dirty);
+}
