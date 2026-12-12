@@ -2202,3 +2202,26 @@ fn a_fill_waiting_for_another_copy_observes_a_cancelled_claim() {
     assert!(matches!(filler.join().unwrap(), Err(Error::NotFound)));
     writer.join().unwrap().expect("write");
 }
+
+/// A chunk copied back from L2 whose `l1` bit could not be persisted stays
+/// out of L1 in memory too, in a fill and in a write.
+#[test]
+fn a_failed_persist_after_a_copy_from_l2_leaves_the_chunk_out_of_l1() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 5);
+    punched_tiered_file(&e, &data);
+    let cell = e.tier.chunk_cell(E).expect("cell");
+    e.meta.fail_write_chunks.store(true, Ordering::SeqCst);
+    assert!(e.tier.ensure_l1(E).is_err());
+    assert_eq!(bits(&cell.lock().map.l1), vec![false, false, false, true]);
+    assert_eq!(cell.holes.load(Ordering::SeqCst), 3);
+    // A write's own copy (under the state lock).
+    let l1: Arc<dyn BlobFile> = Arc::from(e.l1.open(E, true).expect("l1"));
+    assert!(e.tier.begin_write(&cell, &*l1, 5, 10, None, None).is_err());
+    assert_eq!(bits(&cell.lock().map.l1), vec![false, false, false, true]);
+    assert_eq!(cell.holes.load(Ordering::SeqCst), 3);
+    e.meta.fail_write_chunks.store(false, Ordering::SeqCst);
+    assert_eq!(bits(&e.meta.map(E).l1), vec![false, false, false, true]);
+    e.tier.ensure_l1(E).expect("ensure_l1");
+    assert!(cell.lock().map.l1.all());
+}

@@ -863,8 +863,14 @@ impl Tier {
                 if let Err(e) = self.meta.write_chunks(cell.id, &st.map, None) {
                     // The write does not happen: memory must not stay more
                     // dirty than the metadata, or a later write into these
-                    // chunks would persist nothing.
+                    // chunks would persist nothing. The chunks it brought
+                    // back count as out of L1 again, as the metadata has
+                    // them.
                     st.map = prev;
+                    for &i in &missing {
+                        st.map.l1.set(i, false);
+                    }
+                    cell.set_holes(&st);
                     drop(st);
                     drop(mark);
                     return Err(e);
@@ -1087,9 +1093,14 @@ impl Tier {
             cell.cv.notify_all();
             r?;
             st.map.l1.set(i, true);
+            if let Err(e) = self.meta.write_chunks(cell.id, &st.map, None) {
+                // Memory never has more than the metadata: the chunk counts
+                // as out of L1 and is copied again by the next fill.
+                st.map.l1.set(i, false);
+                return Err(e);
+            }
             cell.set_holes(&st);
             done.insert(i);
-            self.meta.write_chunks(cell.id, &st.map, None)?;
         }
     }
 
