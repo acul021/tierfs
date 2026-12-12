@@ -1116,6 +1116,12 @@ pub struct SqliteMeta {
 }
 
 impl SqliteMeta {
+    /// The schema version of the database: `SCHEMA_VERSION`, or 1 for a
+    /// database that `open_read_only` opened before its migration.
+    pub fn schema_version(&self) -> i64 {
+        self.version
+    }
+
     /// Opens or creates the database at `path`. On first open it creates the
     /// schema and the root directory. `root_policy` is the policy of "/"; it
     /// is written to the root inode on every open. After a config change,

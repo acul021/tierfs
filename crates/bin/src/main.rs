@@ -156,6 +156,7 @@ fn run_fsck(config: &Path) -> Result<bool> {
     // makes its results just as unreliable.
     let before = instance_running(&cfg.db);
     let report = fsck::fsck(&meta, &l1, l2.as_ref().map(|s| s as &dyn BlobStore))?;
+    let rollback = rollback_state(&cfg.db, &meta);
     let after = instance_running(&cfg.db);
     let (mounted, note) = mount_state(before, after);
     let mut out = std::io::stdout().lock();
@@ -168,7 +169,45 @@ fn run_fsck(config: &Path) -> Result<bool> {
         l2: l2.as_ref(),
     };
     report.print(&mut out, mounted, Some(&meta), Some(&files))?;
+    match rollback {
+        None => {}
+        Some((copy, Ok(r))) => r.print(&mut out, &copy, mounted)?,
+        Some((copy, Err(e))) => {
+            use std::io::Write;
+            writeln!(
+                out,
+                "rollback of the database to {}: cannot tell whether it is safe: {e}",
+                copy.display()
+            )?;
+        }
+    }
     Ok(report.is_clean())
+}
+
+/// For a migrated database with a copy of its version 1 next to it (see
+/// `tierfs_meta::v1_backup_path`): the copy, and whether a rollback to it
+/// is safe. `None` without such a copy.
+fn rollback_state(db: &Path, meta: &SqliteMeta) -> Option<(PathBuf, Result<fsck::Rollback>)> {
+    if meta.schema_version() == 1 {
+        return None;
+    }
+    // The migration names the copy after the database file with symbolic
+    // links resolved.
+    let real = std::fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
+    let copy = tierfs_meta::v1_backup_path(&real);
+    if !copy.exists() {
+        return None;
+    }
+    let r = SqliteMeta::open_read_only(&copy).and_then(|c| {
+        if c.schema_version() != 1 {
+            return Err(Error::Other(format!(
+                "the copy has schema version {}, not 1",
+                c.schema_version()
+            )));
+        }
+        fsck::rollback_check(meta, &c)
+    });
+    Some((copy, r))
 }
 
 /// Whether fsck must treat the filesystem as mounted, from the probes
@@ -723,6 +762,27 @@ mod tests {
         assert!(run_fsck(&cfg).unwrap(), "fresh store is clean");
         assert_eq!(std::fs::read(&db).unwrap(), bytes);
         assert_eq!(std::fs::metadata(&db).unwrap().modified().unwrap(), mtime);
+    }
+
+    #[test]
+    fn fsck_looks_for_the_version_1_copy_next_to_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.sqlite");
+        drop(SqliteMeta::open(&db, tierfs_core::Policy::Tiered).unwrap());
+        let meta = SqliteMeta::open_read_only(&db).unwrap();
+        assert!(rollback_state(&db, &meta).is_none());
+        // Through a symbolic link, the copy is next to the real file.
+        let link = dir.path().join("link.sqlite");
+        std::os::unix::fs::symlink(&db, &link).unwrap();
+        let copy = tierfs_meta::v1_backup_path(&db);
+        std::fs::copy(&db, &copy).unwrap();
+        match rollback_state(&link, &meta) {
+            Some((p, Err(e))) => {
+                assert_eq!(p, copy);
+                assert!(e.to_string().contains("schema version 2, not 1"), "{e}");
+            }
+            other => panic!("expected the copy to be refused, got {other:?}"),
+        }
     }
 
     #[test]

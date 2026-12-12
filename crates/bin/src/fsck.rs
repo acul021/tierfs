@@ -390,6 +390,88 @@ pub fn fsck(
     Ok(r)
 }
 
+/// How the database compares with the copy of its version 1 that the
+/// migration made (`<db>.v1.bak`). A rollback to the copy is safe only if
+/// every blob has the same size and chunk state in both: the previous
+/// binary knows only whole-blob flags, so it takes a punched chunk for
+/// data in L1, a blob written since for clean, and so on.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Rollback {
+    /// Blobs whose size or chunk state differs from the copy (written,
+    /// uploaded, evicted or punched since the upgrade), or is corrupt in
+    /// either.
+    pub changed: Vec<BlobId>,
+    /// Blobs the copy does not have: files created since the upgrade.
+    /// After a rollback their store files would hold the only copy of
+    /// their data.
+    pub added: Vec<BlobId>,
+    /// Blobs of the copy the database no longer has: files deleted since
+    /// the upgrade, whose data may be gone.
+    pub removed: Vec<BlobId>,
+}
+
+impl Rollback {
+    /// True if restoring the copy loses nothing and misleads nothing.
+    pub fn is_safe(&self) -> bool {
+        self.changed.is_empty() && self.added.is_empty() && self.removed.is_empty()
+    }
+
+    /// Writes one paragraph about a rollback to `copy`.
+    pub fn print(
+        &self,
+        out: &mut impl std::io::Write,
+        copy: &std::path::Path,
+        mounted: bool,
+    ) -> std::io::Result<()> {
+        let when = if mounted {
+            " (only valid while the filesystem is not mounted)"
+        } else {
+            ""
+        };
+        if self.is_safe() {
+            writeln!(
+                out,
+                "rollback of the database to {}: safe now{when}. Every blob has the size \
+                 and chunk state of the copy. Check again right before a rollback.",
+                copy.display()
+            )
+        } else {
+            writeln!(
+                out,
+                "rollback of the database to {}: NOT safe{when}. Since the upgrade {} blobs \
+                 changed (written, uploaded, evicted or chunks punched), {} are new (files \
+                 created since, whose store files would hold the only copy of their data) \
+                 and {} are gone. Keep the migrated database; see Rollback in the README.",
+                copy.display(),
+                self.changed.len(),
+                self.added.len(),
+                self.removed.len()
+            )
+        }
+    }
+}
+
+/// Compares the blobs of `meta` with those of `copy`, the version 1 copy
+/// of the database from before its migration.
+pub fn rollback_check(meta: &dyn MetaStore, copy: &dyn MetaStore) -> Result<Rollback> {
+    let now = known_blobs(meta)?;
+    let then = known_blobs(copy)?;
+    let ids = |k: &Known| -> BTreeSet<BlobId> {
+        k.maps.keys().chain(k.corrupt.iter()).copied().collect()
+    };
+    let (now_ids, then_ids) = (ids(&now), ids(&then));
+    let mut r = Rollback::default();
+    for id in &now_ids {
+        if !then_ids.contains(id) {
+            r.added.push(*id);
+        } else if !now.maps.contains_key(id) || now.maps.get(id) != then.maps.get(id) {
+            r.changed.push(*id);
+        }
+    }
+    r.removed = then_ids.difference(&now_ids).copied().collect();
+    Ok(r)
+}
+
 /// Maps a store error on a missing root to a clearer message.
 pub fn open_hint(what: &str, e: Error) -> Error {
     match e {
@@ -919,5 +1001,65 @@ mod tests {
         let r = fsck(&m, &l1, None).unwrap();
         assert!(r.is_clean(), "{r:?}");
         assert_eq!(r.known, 1);
+    }
+
+    #[test]
+    fn a_rollback_is_safe_only_while_every_blob_matches_the_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.sqlite");
+        let chunk = tierfs_core::CHUNK_SIZE;
+        let (a, b) = {
+            let m = SqliteMeta::open(&db, Policy::Tiered).unwrap();
+            // a: clean, in both layers, three chunks.
+            let a = m.blob_of(file(&m, ROOT_INO, "a")).unwrap();
+            m.record_write(a, 3 * chunk, std::time::SystemTime::now())
+                .unwrap();
+            let mut map = m.chunks(a).unwrap();
+            map.l2.fill(true);
+            map.dirty.fill(false);
+            m.write_chunks(a, &map, None).unwrap();
+            let b = m.blob_of(file(&m, ROOT_INO, "b")).unwrap();
+            m.record_write(b, 5, std::time::SystemTime::now()).unwrap();
+            (a, b)
+        };
+        let copy_path = dir.path().join("copy.sqlite");
+        std::fs::copy(&db, &copy_path).unwrap();
+        let copy = SqliteMeta::open_read_only(&copy_path).unwrap();
+        let m = SqliteMeta::open(&db, Policy::Tiered).unwrap();
+        let r = rollback_check(&m, &copy).unwrap();
+        assert!(r.is_safe(), "{r:?}");
+        let mut out = Vec::new();
+        r.print(&mut out, &copy_path, false).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains(": safe now"));
+
+        // A punched chunk, a new file and a deleted one.
+        let mut map = m.chunks(a).unwrap();
+        map.l1.set(0, false);
+        m.write_chunks(a, &map, None).unwrap();
+        let c = m.blob_of(file(&m, ROOT_INO, "c")).unwrap();
+        m.unlink(ROOT_INO, OsStr::new("b")).unwrap();
+        let r = rollback_check(&m, &copy).unwrap();
+        assert_eq!(
+            r,
+            Rollback {
+                changed: vec![a],
+                added: vec![c],
+                removed: vec![b],
+            }
+        );
+        assert!(!r.is_safe());
+        let mut out = Vec::new();
+        r.print(&mut out, &copy_path, true).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("NOT safe (only valid while"), "{text}");
+        assert!(text.contains("1 blobs changed"), "{text}");
+
+        // Brought back into L1, a is as it was; written, it is not.
+        map.l1.set(0, true);
+        m.write_chunks(a, &map, None).unwrap();
+        assert!(rollback_check(&m, &copy).unwrap().changed.is_empty());
+        m.record_write(a, 3 * chunk, std::time::SystemTime::now())
+            .unwrap();
+        assert_eq!(rollback_check(&m, &copy).unwrap().changed, vec![a]);
     }
 }
