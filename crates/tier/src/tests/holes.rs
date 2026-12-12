@@ -257,32 +257,41 @@ fn one_pass_reaches_early_blobs_past_the_first_batch() {
 }
 
 /// Early blobs written all the time during a pass, more than one batch
-/// of them: each write moves the blob behind the cursor of the walk. The
-/// walk ends at the blobs written after the pass started, and the other
-/// blobs get their turn.
+/// of them: each write moves the blob to the end of the order by last
+/// write. The pass still visits each of them once, also those past the
+/// first batch, and the other blobs get their turn.
 #[test]
 fn early_blobs_written_during_a_pass_do_not_keep_it_going() {
     let (e, _m) = sparse_env(hole_cfg(), 1 << 40);
-    let ids: Vec<BlobId> = (0..(UPLOAD_BATCH as u64 + 6))
+    let holey: Vec<BlobId> = (0..(UPLOAD_BATCH as u64 + 6))
         .map(|k| BlobId(0x1000 + u128::from(k)))
         .collect();
     let mut writers = Vec::new();
-    for (k, &id) in ids.iter().enumerate() {
+    for (k, &id) in holey.iter().enumerate() {
         let w = early_empty(&e, id, 1000 + k as u64);
         // A hole at the start: no chunk to upload, the walk goes on.
         w.write_at(b"late piece", 4096).expect("write");
         writers.push(w);
     }
+    // Written last, so past the first batch: a whole first chunk, and a
+    // second chunk with a hole at its start.
+    let full: Vec<BlobId> = (0..2).map(|k| BlobId(0x2000 + k)).collect();
+    for (k, &id) in full.iter().enumerate() {
+        let w = early_empty(&e, id, 2000 + k as u64);
+        w.write_at(&pattern(CU, k as u8), 0).expect("write");
+        w.write_at(b"late piece", C + 4096).expect("write");
+        writers.push(w);
+    }
     e.l1.put(A, b"tiered");
     e.meta.add_blob(A, 6, true, false, true, 0);
     e.meta.add_inode(2, A, Policy::Tiered);
-    // Every batch query writes all early blobs again (in the metadata,
-    // as a write does), after it read them.
+    // Every candidate query writes all early blobs again (in the
+    // metadata, as a write does), after it read them.
     let calls = Arc::new(AtomicUsize::new(0));
     {
         let meta = Arc::downgrade(&e.meta);
         let calls = Arc::clone(&calls);
-        let ids = ids.clone();
+        let ids: Vec<BlobId> = holey.iter().chain(&full).copied().collect();
         *lock(&e.meta.after_early_candidates) = Some(Box::new(move || {
             let n = calls.fetch_add(1, Ordering::SeqCst);
             assert!(n < 100, "the walk does not end");
@@ -296,7 +305,12 @@ fn early_blobs_written_during_a_pass_do_not_keep_it_going() {
     }
     e.tier.upload_pass().expect("upload");
     *lock(&e.meta.after_early_candidates) = None;
-    assert!(calls.load(Ordering::SeqCst) <= 3, "{calls:?} batch queries");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "candidate queries");
+    // The blobs past the first batch were visited: their quiet first
+    // chunk is up, the second one waits for its hole.
+    for id in full {
+        assert_eq!(dirty(&e, id), vec![false, true], "{id:?}");
+    }
     assert!(!e.meta.state(A).dirty, "the other blobs had their turn");
 }
 

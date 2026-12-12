@@ -397,25 +397,24 @@ chunk again. `tierfs_chunks_holes_forced_total{reason}` counts the chunks
 uploaded with holes after `chunk_hole_wait`, and, as `pressure`, the
 chunks with the flag set that an upload under pressure took.
 
-The check has a cost per pass: each pass visits every dirty early blob
-and, for each quiet dirty chunk, asks L1 for its data and holes
+The check has a cost per pass: each pass visits each blob that was a
+dirty early blob when the pass started, once, and, for each quiet dirty chunk, asks L1 for its data and holes
 (`SEEK_DATA` and `SEEK_HOLE` on a plain L1 file). On some filesystems
 these calls flush the file's dirty pages first, so a pass over many large
 files being written can cause writeback that the writers would otherwise
 have batched. This is a known cost, not a correctness issue.
 
 Upload passes. Each upload worker runs passes: first the early blobs, then
-the others. It walks through all dirty early blobs in batches of 64, oldest
-write first, so a batch of blobs with no chunk to upload yet (all being
-written, or all with holes) cannot hide the blobs behind it. The walk ends
-at the first blob written after the pass started, and when a batch brings
-no blob the pass has not seen: a write moves a blob behind the cursor, and
-without the bound blobs written all the time would keep the walk going
-forever, and the rest of the pass would never run. The next pass takes
-them. The other blobs are those quiet for `upload_delay` before the pass
-started. A blob whose
-chunks another worker is uploading is skipped. A whole-blob upload of the
-second part can take minutes; while early blobs are dirty, at most
+the others. At its start a pass reads the ids of all dirty early blobs in
+one query, oldest write first, and then visits each of them once, so blobs
+with no chunk to upload yet (being written, or with holes) cannot hide the
+blobs behind them. Writes during the pass do not change that list: a blob
+written all the time is visited like the others, and the walk ends after
+as many visits as the list has ids, so the rest of the pass runs. A blob
+that becomes a dirty early blob during the pass waits for the next
+pass. The other blobs are those quiet for `upload_delay` before the pass
+started. A blob whose chunks another worker is uploading is skipped. A
+whole-blob upload of the second part can take minutes; while early blobs are dirty, at most
 `upload_workers - 1` workers are in the second part at a time, and a worker
 there goes back to the early blobs after `chunk_quiet`, so the early
 uploads do not stall behind them. With one upload worker only the second

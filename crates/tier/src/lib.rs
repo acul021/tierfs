@@ -342,7 +342,7 @@
 //! also while writers are open and also for pinned files. A chunk that
 //! still has holes in L1 waits for them to be filled, at most
 //! `chunk_hole_wait` (`skip_holes`). An upload pass walks through all
-//! dirty early blobs in batches; while there are any, the other blobs
+//! dirty early blobs, each once; while there are any, the other blobs
 //! leave one upload worker to them (`NormalSlot`). A tiered blob
 //! that has chunks in L2 already uploads only its dirty chunks, in place
 //! (after `upload_delay`, without writers, as before); a blob without any
@@ -3715,48 +3715,36 @@ impl Tier {
         self.low_space.store(low, Ordering::SeqCst);
         let mut done = 0;
         // Blobs under an `upload_early` rule: their quiet chunks, while
-        // writers may still be at work. All of them, in batches: a blob
-        // without a chunk to upload now (written right now, or with
-        // holes, see `skip_holes`) must not keep the ones behind it from
-        // their turn. A blob that another worker uploads is skipped
-        // (`Uploading`), so the workers spread over the blobs.
+        // writers may still be at work. All of them: a blob without a
+        // chunk to upload now (written right now, or with holes, see
+        // `skip_holes`) must not keep the ones behind it from their turn.
+        // A blob that another worker uploads is skipped (`Uploading`), so
+        // the workers spread over the blobs.
         //
-        // The walk ends at the blobs written after the pass started: a
-        // write moves a blob behind the cursor, and blobs written all
-        // the time would keep the walk going forever, and the rest of
-        // the pass (the other blobs, `repair_all`, `low_space`) would not
-        // run. The next pass takes them.
+        // The pass takes the ids of all dirty early blobs once, at its
+        // start, and visits each of them once. A write during the pass
+        // changes the order of the blobs in the metadata, but not this
+        // list: a blob written all the time is still visited, and the walk
+        // ends after as many visits as there were blobs. Blobs that become
+        // dirty during the pass wait for the next one.
         let pass_start = SystemTime::now();
-        let mut early_ids: HashSet<BlobId> = HashSet::new();
+        let early: Vec<BlobId> = self
+            .meta
+            .early_upload_candidates(None, usize::MAX)?
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
         // Dirty early blobs exist, also if the walk took none of them.
-        let mut early_waiting = false;
-        let mut after = None;
-        'early: loop {
-            let batch = self.meta.early_upload_candidates(after, UPLOAD_BATCH)?;
-            let Some(last) = batch.last() else {
-                break;
-            };
-            early_waiting = true;
-            after = Some((last.last_write, last.id));
-            let more = batch.len() == UPLOAD_BATCH;
-            // A batch of blobs that this pass had already: the walk does
-            // not move on.
-            if batch.iter().all(|c| early_ids.contains(&c.id)) {
+        let early_waiting = !early.is_empty();
+        let early_ids: HashSet<BlobId> = early.iter().copied().collect();
+        for &id in &early {
+            if self.stopping() {
                 break;
             }
-            for c in &batch {
-                if self.stopping() || c.last_write > pass_start {
-                    break 'early;
-                }
-                early_ids.insert(c.id);
-                match self.upload_chunks(&**l2, c.id, true) {
-                    Ok(n) => done += usize::from(n > 0),
-                    Err(Error::NotFound) => {}
-                    Err(e) => self.upload_failed(c.id, &e),
-                }
-            }
-            if !more {
-                break;
+            match self.upload_chunks(&**l2, id, true) {
+                Ok(n) => done += usize::from(n > 0),
+                Err(Error::NotFound) => {}
+                Err(e) => self.upload_failed(id, &e),
             }
         }
         // The other blobs. A whole-blob upload can take minutes; while
@@ -3765,8 +3753,9 @@ impl Tier {
         // a worker goes back to them after `chunk_quiet` here.
         let normal_start = Instant::now();
         let mut handled = false;
-        // From the start of the pass: a blob of the early rule that the
-        // walk above left out was written after it, and is no candidate.
+        // From the start of the pass: a blob of the early rule that is not
+        // in the list above was written after the pass started, and is no
+        // candidate.
         let quiet = pass_start
             .checked_sub(self.cfg.upload_delay)
             .unwrap_or(UNIX_EPOCH);
