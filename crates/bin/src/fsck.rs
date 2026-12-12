@@ -50,11 +50,20 @@ pub struct Report {
     pub dirty_unmarked: Vec<BlobId>,
     /// In the L1 store and known, but the metadata places no chunk in L1
     /// and none is dirty (for example an L1 delete after eviction that
-    /// failed). Wasted space, not lost data.
+    /// failed), while L2 holds every chunk. Wasted space, not lost data.
     pub l1_unmarked: Vec<BlobId>,
     /// In the L2 store and known, but not marked as in L2 (an upload whose
-    /// flag update was lost). Wasted space, not lost data.
+    /// flag update was lost), while L1 holds every chunk. Wasted space, not
+    /// lost data.
     pub l2_unmarked: Vec<BlobId>,
+    /// Like `l1_unmarked`, but L2 does not hold every chunk (some chunk is
+    /// not marked in L2, or the L2 store lacks the blob): the L1 file may
+    /// hold the only copy of some chunk. Keep it.
+    pub l1_unmarked_keep: Vec<BlobId>,
+    /// Like `l2_unmarked`, but L1 does not hold every chunk (some chunk is
+    /// neither marked in L1 nor dirty, or the L1 store lacks the blob): the
+    /// L2 blob may hold the only copy of some chunk. Keep it.
+    pub l2_unmarked_keep: Vec<BlobId>,
     /// Known blobs whose chunk state the metadata reports as corrupt (for
     /// example a blob larger than the largest file size, from a database
     /// of version 1). Not compared with the stores.
@@ -73,6 +82,8 @@ impl Report {
             && self.dirty_unmarked.is_empty()
             && self.l1_unmarked.is_empty()
             && self.l2_unmarked.is_empty()
+            && self.l1_unmarked_keep.is_empty()
+            && self.l2_unmarked_keep.is_empty()
             && self.corrupt.is_empty()
     }
 
@@ -101,6 +112,16 @@ impl Report {
             (
                 "in L2 but not marked in L2 (wasted space)",
                 &self.l2_unmarked,
+            ),
+            (
+                "in L1 but not marked in L1, and L2 lacks some chunk \
+                 (the L1 file may hold the only copy; keep it)",
+                &self.l1_unmarked_keep,
+            ),
+            (
+                "in L2 but not marked in L2, and L1 lacks some chunk \
+                 (the L2 blob may hold the only copy; keep it)",
+                &self.l2_unmarked_keep,
             ),
             (
                 "with a corrupt chunk state (not compared with the stores)",
@@ -227,11 +248,26 @@ pub fn fsck(
                 r.dirty_lost.push(*id);
             }
         }
+        // An unmarked copy in one layer is wasted space only if the other
+        // layer verifiably holds every chunk: by the bits and in its store.
+        let all = |f: &dyn Fn(u64) -> bool| (0..map.count()).all(f);
+        let l2_holds_all =
+            map.size == 0 || (in_l2.contains(id) && all(&|i| map.l2.get(i) && !map.dirty.get(i)));
+        let l1_holds_all =
+            map.size == 0 || (in_l1.contains(id) && all(&|i| map.l1.get(i) || map.dirty.get(i)));
         if !l1_any && !map.dirty.any() && in_l1.contains(id) {
-            r.l1_unmarked.push(*id);
+            if l2_holds_all {
+                r.l1_unmarked.push(*id);
+            } else {
+                r.l1_unmarked_keep.push(*id);
+            }
         }
         if !l2_any && in_l2.contains(id) {
-            r.l2_unmarked.push(*id);
+            if l1_holds_all {
+                r.l2_unmarked.push(*id);
+            } else {
+                r.l2_unmarked_keep.push(*id);
+            }
         }
     }
     Ok(r)
@@ -409,7 +445,9 @@ mod tests {
         m.write_chunks(gid, &map, None).unwrap();
         let r = fsck(&m, &l1, Some(&l2)).unwrap();
         assert_eq!(r.no_copy, vec![gid]);
-        assert_eq!(r.l2_unmarked, vec![gid]);
+        // The L2 blob may still have chunk 0: not wasted space.
+        assert_eq!(r.l2_unmarked_keep, vec![gid]);
+        assert!(r.l2_unmarked.is_empty());
     }
 
     #[test]
@@ -469,6 +507,53 @@ mod tests {
         r.print(&mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("do not delete the L1 file"), "{text}");
+    }
+
+    #[test]
+    fn an_unmarked_copy_is_wasted_space_only_if_the_other_layer_has_every_chunk() {
+        let d1 = tempfile::tempdir().unwrap();
+        let d2 = tempfile::tempdir().unwrap();
+        let l1 = LocalDirStore::new(d1.path()).unwrap();
+        let l2 = LocalDirStore::new(d2.path()).unwrap();
+        let m = SqliteMeta::open_in_memory(Policy::Tiered).unwrap();
+        let clean = LayerUpdate {
+            in_l1: Some(false),
+            in_l2: Some(true),
+            dirty: Some(false),
+        };
+        // Marked only in L2, but the L2 store lacks it: the unmarked L1
+        // file is the only copy.
+        let a = file(&m, ROOT_INO, "a");
+        let a_id = m.blob_of(a).unwrap();
+        m.record_write(a_id, 5, std::time::SystemTime::now())
+            .unwrap();
+        m.update_layers(a_id, clean).unwrap();
+        put(&l1, a_id, b"aaaaa");
+        // Marked only in L1, but the L1 store lacks it: the unmarked L2
+        // blob is the only copy.
+        let b = file(&m, ROOT_INO, "b");
+        let b_id = m.blob_of(b).unwrap();
+        m.record_write(b_id, 5, std::time::SystemTime::now())
+            .unwrap();
+        put(&l2, b_id, b"bbbbb");
+        let r = fsck(&m, &l1, Some(&l2)).unwrap();
+        assert_eq!(r.l2_missing, vec![a_id]);
+        assert_eq!(r.l1_unmarked_keep, vec![a_id]);
+        assert!(r.l1_unmarked.is_empty(), "{r:?}");
+        assert_eq!(r.l1_missing, vec![b_id]);
+        assert_eq!(r.l2_unmarked_keep, vec![b_id]);
+        assert!(r.l2_unmarked.is_empty(), "{r:?}");
+        let mut out = Vec::new();
+        r.print(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("may hold the only copy"), "{text}");
+        // With the other layer complete, the unmarked copies are wasted.
+        put(&l2, a_id, b"aaaaa");
+        put(&l1, b_id, b"bbbbb");
+        let r = fsck(&m, &l1, Some(&l2)).unwrap();
+        assert_eq!(r.l1_unmarked, vec![a_id]);
+        assert_eq!(r.l2_unmarked, vec![b_id]);
+        assert!(r.l1_unmarked_keep.is_empty() && r.l2_unmarked_keep.is_empty());
     }
 
     /// Fails `chunks` of one blob with the error the function makes,
