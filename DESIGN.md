@@ -195,9 +195,11 @@ length, and new chunks are dirty holes in L1.
 Early uploads. An upload worker uploads the dirty chunks of `upload_early`
 files that were not written for `chunk_quiet`, while writers are still at
 work. It writes each chunk directly into the final L2 blob: the first chunk
-of a blob creates and commits an empty L2 blob, and every chunk upload sets
-the length of the L2 blob to the blob's length, writes the chunk in place
-and syncs. Only then does it mark the chunk clean and in L2, and only if
+of a blob creates and commits an empty L2 blob (once: the engine remembers
+it, also when no chunk could be marked uploaded yet), and every chunk upload
+opens the current L2 blob, sets its length to the blob's length, writes the
+chunk in place and syncs. One worker at a time uploads the chunks of a
+blob. Only then does it mark the chunk clean and in L2, and only if
 the chunk's generation did not change and no write is in progress, so a
 write during or after the upload leaves the chunk dirty. A delete cancels
 the upload at its next 1 MiB piece. A tiered blob that has chunks in L2

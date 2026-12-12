@@ -5,7 +5,7 @@
 //! docs ("Chunks") for the model and the lock order.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -39,6 +39,12 @@ pub(crate) struct ChunkMem {
 pub(crate) struct ChunkState {
     pub(crate) map: ChunkMap,
     pub(crate) mem: Vec<ChunkMem>,
+    /// L2 has a committed blob of this id that chunk uploads write into in
+    /// place. Set when a chunk upload created one, and whenever a chunk has
+    /// its `l2` bit. It does not follow the `l2` bits alone: a chunk upload
+    /// that raced a write creates the L2 blob and leaves every bit clear,
+    /// and the next chunk upload must not create (and replace) it again.
+    pub(crate) l2_blob: bool,
 }
 
 impl ChunkState {
@@ -67,6 +73,9 @@ pub(crate) struct ChunkCell {
     /// The blob's `last_write` when the cell was loaded, for chunks without
     /// a write since.
     pub(crate) loaded_last_write: SystemTime,
+    /// An upload worker runs `upload_chunks` for this blob. Others skip it,
+    /// so the chunks of one blob are uploaded by one worker at a time.
+    uploading: AtomicBool,
 }
 
 impl ChunkCell {
@@ -312,6 +321,7 @@ impl Tier {
             }
             let st = ChunkState {
                 mem: vec![ChunkMem::default(); map.count() as usize],
+                l2_blob: map.l2.any(),
                 map,
             };
             let cell = Arc::new(ChunkCell {
@@ -321,6 +331,7 @@ impl Tier {
                 cv: Condvar::new(),
                 punch: RwLock::new(()),
                 loaded_last_write,
+                uploading: AtomicBool::new(false),
             });
             if table.len() >= CELL_PRUNE_AT {
                 table.retain(|_, c| Arc::strong_count(c) > 1);
@@ -353,6 +364,7 @@ impl Tier {
         if kept {
             self.meta.write_chunks(cell.id, &map, None)?;
         }
+        st.l2_blob |= map.l2.any();
         if map != st.map {
             st.map = map;
             st.fit_mem();
@@ -618,6 +630,10 @@ impl Tier {
     pub(crate) fn upload_chunks(&self, l2: &dyn BlobStore, id: BlobId, early: bool) -> Result<u64> {
         let started = Instant::now();
         let cell = self.chunk_cell(id)?;
+        let Some(_uploading) = Uploading::try_new(&cell) else {
+            debug!("tier: chunks of {id} are uploaded by another worker");
+            return Ok(0);
+        };
         self.refresh_cell(&cell)?;
         let pressed = self.space_waiters.load(Ordering::SeqCst) > 0;
         let quiet = if early && !pressed {
@@ -652,8 +668,6 @@ impl Tier {
         if let Some(m) = &self.metrics {
             m.relabel(id, || self.rule_of(m, id));
         }
-        let mut l1: Option<Arc<dyn BlobFile>> = None;
-        let mut l2f: Option<Box<dyn BlobFile>> = None;
         let mut cleaned = 0u64;
         for k in todo {
             if self.stopping() {
@@ -665,7 +679,7 @@ impl Tier {
             };
             // Deleted between two chunks: nothing to upload any more.
             self.meta.blob(id)?;
-            let r = self.upload_chunk(&claim, &cell, &mut l1, &mut l2f, l2, k);
+            let r = self.upload_chunk(&claim, &cell, l2, k);
             drop(claim);
             match r {
                 Ok(ChunkUpload::Clean(bytes)) => {
@@ -704,12 +718,16 @@ impl Tier {
 
     /// Uploads chunk `k` under the blob's claim. See the crate docs
     /// ("Uploads of single chunks").
+    ///
+    /// Both files are opened here, under the claim, and not kept for the
+    /// next chunk: between two chunks the claim is free, and a whole-blob
+    /// upload (or a fetch) may replace the blob in a layer. A kept L2 handle
+    /// would then write into the replaced blob, and the chunk would be
+    /// marked uploaded while the current L2 blob has a hole there.
     fn upload_chunk(
         &self,
         claim: &Claim<'_>,
         cell: &ChunkCell,
-        l1: &mut Option<Arc<dyn BlobFile>>,
-        l2f: &mut Option<Box<dyn BlobFile>>,
         l2: &dyn BlobStore,
         k: u64,
     ) -> Result<ChunkUpload> {
@@ -722,24 +740,17 @@ impl Tier {
             (
                 st.mem[k as usize].gen,
                 st.map.size,
-                !st.map.l2.any(),
+                !st.l2_blob,
                 st.map.chunk_range(k),
             )
         };
         claim.check()?;
-        let src = match l1 {
-            Some(f) => Arc::clone(f),
-            None => {
-                let f: Arc<dyn BlobFile> = match self.l1.open(id, false) {
-                    Err(Error::NotFound) if size == 0 => {
-                        self.create_empty_l1(id)?;
-                        Arc::from(self.l1.open(id, false)?)
-                    }
-                    r => Arc::from(r?),
-                };
-                *l1 = Some(Arc::clone(&f));
-                f
+        let src: Box<dyn BlobFile> = match self.l1.open(id, false) {
+            Err(Error::NotFound) if size == 0 => {
+                self.create_empty_l1(id)?;
+                self.l1.open(id, false)?
             }
+            r => r?,
         };
         let mut buf = vec![0u8; (b - a) as usize];
         let mut got = 0;
@@ -753,24 +764,23 @@ impl Tier {
             }
             got += n;
         }
+        drop(src);
         claim.check()?;
-        if l2f.is_none() {
-            if fresh {
-                // No chunk in L2 yet: start a new L2 blob. An old one, if
-                // any, holds nothing the metadata refers to.
-                let f = l2.create(id)?;
-                let r = f.sync();
-                drop(f);
-                if let Err(e) = r.and_then(|()| l2.commit(id)) {
-                    if let Err(e2) = l2.abort(id) {
-                        warn!("tier: abort of L2 temp blob {id} failed: {e2}");
-                    }
-                    return Err(e);
+        if fresh {
+            // No L2 blob for chunk uploads yet: start a new one. An old
+            // one, if any, holds nothing the metadata refers to.
+            let f = l2.create(id)?;
+            let r = f.sync();
+            drop(f);
+            if let Err(e) = r.and_then(|()| l2.commit(id)) {
+                if let Err(e2) = l2.abort(id) {
+                    warn!("tier: abort of L2 temp blob {id} failed: {e2}");
                 }
+                return Err(e);
             }
-            *l2f = Some(l2.open(id, true)?);
+            cell.lock().l2_blob = true;
         }
-        let dst = l2f.as_ref().ok_or(Error::NotFound)?;
+        let dst = l2.open(id, true)?;
         // The length first: growing the L2 blob rewrites the encrypted
         // tail at its old length, which lies in a chunk that is dirty (see
         // the crate docs). The chunk write then never grows it.
@@ -1085,6 +1095,25 @@ impl Tier {
             *out.entry(self.rule_of(m, id)).or_default() += n;
         }
         Ok(out)
+    }
+}
+
+/// Marks a cell as uploaded by one worker (`ChunkCell::uploading`) until
+/// dropped.
+pub(crate) struct Uploading<'a>(&'a ChunkCell);
+
+impl<'a> Uploading<'a> {
+    pub(crate) fn try_new(cell: &'a ChunkCell) -> Option<Self> {
+        cell.uploading
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+            .then_some(Uploading(cell))
+    }
+}
+
+impl Drop for Uploading<'_> {
+    fn drop(&mut self) {
+        self.0.uploading.store(false, Ordering::SeqCst);
     }
 }
 

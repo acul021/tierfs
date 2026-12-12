@@ -754,3 +754,62 @@ fn a_refilled_chunk_is_marked_in_l1_only_after_the_l1_sync() {
     want[CU + 1] = b'x';
     assert_eq!(e.l1.get(E).as_deref(), Some(&want[..]));
 }
+
+/// The data buffer of the committed L2 blob `id`, to tell blobs apart.
+fn l2_object(e: &Env, id: BlobId) -> usize {
+    Arc::as_ptr(&lock(&e.l2.s.committed)[&id]) as usize
+}
+
+#[test]
+fn chunk_uploads_write_into_the_current_l2_blob() {
+    let e = env();
+    let data = pattern(2 * CU + 5, 8);
+    let w = early_file(&e, &data);
+    let fired = Arc::new(AtomicBool::new(false));
+    {
+        let (w, fired, l2) = (Arc::clone(&w), Arc::clone(&fired), Arc::clone(&e.l2));
+        *lock(&e.l2.s.on_write) = Some(Box::new(move |id| {
+            if id == E && !fired.swap(true, Ordering::SeqCst) {
+                // Chunk 0 goes to L2 right now: a write keeps it dirty, so
+                // no chunk has its `l2` bit after it. Then the L2 blob is
+                // replaced, as by another worker that created it afresh
+                // between two chunks of this one.
+                w.write_at(b"XY", 10).expect("write during upload");
+                l2.put(E, &[]);
+            }
+        }));
+    }
+    e.tier.upload_pass().expect("upload");
+    assert!(fired.load(Ordering::SeqCst));
+    *lock(&e.l2.s.on_write) = None;
+    let map = e.meta.map(E);
+    assert_eq!(bits(&map.dirty), vec![true, false, false]);
+    // The chunks marked uploaded are in the blob L2 has now.
+    let l2 = e.l2.get(E).expect("L2 blob");
+    assert_eq!(l2.len(), data.len());
+    assert_eq!(l2[CU..], data[CU..]);
+    // The next pass uploads chunk 0 into the same L2 blob instead of
+    // creating (and replacing) it again.
+    let obj = l2_object(&e, E);
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(l2_object(&e, E), obj, "L2 blob created again");
+    let mut want = data.clone();
+    want[10..12].copy_from_slice(b"XY");
+    assert_eq!(e.l2.get(E).as_deref(), Some(&want[..]));
+    assert!(!e.meta.map(E).dirty.any());
+}
+
+#[test]
+fn one_worker_at_a_time_uploads_the_chunks_of_a_blob() {
+    let e = env();
+    let data = pattern(2 * CU, 9);
+    let _w = early_file(&e, &data);
+    let cell = e.tier.chunk_cell(E).expect("cell");
+    // Another worker has the blob: this one leaves it alone.
+    let other = chunked::Uploading::try_new(&cell).expect("free");
+    assert_eq!(e.tier.upload_chunks(&*e.l2, E, true).expect("upload"), 0);
+    assert!(!e.l2.has(E));
+    drop(other);
+    assert_eq!(e.tier.upload_chunks(&*e.l2, E, true).expect("upload"), 2);
+    assert_eq!(e.l2.get(E).as_deref(), Some(&data[..]));
+}

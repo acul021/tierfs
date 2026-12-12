@@ -286,7 +286,11 @@
 //! at a time, checking the cancel flag), syncs, and then marks the chunk
 //! clean and in L2 only if its generation is unchanged and no write is in
 //! progress. The first chunk of a blob without L2 copy creates and commits
-//! an empty L2 blob first. Growing an encrypted L2 blob rewrites the
+//! an empty L2 blob first; the cell remembers that (`l2_blob`), so a later
+//! chunk does not create it again even if no chunk was marked uploaded.
+//! Each chunk opens the L1 and L2 files under its claim and does not keep
+//! them for the next chunk, since a whole-blob job may replace the blob in
+//! between. One worker at a time uploads the chunks of a blob. Growing an encrypted L2 blob rewrites the
 //! encrypted tail at its old length; that tail lies in the chunk that held
 //! the old end, which every growth marks dirty (and brings into L1), so the
 //! rewrite never touches a chunk that is read from L2.
