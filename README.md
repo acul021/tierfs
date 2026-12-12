@@ -89,8 +89,8 @@ The main keys:
 | `[l2] path`, `encrypt`, `key_file` | remote layer, optional |
 | `[tiering]` | `upload_delay`, `upload_workers`, `fetch_workers`, `evict_interval` |
 | `[tiering]` | `episode_gap`, `admit_window`, `admit_bytes`, `max_fetch_fraction`: when a read fetches a whole blob (defaults `60s`, `30m`, `64M`, `0.25`) |
-| `[tiering]` | `chunk_quiet`: a chunk of an `upload_early` file is uploaded once it was not written for this long (default `45s`) |
-| `[tiering]` | `write_wait_timeout`: how long a write waits for L1 space before it fails (default `3m`) |
+| `[tiering]` | `chunk_quiet`: a chunk of an `upload_early` file is uploaded once it was not written for this long (default `45s`, greater than 0) |
+| `[tiering]` | `write_wait_timeout`: how long a write waits for L1 space before it fails (default `3m`, greater than 0) |
 | `[[rule]] path`, `policy` | prefix rules; the longest matching prefix wins |
 | `[[rule]] name` | optional value of the `rule` metrics label (default: the path) |
 | `[[rule]] upload_early` | upload the chunks of files under the rule while they are written (default `false`, needs `[l2]`) |

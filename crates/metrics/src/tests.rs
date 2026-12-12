@@ -813,6 +813,8 @@ fn chunk_and_write_wait_series() {
     let rule_a = m.rule_for_paths(&[PathBuf::from("/bulk/x")]);
     m.write_waited(rule_a, Duration::from_millis(30), false);
     m.write_waited(RuleLabel::DEFAULT, Duration::from_secs(3), true);
+    // A wait of 15 minutes still falls into a bucket below +Inf.
+    m.write_waited(RuleLabel::DEFAULT, Duration::from_secs(900), false);
     let mut dirty = HashMap::new();
     dirty.insert(rule_a, 5);
     m.set_chunks_dirty(&dirty);
@@ -838,6 +840,11 @@ fn chunk_and_write_wait_series() {
         &t,
         &format!("tierfs_chunk_hash_mismatches_total{{rule=\"{a}\"}}"),
         "1",
+    );
+    assert_series(
+        &t,
+        "tierfs_write_wait_seconds_bucket{le=\"1310.72\",rule=\"default\"}",
+        "2",
     );
     assert_series(
         &t,

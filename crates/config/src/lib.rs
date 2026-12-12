@@ -578,11 +578,19 @@ impl RawConfig {
                         .map_err(|m| invalid(format!("tiering.chunk_quiet: {m}")))?,
                     None => defaults.chunk_quiet,
                 };
+                if chunk_quiet.is_zero() {
+                    // 0 would upload a chunk between two writes of a writer
+                    // that is still at work, and again after every write.
+                    return Err(invalid("tiering.chunk_quiet must be greater than 0"));
+                }
                 let write_wait_timeout = match raw.write_wait_timeout {
                     Some(s) => parse_duration(&s)
                         .map_err(|m| invalid(format!("tiering.write_wait_timeout: {m}")))?,
                     None => defaults.write_wait_timeout,
                 };
+                if write_wait_timeout.is_zero() {
+                    return Err(invalid("tiering.write_wait_timeout must be greater than 0"));
+                }
                 TieringConfig {
                     upload_delay,
                     upload_workers,
@@ -984,6 +992,14 @@ path = "/srv/tierfs/l1"
         assert_invalid(
             &example_with("max_fetch_fraction = 0.25", "write_wait_timeout = \"1d\""),
             "write_wait_timeout",
+        );
+        assert_invalid(
+            &example_with("max_fetch_fraction = 0.25", "chunk_quiet = \"0s\""),
+            "chunk_quiet must be greater than 0",
+        );
+        assert_invalid(
+            &example_with("max_fetch_fraction = 0.25", "write_wait_timeout = \"0s\""),
+            "write_wait_timeout must be greater than 0",
         );
         // Without L2 there is nothing to upload to.
         assert_invalid(
