@@ -47,7 +47,7 @@ pub(crate) struct ChunkMem {
     /// An early upload skipped the chunk because it had holes in L1, and
     /// the chunk was dirty ever since. Counts the chunk in
     /// `chunks_deferred_holes_total` once per such episode. Cleared on
-    /// every change to clean (`upload_chunk`, `ChunkState::fit_mem`);
+    /// every change to clean (`upload_chunk`, `Tier::change_cell_if`);
     /// a new cell starts without it.
     pub(crate) hole_deferred: bool,
 }
@@ -86,20 +86,13 @@ pub(crate) struct ChunkState {
 
 impl ChunkState {
     /// Fits `mem` to the chunks of `map`. New chunks get a fresh
-    /// generation, and a chunk that is not dirty any more (a whole-blob
-    /// upload made it clean, say) is no longer held back for its holes
-    /// (`ChunkMem::hole_deferred`).
+    /// generation.
     fn fit_mem(&mut self) {
         let n = self.map.count() as usize;
         let old = self.mem.len();
         self.mem.resize(n, ChunkMem::default());
         for i in old..n {
             self.bump_gen(i as u64);
-        }
-        for (i, m) in self.mem.iter_mut().enumerate() {
-            if m.hole_deferred && !self.map.dirty.get(i as u64) {
-                m.hole_deferred = false;
-            }
         }
     }
 
@@ -756,6 +749,14 @@ impl Tier {
         st.l2_blob |= map.l2.any();
         st.map = map;
         st.fit_mem();
+        // A chunk that is not dirty any more (a whole-blob upload made it
+        // clean, say) is no longer held back for its holes.
+        let ChunkState { map, mem, .. } = &mut *st;
+        for (i, m) in mem.iter_mut().enumerate() {
+            if m.hole_deferred && !map.dirty.get(i as u64) {
+                m.hole_deferred = false;
+            }
+        }
         cell.set_holes(&st);
         Ok(true)
     }
