@@ -977,68 +977,103 @@ impl Tier {
             }
             *free = self.free_after(extra)?;
         }
-        self.shrink_reservation(id, &freed);
+        if !freed.is_empty() {
+            // The punched bytes come off what the blob's reservation counts
+            // as outstanding (see `outstanding_reservations`).
+            self.invalidate_outstanding();
+        }
         Ok(n)
-    }
-
-    /// Takes the punched ranges out of the blob's reservation: their bytes
-    /// were allocated and counted as such, and the reservation must not
-    /// claim them again now that they are free.
-    fn shrink_reservation(&self, id: BlobId, freed: &[(u64, u64)]) {
-        if freed.is_empty() {
-            return;
-        }
-        for _ in 0..4 {
-            let cur = match self.meta.reservation(id) {
-                Ok(n) => n,
-                Err(_) => return,
-            };
-            if cur == 0 {
-                return;
-            }
-            let overlap: u64 = freed
-                .iter()
-                .map(|&(a, b)| b.min(cur).saturating_sub(a))
-                .sum();
-            if overlap == 0 {
-                return;
-            }
-            match self.meta.set_reservation_if(id, cur, cur - overlap) {
-                Ok(true) => {
-                    self.invalidate_outstanding();
-                    return;
-                }
-                Ok(false) => continue,
-                Err(e) => {
-                    warn!("tier: shrinking the reservation of {id} failed: {e}");
-                    return;
-                }
-            }
-        }
     }
 
     // -- backpressure ----------------------------------------------------------
 
-    /// Waits until L1 has room for a write of `need` bytes to blob `id`:
-    /// the effective free space (free minus outstanding reservations) must
-    /// hold it. A write inside the blob's reservation (`reserved_end`)
-    /// needs no check. Wakes the evictor and the uploader when free space
-    /// is below `min_free`. Fails after `write_wait_timeout` with
-    /// `Error::NoSpace`, or with an I/O error if chunk uploads to L2 are
-    /// failing.
-    pub(crate) fn wait_for_write_space(&self, id: BlobId, need: u64, end: u64) -> Result<()> {
-        if self.l2.is_none() {
-            return Ok(());
+    /// The L1 bytes a write of `start..end` to blob `id` newly allocates:
+    /// the bytes past the end of the blob, the whole chunks it touches that
+    /// were punched (they are copied back first), and, if the L1 file is
+    /// sparse, up to that many of its bytes inside the blob. An overwrite of
+    /// allocated bytes needs nothing. A blob that is not in L1 at all is
+    /// fetched first, with its own space check, so only its growth counts.
+    /// The bytes inside the blob's reservation (`end` at most the reserved
+    /// length) need nothing either, except the punched chunks: the space
+    /// they had came off the reservation when they were punched.
+    pub(crate) fn write_need(&self, id: BlobId, start: u64, end: u64) -> u64 {
+        let cell = match self.chunk_cell(id) {
+            Ok(c) => c,
+            Err(_) => return end - start,
+        };
+        let (beyond, refill, inside, l1_bytes) = {
+            let st = cell.lock();
+            let map = &st.map;
+            let size = map.size;
+            let beyond = end.saturating_sub(start.max(size));
+            if !map.l1.any() && !map.dirty.any() {
+                return beyond;
+            }
+            let count = map.count();
+            let mut touched: BTreeSet<u64> = BTreeSet::new();
+            if let Some((a, b)) = map.geometry.span(start, end) {
+                touched.extend((a..=b).filter(|&i| i < count));
+            }
+            if end > size {
+                touched.insert(ChunkMap::boundary(map.geometry, size, end));
+            }
+            let (mut refill, mut inside) = (0u64, 0u64);
+            for &i in &touched {
+                let (a, b) = map.chunk_range(i);
+                if !map.l1.get(i) && !map.dirty.get(i) {
+                    refill += b - a;
+                } else {
+                    inside += b.min(end).min(size).saturating_sub(a.max(start));
+                }
+            }
+            let holes = map.holes().saturating_mul(map.geometry.size);
+            (beyond, refill, inside, size.saturating_sub(holes))
+        };
+        if inside == 0 && beyond == 0 {
+            return refill;
         }
-        let free = self.effective_free(0)?;
-        if free < self.cfg.min_free.saturating_add(need) {
-            self.kick();
+        let reserved = self.reservation_of(id).unwrap_or(0);
+        if end <= reserved {
+            return refill;
         }
-        if free >= need {
-            return Ok(());
+        let sparse = if inside > 0 {
+            l1_bytes.saturating_sub(self.allocated_l1(id))
+        } else {
+            0
+        };
+        beyond + refill + inside.min(sparse)
+    }
+
+    /// Waits until L1 has room for a write of `start..end` to blob `id`
+    /// (`write_need`) and takes that room: the returned grant counts the
+    /// bytes as used for every other write until it is dropped, so two
+    /// writes cannot both pass the check with the same free bytes. A write
+    /// that allocates nothing passes at once. The room is the effective
+    /// free space (free minus outstanding reservations) minus the grants
+    /// of writes in progress. Wakes the evictor and the uploader when the
+    /// free space after the write is below `min_free`. Fails after
+    /// `write_wait_timeout` with `Error::NoSpace`, or with an I/O error if
+    /// uploads to L2 are failing.
+    pub(crate) fn wait_for_write_space(
+        &self,
+        id: BlobId,
+        start: u64,
+        end: u64,
+    ) -> Result<Option<WriteGrant<'_>>> {
+        if self.l2.is_none() || end <= start {
+            return Ok(None);
         }
-        if end <= self.reservation_of(id).unwrap_or(0) {
-            return Ok(());
+        let need = self.write_need(id, start, end);
+        if need == 0 {
+            // Nothing to wait for, but below `min_free` the workers should
+            // not sleep until their next pass.
+            if self.effective_free(0)? < self.cfg.min_free {
+                self.kick();
+            }
+            return Ok(None);
+        }
+        if let Some(g) = self.take_write_space(need)? {
+            return Ok(Some(g));
         }
         let started = Instant::now();
         let deadline = started + self.cfg.write_wait_timeout;
@@ -1048,9 +1083,9 @@ impl Tier {
         info!("tier: write of {need} bytes to blob {id} waits for L1 space");
         loop {
             self.kick();
-            if self.effective_free(0)? >= need {
+            if let Some(g) = self.take_write_space(need)? {
                 self.report_wait(id, started.elapsed(), false);
-                return Ok(());
+                return Ok(Some(g));
             }
             let now = Instant::now();
             if now >= deadline || self.stopping() {
@@ -1072,6 +1107,22 @@ impl Tier {
                     .unwrap_or_else(|e| e.into_inner()),
             );
         }
+    }
+
+    /// Takes `need` bytes for a write if the effective free space minus the
+    /// grants of other writes holds them. Wakes the workers if the space
+    /// left is below `min_free`.
+    pub(crate) fn take_write_space(&self, need: u64) -> Result<Option<WriteGrant<'_>>> {
+        let mut granted = lock(&self.write_granted);
+        let free = self.effective_free(*granted)?;
+        if free < self.cfg.min_free.saturating_add(need) {
+            self.kick();
+        }
+        if free < need {
+            return Ok(None);
+        }
+        *granted += need;
+        Ok(Some(WriteGrant(self, need)))
     }
 
     fn report_wait(&self, id: BlobId, waited: Duration, timed_out: bool) {
@@ -1166,6 +1217,17 @@ const SPACE_POLL: Duration = Duration::from_millis(50);
 const KICK_INTERVAL: Duration = Duration::from_millis(20);
 /// Most blobs the `chunks_dirty` gauge looks at.
 const DIRTY_GAUGE_BLOBS: usize = 10_000;
+
+/// L1 space taken by a write in progress (`Tier::write_granted`), given
+/// back when dropped.
+pub(crate) struct WriteGrant<'a>(&'a Tier, u64);
+
+impl Drop for WriteGrant<'_> {
+    fn drop(&mut self) {
+        let mut g = lock(&self.0.write_granted);
+        *g = g.saturating_sub(self.1);
+    }
+}
 
 /// Counts a waiting writer in `space_waiters`, and its bytes in
 /// `space_needed`, until dropped.

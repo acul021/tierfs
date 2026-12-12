@@ -136,7 +136,8 @@
 //! `files` before state locks; two state locks only in `share`, in inode
 //! order; a state lock may be followed by `counts` or `busy`.
 //! `outstanding` and `episodes` are leaves: nothing else is locked while
-//! they are held. Nobody holds a state lock while taking `reserving`: reads
+//! they are held. `write_granted` comes before `outstanding` and the
+//! wake-up locks (`last_kick`, `sleep`), and before nothing else. Nobody holds a state lock while taking `reserving`: reads
 //! and `ensure_l1` run the admission and the space check after dropping it.
 //! The evictor holds a claim and only tries state locks (`drop_l1_files`),
 //! since a state lock holder may wait for that claim.
@@ -307,8 +308,9 @@
 //! in progress, is not being brought back, and is not the last chunk of
 //! the blob. The evictor holds the blob's claim and the cell's `punch` lock
 //! exclusively (it skips a blob that is being read), clears the `l1` bit in
-//! the metadata, and then punches. The punched bytes come off the blob's
-//! reservation, so they do not count as outstanding again. Only blobs that
+//! the metadata, and then punches. The punched bytes below the blob's
+//! reservation do not count as outstanding (`outstanding_reservations`
+//! subtracts them, the reservation keeps its length). Only blobs that
 //! an inode with the `upload_early` option uses are punched, and none that a
 //! pinned inode without the option uses (`MetaStore::punch_allowed`, checked
 //! again under the claim before every chunk).
@@ -320,12 +322,20 @@
 //! query) and evicts them whole.
 //!
 //! Backpressure (`wait_for_write_space`). Before it locks anything, a write
-//! checks the effective free space (free minus outstanding reservations).
-//! If it is below `min_free` plus the write, the write wakes the evictor
-//! and the upload workers at once. If the write does not fit at all (and
-//! does not lie inside the blob's reservation), it waits: the upload
-//! workers then upload dirty chunks without waiting for `chunk_quiet`, and
-//! the evictor frees the bytes of the waiting writes on top of its target.
+//! computes the L1 bytes it newly allocates (`write_need`): its bytes past
+//! the end of the blob, the punched chunks it touches, and inside the blob
+//! at most as many bytes as the L1 file has unallocated (holes of a
+//! truncation that grew it). An overwrite of allocated bytes needs nothing,
+//! and neither does growth inside the blob's reservation (the punched
+//! chunks still count). Then it compares the need with the effective free
+//! space (free minus outstanding reservations) minus the space other writes
+//! took and have not written yet (`write_granted`), and takes its need from
+//! it under one lock, so concurrent writes cannot all pass with the same
+//! free bytes; the grant is given back when the write is done. If the space
+//! left is below `min_free`, the write wakes the evictor and the upload
+//! workers at once. If the write does not fit, it waits: the upload workers
+//! then upload dirty chunks without waiting for `chunk_quiet`, and the
+//! evictor frees the bytes of the waiting writes on top of its target.
 //! After `write_wait_timeout` the write fails with `ENOSPC`, or with `EIO`
 //! if the last chunk upload failed (L2 is erroring rather than slow).
 //!
@@ -676,6 +686,9 @@ pub struct Tier {
     /// Bytes the waiting writes need. The evictor frees them on top of
     /// `target_free`.
     space_needed: AtomicU64,
+    /// L1 bytes taken by writes in progress (`WriteGrant`): they passed
+    /// the space check and their data may not have reached L1 yet.
+    write_granted: Mutex<u64>,
     /// L1 cannot punch holes: the second eviction stage is off.
     punch_unsupported: AtomicBool,
     /// Waiting writes sleep on `space_cv` (with `space_mx`).
@@ -1289,6 +1302,7 @@ impl Tier {
             upload_seq: AtomicU64::new(0),
             space_waiters: AtomicUsize::new(0),
             space_needed: AtomicU64::new(0),
+            write_granted: Mutex::new(0),
             punch_unsupported: AtomicBool::new(false),
             space_mx: Mutex::new(()),
             space_cv: Condvar::new(),
@@ -1734,7 +1748,9 @@ impl Tier {
         let mut total = 0u64;
         for (id, reserved) in list {
             let out = match self.l1.allocated(id) {
-                Ok(alloc) => reserved.saturating_sub(alloc),
+                Ok(alloc) => reserved
+                    .saturating_sub(alloc)
+                    .saturating_sub(self.punched_below(id, reserved)),
                 // Not in L1 (evicted): nothing there to promise space to.
                 Err(Error::NotFound) => 0,
                 Err(e) => {
@@ -1758,6 +1774,23 @@ impl Tier {
             o.at = Some(Instant::now());
         }
         total
+    }
+
+    /// Bytes of the chunks of `id` below `end` that the second eviction
+    /// stage punched out of L1. They were allocated once, so a reservation
+    /// does not promise them again: a write into them brings them back and
+    /// waits for that space like any other write. 0 if unknown.
+    fn punched_below(&self, id: BlobId, end: u64) -> u64 {
+        let Ok(map) = self.meta.chunks(id) else {
+            return 0;
+        };
+        (0..map.count())
+            .filter(|&i| !map.l1.get(i) && !map.dirty.get(i))
+            .map(|i| {
+                let (a, b) = map.chunk_range(i);
+                b.min(end).saturating_sub(a)
+            })
+            .sum()
     }
 
     /// Bytes eviction could free now: eviction candidates without an open
@@ -3938,17 +3971,8 @@ impl Handle {
         if !self.write {
             return Err(Error::Invalid("handle not opened for writing".into()));
         }
-        if end > start {
-            let id = self.blob_id();
-            // A write into chunks punched out of L1 brings them back first.
-            let cell = lock(&self.tier.chunks).get(&id).cloned();
-            let refill = match cell {
-                Some(c) if c.holes.load(Ordering::SeqCst) > 0 => 2 * c.lock().map.geometry.size,
-                _ => 0,
-            };
-            self.tier
-                .wait_for_write_space(id, (end - start).saturating_add(refill), end)?;
-        }
+        // Held until the data is in L1.
+        let _space = self.tier.wait_for_write_space(self.blob_id(), start, end)?;
         let mut orphaned = Vec::new();
         let r = self.modify_inner(start, end, new_len, op, &mut orphaned);
         self.tier.delete_blobs(&orphaned);

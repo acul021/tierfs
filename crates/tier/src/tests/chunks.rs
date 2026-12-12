@@ -378,11 +378,15 @@ fn punching_takes_the_chunks_out_of_the_reservation() {
     assert_eq!(e.tier.outstanding_reservations(), 4 * C);
     e.tier.upload_pass().expect("upload");
     assert_eq!(e.tier.punch_pass(u64::MAX, 0).expect("punch"), 3);
-    // Without the shrink the punched chunks would count as outstanding
-    // again and eat the space they just freed.
-    assert_eq!(e.meta.reservation(E).expect("reservation"), 5 * C);
+    // The punched chunks do not count as outstanding again (they would eat
+    // the space they just freed), and the reservation keeps its length, so
+    // a write inside it still needs no space.
+    assert_eq!(e.meta.reservation(E).expect("reservation"), 8 * C);
     e.tier.invalidate_outstanding();
     assert_eq!(e.tier.outstanding_reservations(), 4 * C);
+    assert_eq!(e.tier.write_need(E, 7 * C, 8 * C), 0);
+    // A write into a punched chunk needs the chunk, reserved or not.
+    assert_eq!(e.tier.write_need(E, C, C + 1), C);
     drop(w);
 }
 
@@ -943,4 +947,72 @@ fn ensure_l1_fetches_a_blob_that_left_l1_whole_while_it_waited() {
     e.tier.ensure_l1(E).expect("ensure_l1");
     assert!(e.meta.state(E).in_l1);
     assert_eq!(e.l1.get(E).as_deref(), Some(&data[..]));
+}
+
+#[test]
+fn an_overwrite_of_allocated_bytes_needs_no_space() {
+    let mut c = cfg();
+    c.write_wait_timeout = Duration::from_millis(300);
+    let e = env_with(c, true, 2 * C);
+    e.l1.put(E, b"");
+    e.meta.add_blob(E, 0, true, false, true, 0);
+    e.meta.add_inode(EINO, E, Policy::Pinned);
+    let w = e.tier.open_ino(EINO, true).expect("open");
+    // L1 is full now.
+    w.write_at(&pattern(2 * CU, 1), 0).unwrap();
+    assert_eq!(e.l1.space().unwrap().free, 0);
+    w.write_at(b"x", 0).expect("overwrite");
+    w.write_at(&pattern(CU, 2), C / 2).expect("overwrite");
+    // Growth needs space and still fails.
+    let started = Instant::now();
+    assert!(matches!(w.write_at(b"x", 2 * C), Err(Error::NoSpace)));
+    assert!(started.elapsed() >= Duration::from_millis(300));
+}
+
+#[test]
+fn write_need_counts_only_new_allocations() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 3);
+    let w = early_file(&e, &data);
+    let end = data.len() as u64;
+    // Overwrites need nothing, growth needs its bytes past the end.
+    assert_eq!(e.tier.write_need(E, 0, 3 * C), 0);
+    assert_eq!(e.tier.write_need(E, end - 10, end + 90), 90);
+    assert_eq!(e.tier.write_need(E, end + 100, end + 200), 100);
+    // A punched chunk needs all of its bytes.
+    e.tier.upload_pass().unwrap();
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).unwrap(), 3);
+    assert_eq!(e.tier.write_need(E, C + 5, C + 6), C);
+    assert_eq!(e.tier.write_need(E, C - 1, C + 1), 2 * C);
+    assert_eq!(e.tier.write_need(E, 3 * C, 3 * C + 10), 0);
+    // A sparse L1 file (grown by a truncation) needs up to its holes.
+    w.set_len(end + 2 * C).unwrap();
+    assert_eq!(
+        e.tier.write_need(E, end, end + 100),
+        0,
+        "the fake is not sparse"
+    );
+    let buf = Arc::as_ptr(&lock(&e.l1.s.committed)[&E]) as usize;
+    lock(&e.l1.s.punched)
+        .entry(buf)
+        .or_default()
+        .insert(end, end + 2 * C);
+    assert_eq!(e.tier.write_need(E, end, end + 100), 100);
+    drop(w);
+}
+
+#[test]
+fn writes_that_passed_the_space_check_hold_their_space() {
+    let mut c = cfg();
+    c.write_wait_timeout = Duration::from_millis(200);
+    let e = env_with(c, true, 3 * C);
+    let w = early_file(&e, &pattern(CU, 4));
+    assert_eq!(e.l1.space().unwrap().free, 2 * C);
+    // Another write took the free space and has not written yet.
+    let other = e.tier.take_write_space(2 * C).unwrap().expect("grant");
+    assert!(e.tier.take_write_space(1).unwrap().is_none());
+    assert!(matches!(w.write_at(b"x", C), Err(Error::NoSpace)));
+    drop(other);
+    w.write_at(b"x", C).expect("write");
+    assert_eq!(*lock(&e.tier.write_granted), 0);
 }

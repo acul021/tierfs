@@ -271,8 +271,8 @@ so after a crash in between the chunk is read from L2, which has it. The
 evictor holds the blob's claim and an exclusive lock that every read of the
 blob's L1 file holds shared, so no read sees a chunk vanish between its
 choice of L1 and its read. A blob that is being read is skipped for that
-pass. The punched bytes come off the blob's `fallocate` reservation, so they
-do not count as outstanding again. A fetch for a write or for a pinned
+pass. The punched bytes do not count as outstanding in the blob's
+`fallocate` reservation, which keeps its length. A fetch for a write or for a pinned
 inode (`ensure_l1`) of a blob with punched chunks copies those chunks back
 into the L1 file in place; a whole fetch would replace the dirty chunks.
 It holds the blob's claim while it copies. Once a punched blob is clean,
@@ -281,12 +281,18 @@ L1 copy whole.
 
 ## Write backpressure
 
-A write needs L1 space. Before it takes any lock, it compares the effective
-free space (free space minus outstanding reservations) with its size. If the
-free space minus the write is below `min_free`, it wakes the evictor and the
-upload workers at once instead of leaving them to their next pass, so
-`min_free` can be small. A write inside the blob's reservation needs no
-check. A write that does not fit at all waits: while a write waits, the
+A write needs the L1 space it newly allocates: its bytes past the end of
+the file, the punched chunks it touches (they are copied back first), and,
+if the L1 file has holes from a truncation that grew it, up to that many
+bytes inside the file. An overwrite of bytes L1 has needs nothing, and
+neither does growth inside the file's `fallocate` reservation (punched
+chunks still count). Before it takes any lock, a write compares its need
+with the effective free space (free space minus outstanding reservations)
+minus the space that other writes took and have not written yet, and takes
+its need in the same step, so concurrent writes cannot all count on the
+same free bytes. If the space left is below `min_free`, it wakes the
+evictor and the upload workers at once instead of leaving them to their
+next pass, so `min_free` can be small. A write that does not fit waits: while a write waits, the
 upload workers upload the dirty chunks of `upload_early` files without
 waiting for `chunk_quiet`, oldest write first, and the evictor counts the
 bytes the waiting writes need as used, so it punches the newly uploaded
