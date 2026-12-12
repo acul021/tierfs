@@ -428,6 +428,13 @@ impl Tier {
                     st.map.l1.set(i, true);
                 }
                 cell.set_holes(&st);
+                // Without the lock, the evictor may have punched another
+                // touched chunk: bring that one back too before marking.
+                let count = st.map.count();
+                if touched.iter().any(|&i| i < count && !st.map.l1.get(i)) {
+                    drop(st);
+                    continue;
+                }
             }
             let count = st.map.count();
             let changed =

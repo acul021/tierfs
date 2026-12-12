@@ -15,10 +15,14 @@
 #   3. cp from pinned to tiered and check that no L1 bytes were written
 #   4. random writes into a pinned file, compared with a reference copy,
 #      and fallocate (mode 0 and keep-size) if fallocate(1) is installed
+#   4b. a file in a pinned dir with upload_early is uploaded chunk by chunk
+#      while it is still open for writing
 #   5. remount with a min_free larger than the disk to force eviction, read
 #      the tiered file back from L2 and compare checksums; the fetch is
-#      denied for lack of space, so nothing lands in L1. Remount with room
-#      and check that a long read fetches the file back
+#      denied for lack of space, so nothing lands in L1. The uploaded
+#      chunks of the early file are punched out of L1, and it still reads
+#      back intact. Remount with room and check that a long read fetches
+#      the tiered file back
 #   6. SIGTERM while a file is open: the mount is detached lazily and the
 #      daemon exits once the file is closed
 #   7. fsck after the final unmount
@@ -115,10 +119,17 @@ upload_workers = 1
 fetch_workers = 1
 evict_interval = "1s"
 admit_bytes = "$ADMIT_BYTES"
+chunk_quiet = "1s"
 
 [[rule]]
 path = "/staging"
 policy = "pinned"
+
+[[rule]]
+path = "/inbox"
+policy = "pinned"
+upload_early = true
+name = "inbox"
 
 [[rule]]
 path = "/archive"
@@ -278,6 +289,18 @@ else
     echo "fallocate(1) not installed, skipped"
 fi
 
+say "4b. upload_early: chunks go to L2 while the file is open"
+mkdir "$MNT/inbox"
+head -c $((9 << 20)) /dev/urandom >"$WORK/e.ref"
+SUM_E=$(sha256sum <"$WORK/e.ref" | cut -d' ' -f1)
+exec 5<>"$MNT/inbox/e"
+dd if="$WORK/e.ref" bs=1M status=none >&5
+early_up() { metric tierfs_chunks_uploaded_early_total 'rule="inbox"'; }
+wait_for '[ "$(early_up)" -ge 3 ] 2>/dev/null'
+echo "3 chunks uploaded while the file is open"
+exec 5>&-
+cmp -s "$MNT/inbox/e" "$WORK/e.ref" || fail "early file differs"
+
 stop
 
 say "5. force eviction, read back from L2"
@@ -303,6 +326,16 @@ exec 4<&-
 echo "fetch denied for space, read through from L2"
 cmp -s "$MNT/staging/r" "$WORK/r.ref" || fail "pinned file changed after restart"
 cmp -s "$MNT/staging/c" "$WORK/c.ref" || fail "pinned copy source changed after restart"
+# The early file is pinned, but its uploaded chunks may leave L1.
+punched() { metric tierfs_chunks_punched_total 'rule="inbox"'; }
+wait_for '[ "$(punched)" -ge 2 ] 2>/dev/null'
+eblob=$(find "$L1/blobs" -type f -size $((9 << 10))k | head -n 1)
+[ -n "$eblob" ] || fail "L1 blob of the early file not found"
+ealloc=$(( $(stat -c '%b * %B' "$eblob") ))
+[ "$ealloc" -le $((5 << 20)) ] || fail "early file still has $ealloc bytes in L1"
+GOT=$(sha256sum <"$MNT/inbox/e" | cut -d' ' -f1)
+[ "$GOT" = "$SUM_E" ] || fail "early file after punching: got $GOT, want $SUM_E"
+echo "early file: $ealloc bytes left in L1, reads back intact"
 stop
 
 say "5b. with room in L1, a long read fetches the file back"
