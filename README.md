@@ -562,10 +562,9 @@ created, written, renamed, linked or deleted, no mode, owner or mtime
 changed, and nothing was uploaded or evicted. The counter
 `tierfs_chunks_punched_total` starts at 0 at each start of the daemon, so a
 0 there does not show that no chunk was punched since the upgrade; the
-fsck line below is the check. Names created since the upgrade would be gone
-after a rollback, and their store files would hold the only copy of their
-data. The previous binary knows only
-whole-file flags. It would take a file with punched chunks for wholly in
+fsck line below is the check. Names created since the upgrade would be
+gone after a rollback, and their store files would hold the only copy of
+their data. The previous binary knows only whole-file flags. It would take a file with punched chunks for wholly in
 L1, read the punched ranges as zeros and may upload those zeros over the
 good copy in L2. Its fsck would call the L2 copy that holds the only copy
 of those chunks wasted space. It would take a file written since the
@@ -581,18 +580,16 @@ chunk state of the copy and every file, directory and link reachable from
 the root its entries, kind, size, mode, owner, mtime and link target,
 otherwise "NOT safe" with the number of blobs that changed, are new or are
 gone and the number of inodes that differ. Roll back the database only
-after "safe now":
-with the service stopped, move the migrated database aside (`<db>`, and
-`<db>-wal` and `<db>-shm` if they exist), copy `<db>.v1.bak` to `<db>`,
-then start the service.
+after "safe now": with the service stopped, move the migrated database
+aside (`<db>`, and `<db>-wal` and `<db>-shm` if they exist), copy
+`<db>.v1.bak` to `<db>`, then start the service.
 
-The metadata then goes back to its state at the upgrade, which after
-"safe now" is the state it has. Run
-`tierfs fsck` (the previous binary now) afterwards, and delete nothing that
-it lists as unknown or as wasted space: a store file that it calls unknown
-belongs to a file created since the upgrade and is the only copy of that
-file's data. Keep the migrated database you moved aside until you are sure
-nothing is missing.
+The metadata then goes back to its state at the upgrade; after "safe now"
+that is the state the migrated database had. Run `tierfs fsck` (the
+previous binary now) afterwards, and delete nothing that it lists as unknown or as wasted
+space: a store file that it calls unknown belongs to a file created since
+the upgrade and is the only copy of that file's data. Keep the migrated
+database you moved aside until you are sure nothing is missing.
 
 ## Known limitations
 
