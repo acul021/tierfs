@@ -319,6 +319,53 @@ fn a_blob_with_slot_uploads_is_not_uploaded_whole_after_a_move() {
     assert_eq!(value(&m, REUPLOADED), 0);
 }
 
+/// A worker decides on a whole upload of a tiered blob that chunk uploads
+/// never wrote into. Before it takes the claim, the file moves under an
+/// `upload_early` rule, a writer opens it, and another worker uploads its
+/// slots into a new L2 blob. The whole upload must not replace that L2
+/// blob: its flip fails (a writer is open), and the slots uploaded later
+/// would go into the replaced blob while the sync point marks them clean.
+#[test]
+fn a_stale_whole_upload_decision_does_not_replace_the_l2_blob() {
+    let (e, _m) = sparse_env(cfg(), 1 << 40);
+    let w = early_empty(&e, E, EINO);
+    e.meta.add_inode(EINO, E, Policy::Tiered);
+    e.meta.set_early(EINO, false);
+    let first = pattern(2 * CU, 7);
+    w.write_at(&first, 0).expect("write");
+    drop(w);
+    // The decision of the first worker: no chunk in L2, no L2 blob.
+    {
+        let cell = e.tier.chunk_cell(E).expect("cell");
+        let st = cell.lock();
+        assert!(!st.l2_blob && !st.map.l2.any());
+    }
+    // The move, a writer, and the slot uploads of the other worker.
+    e.meta.add_inode(EINO, E, Policy::Pinned);
+    e.meta.set_early(EINO, true);
+    let w = e.tier.open_ino(EINO, true).expect("open");
+    w.write_at(b"second", 10).expect("write");
+    e.tier.upload_pass().expect("upload");
+    assert!(e.tier.chunk_cell(E).expect("cell").lock().l2_blob);
+    // The first worker goes on with its decision.
+    let l2 = e.tier.l2.clone().expect("l2");
+    let r = {
+        let claim = e.tier.try_claim(E).expect("claim");
+        e.tier.upload_one(&*l2, &claim).expect("upload")
+    };
+    // More writes, uploaded slot by slot, then the writer goes.
+    w.write_at(b"third", C + 3).expect("write");
+    e.tier.upload_pass().expect("upload");
+    drop(w);
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(dirty(&e, E), vec![false, false]);
+    let mut want = first;
+    want[10..16].copy_from_slice(b"second");
+    want[CU + 3..CU + 8].copy_from_slice(b"third");
+    assert_eq!(e.l2.get(E).as_deref(), Some(&want[..]));
+    assert_eq!(r, crate::Whole::InPlace);
+}
+
 // -- the real L1 stores ------------------------------------------------------
 
 /// An engine with a real L1 store (a directory, plain or encrypted) and

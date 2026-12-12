@@ -375,7 +375,12 @@ its next slot. A tiered blob that has chunks in L2 already, or whose L2
 blob chunk uploads write into, uploads only its dirty slots the same way
 (after `upload_delay`, without writers). A blob without either and
 without an `upload_early` inode is uploaded whole, as before; the copy
-also gives each slot its `data` bit. It is marked clean only if the
+also gives each slot its `data` bit. The worker checks again under the
+blob's claim that no chunk upload wrote into an L2 blob: between its
+choice and the claim the file may have moved under an `upload_early`
+rule and another worker uploaded slots. Then it uploads the dirty slots
+in place instead, since a whole upload would replace the L2 blob under
+slots that wait for a sync point. It is marked clean only if the
 blob's generation counter did not move since the copy started, no write
 is in progress and no change of the bits is unsaved: a write whose record
 failed does not change `last_write`.

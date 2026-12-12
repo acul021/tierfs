@@ -640,6 +640,18 @@ pub struct TierConfig {
     pub write_wait_timeout: Duration,
 }
 
+/// What a whole-blob upload (`Tier::upload_one`) did.
+#[derive(Debug, PartialEq, Eq)]
+enum Whole {
+    /// The blob is clean.
+    Clean,
+    /// The blob stays dirty (it changed, or there was nothing to do).
+    Dirty,
+    /// Chunk uploads write into the blob's L2 blob: nothing was uploaded,
+    /// the blob goes up slot by slot in place.
+    InPlace,
+}
+
 /// An upload worker in the part of an upload pass for the blobs that are
 /// not under an `upload_early` rule. While early blobs are dirty, at most
 /// `upload_workers - 1` workers are there at a time, so one worker always
@@ -3906,6 +3918,7 @@ impl Tier {
                 continue;
             };
             let r = self.upload_one(&**l2, &claim);
+            drop(claim);
             // Like the chunk uploads: a waiting write that times out fails
             // with EIO while uploads fail.
             match &r {
@@ -3915,8 +3928,16 @@ impl Tier {
                 Err(_) => self.upload_failing.store(true, Ordering::SeqCst),
             }
             match r {
-                Ok(true) => done += 1,
-                Ok(false) => {}
+                Ok(Whole::Clean) => done += 1,
+                Ok(Whole::Dirty) => {}
+                // Chunk uploads wrote into an L2 blob since the check above
+                // (another worker, after a move under an `upload_early`
+                // rule): in place after all.
+                Ok(Whole::InPlace) => match self.upload_chunks(&**l2, c.id, false) {
+                    Ok(n) => done += usize::from(n > 0),
+                    Err(Error::NotFound) => {}
+                    Err(e) => self.upload_failed(c.id, &e),
+                },
                 Err(e) => self.upload_failed(c.id, &e),
             }
         }
@@ -3931,13 +3952,28 @@ impl Tier {
         }
     }
 
-    /// Streams one blob from L1 to L2. Returns true if the blob was marked
-    /// clean, false if it changed during the upload and stays dirty.
-    fn upload_one(&self, l2: &dyn BlobStore, claim: &Claim<'_>) -> Result<bool> {
+    /// Streams one blob from L1 to L2 under its claim. Returns
+    /// `Whole::Clean` if the blob was marked clean, `Whole::Dirty` if it
+    /// changed during the upload and stays dirty, and `Whole::InPlace`,
+    /// without touching L2, if chunk uploads write into its L2 blob: a
+    /// whole upload would replace that blob under them (the caller decided
+    /// before it had the claim, and another worker may have uploaded slots
+    /// since).
+    fn upload_one(&self, l2: &dyn BlobStore, claim: &Claim<'_>) -> Result<Whole> {
         let id = claim.id;
+        let cell = self.chunk_cell(id)?;
+        {
+            // Chunk uploads and sync points hold the claim while they
+            // create or use the L2 blob, so this holds until the claim
+            // goes.
+            let st = cell.lock();
+            if st.l2_blob || st.map.l2.any() || st.unsynced.l2.is_some() {
+                return Ok(Whole::InPlace);
+            }
+        }
         let before = self.meta.blob(id)?;
         if !before.in_l1 || !before.dirty {
-            return Ok(false);
+            return Ok(Whole::Dirty);
         }
         let src = match self.l1.open(id, false) {
             // A new empty file that nobody opened yet: L1 has no blob.
@@ -3948,7 +3984,6 @@ impl Tier {
             r => r?,
         };
         let started = Instant::now();
-        let cell = self.chunk_cell(id)?;
         // Every write that ends (or fails) after this point, and every
         // length change, moves the cell's generation counter on.
         let gen = cell.lock().next_gen;
@@ -3993,11 +4028,11 @@ impl Tier {
             Ok(true) => {
                 info!("tier: blob {id} written or opened for writing during upload, stays dirty");
                 raced(len);
-                return Ok(false);
+                return Ok(Whole::Dirty);
             }
             Err(Error::NotFound) => {
                 drop_copy();
-                return Ok(false);
+                return Ok(Whole::Dirty);
             }
             Err(e) => return Err(e),
         }
@@ -4012,6 +4047,7 @@ impl Tier {
         // changed L1 after the copy without changing `last_write`.
         let unchanged = |c: &chunked::ChunkCell, st: &chunked::ChunkState| {
             std::ptr::eq(c, &*cell)
+                && !st.l2_blob
                 && !c.unsaved.load(Ordering::SeqCst)
                 && st.next_gen == gen
                 && st.map.size == len
@@ -4024,7 +4060,7 @@ impl Tier {
             Ok(false) => {
                 info!("tier: blob {id} written during upload, stays dirty");
                 raced(len);
-                return Ok(false);
+                return Ok(Whole::Dirty);
             }
             Err(e) => {
                 // We cannot tell whether the update was applied.
@@ -4043,17 +4079,17 @@ impl Tier {
                 if let Some(m) = &self.metrics {
                     m.upload(id, len, started.elapsed(), false);
                 }
-                Ok(true)
+                Ok(Whole::Clean)
             }
             Err(Error::NotFound) => {
                 drop_copy();
-                Ok(false)
+                Ok(Whole::Dirty)
             }
             Ok(true) | Err(_) => {
                 info!("tier: blob {id} may have changed during upload, marking dirty again");
                 self.undo_layers(claim, dirty_again.into());
                 raced(len);
-                Ok(false)
+                Ok(Whole::Dirty)
             }
         }
     }
