@@ -147,10 +147,11 @@ of a file stays in L1. Reads of such a file take the punched chunks from L2
 without putting them back into L1. A write into a punched chunk first
 copies the chunk back from L2.
 
-Writes need L1 space. A write that brings the free space below `min_free`
-wakes the evictor and the uploads at once. A write that does not fit at all
-waits: uploads of `upload_early` files then skip `chunk_quiet`, and the
-evictor punches the uploaded chunks. After `write_wait_timeout` the write
+Writes need L1 space for the bytes they add; overwrites of bytes in L1 need
+none. A write that brings the free space below `min_free` wakes the evictor
+and the uploads at once, and below `min_free` uploads of `upload_early`
+files skip `chunk_quiet`. A write that does not fit at all waits for the
+evictor to punch the uploaded chunks. After `write_wait_timeout` the write
 fails with `ENOSPC`, or with `EIO` if the uploads to L2 fail.
 
 ## Usage

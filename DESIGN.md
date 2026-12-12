@@ -292,13 +292,14 @@ minus the space that other writes took and have not written yet, and takes
 its need in the same step, so concurrent writes cannot all count on the
 same free bytes. If the space left is below `min_free`, it wakes the
 evictor and the upload workers at once instead of leaving them to their
-next pass, so `min_free` can be small. A write that does not fit waits: while a write waits, the
-upload workers upload the dirty chunks of `upload_early` files without
-waiting for `chunk_quiet`, oldest write first, and the evictor counts the
-bytes the waiting writes need as used, so it punches the newly uploaded
-chunks. After `write_wait_timeout` the write fails with `ENOSPC`, or with
-`EIO` if the last chunk upload failed, which means L2 is erroring rather
-than slow.
+next pass, so `min_free` can be small. While the free space is below
+`min_free`, the upload workers upload the dirty chunks of `upload_early`
+files without waiting for `chunk_quiet`, oldest write first. A write that
+does not fit waits: the upload workers skip `chunk_quiet` then too, and the
+evictor counts the bytes the waiting writes need as used, so it punches the
+newly uploaded chunks. After `write_wait_timeout` the write fails with
+`ENOSPC`, or with `EIO` if the last upload (of a chunk or a whole file)
+failed, which means L2 is erroring rather than slow.
 
 `fallocate` does not allocate on L1. It records a reservation in the
 metadata. The evictor counts the part of a reservation that the file has not

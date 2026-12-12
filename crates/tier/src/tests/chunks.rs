@@ -1174,3 +1174,35 @@ fn the_gauges_count_dirty_chunks_and_only_the_l1_part_of_punched_blobs() {
     let used = format!("tierfs_l1_used_bytes {}", C + 1000);
     assert!(has_line(&m, &used), "{used}");
 }
+
+#[test]
+fn whole_blob_uploads_set_and_clear_the_upload_failure() {
+    let e = env();
+    e.l1.put(A, b"abc");
+    e.meta.add_blob(A, 3, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    e.l2.s.fail_writes.store(true, Ordering::SeqCst);
+    e.tier.upload_pass().unwrap();
+    assert!(e.meta.state(A).dirty);
+    assert!(e.tier.upload_failing.load(Ordering::SeqCst));
+    e.l2.s.fail_writes.store(false, Ordering::SeqCst);
+    e.tier.upload_pass().unwrap();
+    assert!(!e.meta.state(A).dirty);
+    assert!(!e.tier.upload_failing.load(Ordering::SeqCst));
+}
+
+#[test]
+fn early_uploads_skip_chunk_quiet_below_min_free() {
+    let mut c = cfg();
+    c.chunk_quiet = Duration::from_secs(3600);
+    let e = env_with(c.clone(), true, 1 << 40);
+    let _w = early_file(&e, &pattern(2 * CU, 3));
+    assert_eq!(e.tier.upload_pass().unwrap(), 0, "quiet chunks only");
+    drop(_w);
+    // The same with L1 below min_free.
+    c.min_free = 1 << 41;
+    let e = env_with(c, true, 1 << 40);
+    let _w = early_file(&e, &pattern(2 * CU, 3));
+    assert_eq!(e.tier.upload_pass().unwrap(), 1);
+    assert!(!e.meta.state(E).dirty);
+}

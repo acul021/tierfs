@@ -785,8 +785,9 @@ impl Tier {
 
     /// Uploads the dirty chunks of blob `id` into its L2 blob in place, one
     /// claim per chunk. With `early`, only chunks not written for
-    /// `chunk_quiet` (all of them while a write waits for space). Returns
-    /// the number of chunks it made clean.
+    /// `chunk_quiet` (all of them while a write waits for space, or while
+    /// L1 is below `min_free`). Returns the number of chunks it made
+    /// clean.
     pub(crate) fn upload_chunks(&self, l2: &dyn BlobStore, id: BlobId, early: bool) -> Result<u64> {
         let started = Instant::now();
         let cell = self.chunk_cell(id)?;
@@ -795,7 +796,8 @@ impl Tier {
             return Ok(0);
         };
         self.refresh_cell(&cell)?;
-        let pressed = self.space_waiters.load(Ordering::SeqCst) > 0;
+        let pressed =
+            self.space_waiters.load(Ordering::SeqCst) > 0 || self.low_space.load(Ordering::SeqCst);
         let quiet = if early && !pressed {
             self.cfg.chunk_quiet
         } else {

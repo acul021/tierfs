@@ -346,11 +346,13 @@
 //! it under one lock, so concurrent writes cannot all pass with the same
 //! free bytes; the grant is given back when the write is done. If the space
 //! left is below `min_free`, the write wakes the evictor and the upload
-//! workers at once. If the write does not fit, it waits: the upload workers
-//! then upload dirty chunks without waiting for `chunk_quiet`, and the
-//! evictor frees the bytes of the waiting writes on top of its target.
+//! workers at once; an upload pass that finds L1 below `min_free` uploads
+//! dirty chunks without waiting for `chunk_quiet`. If the write does not
+//! fit, it waits: the upload workers then skip `chunk_quiet` as well, and
+//! the evictor frees the bytes of the waiting writes on top of its target.
 //! After `write_wait_timeout` the write fails with `ENOSPC`, or with `EIO`
-//! if the last chunk upload failed (L2 is erroring rather than slow).
+//! if the last upload (of a chunk or a whole blob) failed (L2 is erroring
+//! rather than slow).
 //!
 //! Lock order with chunks: a state lock, then the cell table (`chunks`),
 //! then a cell's `st`; the cell table is never held while a cell is locked.
@@ -709,9 +711,13 @@ pub struct Tier {
     space_cv: Condvar,
     /// Last time a write woke the background workers.
     last_kick: Mutex<Option<Instant>>,
-    /// The last chunk upload failed (not cancelled). A write that times out
-    /// waiting for space then fails with EIO instead of ENOSPC.
+    /// The last upload (of a chunk or of a whole blob) failed (not
+    /// cancelled). A write that times out waiting for space then fails with
+    /// EIO instead of ENOSPC.
     upload_failing: AtomicBool,
+    /// The effective free space of L1 was below `min_free` at the start of
+    /// the last upload pass: early uploads ignore `chunk_quiet` then.
+    low_space: AtomicBool,
     stop: AtomicBool,
     sleep: Mutex<()>,
     sleep_cv: Condvar,
@@ -1340,6 +1346,7 @@ impl Tier {
             space_cv: Condvar::new(),
             last_kick: Mutex::new(None),
             upload_failing: AtomicBool::new(false),
+            low_space: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             sleep: Mutex::new(()),
             sleep_cv: Condvar::new(),
@@ -3275,6 +3282,16 @@ impl Tier {
             return Ok(0);
         };
         self.repair_all();
+        // Below `min_free`, early uploads do not wait for `chunk_quiet`
+        // either: uploaded chunks can be punched.
+        let low = match self.effective_free(0) {
+            Ok(free) => free < self.cfg.min_free,
+            Err(e) => {
+                debug!("tier: free space of L1 unknown: {e}");
+                false
+            }
+        };
+        self.low_space.store(low, Ordering::SeqCst);
         let mut done = 0;
         // Blobs under an `upload_early` rule: their quiet chunks, while
         // writers may still be at work.
@@ -3325,7 +3342,16 @@ impl Tier {
             let Some(claim) = self.try_claim(c.id) else {
                 continue;
             };
-            match self.upload_one(&**l2, &claim) {
+            let r = self.upload_one(&**l2, &claim);
+            // Like the chunk uploads: a waiting write that times out fails
+            // with EIO while uploads fail.
+            match &r {
+                Ok(_) => self.upload_failing.store(false, Ordering::SeqCst),
+                Err(Error::NotFound) => {}
+                Err(_) if self.stopping() => {}
+                Err(_) => self.upload_failing.store(true, Ordering::SeqCst),
+            }
+            match r {
                 Ok(true) => done += 1,
                 Ok(false) => {}
                 Err(e) => self.upload_failed(c.id, &e),
