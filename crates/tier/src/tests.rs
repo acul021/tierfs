@@ -489,6 +489,12 @@ struct FakeMeta {
     after_map_write: Mutex<Option<MapHook>>,
     /// Runs once, at the end of the next `punch_candidates`.
     after_punch_candidates: Mutex<Option<Hook>>,
+    /// Calls of `punch_allowed`.
+    punch_checks: AtomicUsize,
+    /// Runs once, after the `punch_allowed` call with this number (from 1)
+    /// computed its answer and released the fake's lock (the caller gets
+    /// the answer from before).
+    after_punch_allowed: Mutex<Option<(usize, Hook)>>,
     /// Calls of `make_durable`.
     durable: AtomicUsize,
     /// `make_durable` fails while set.
@@ -831,11 +837,25 @@ impl MetaStore for FakeMeta {
             .collect())
     }
     fn punch_allowed(&self, id: BlobId) -> Result<bool> {
-        let s = lock(&self.s);
-        if !s.blobs.contains_key(&id) {
-            return Err(Error::NotFound);
+        let r = {
+            let s = lock(&self.s);
+            if !s.blobs.contains_key(&id) {
+                return Err(Error::NotFound);
+            }
+            s.early_blob(id) && !s.strictly_pinned(id)
+        };
+        let n = self.punch_checks.fetch_add(1, Ordering::SeqCst) + 1;
+        let hook = {
+            let mut h = lock(&self.after_punch_allowed);
+            match h.as_ref() {
+                Some((at, _)) if *at == n => h.take(),
+                _ => None,
+            }
+        };
+        if let Some((_, h)) = hook {
+            h();
         }
-        Ok(s.early_blob(id) && !s.strictly_pinned(id))
+        Ok(r)
     }
     fn record_access(&self, id: BlobId, now: SystemTime) -> Result<()> {
         self.accesses.fetch_add(1, Ordering::SeqCst);

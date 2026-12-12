@@ -363,12 +363,14 @@
 //! in progress, is not being brought back, and is not the last chunk of
 //! the blob. The evictor holds the blob's claim and the cell's `punch` lock
 //! exclusively (it skips a blob that is being read), clears the `l1` bit in
-//! the metadata, and then punches. The punched bytes below the blob's
+//! the metadata, checks `MetaStore::punch_allowed` again (sets the bit back
+//! and stops if it fails), and then punches. The punched bytes below the blob's
 //! reservation do not count as outstanding (`outstanding_reservations`
 //! subtracts them, the reservation keeps its length). Only blobs that
 //! an inode with the `upload_early` option uses are punched, and none that a
 //! pinned inode without the option uses (`MetaStore::punch_allowed`, checked
-//! again under the claim before every chunk).
+//! again under the claim for every chunk, after its bit is cleared, so a
+//! pin that commits later finds the blob not wholly in L1 and fetches it).
 //! `ensure_l1` of a blob with punched chunks brings them back in place
 //! instead of fetching the whole blob (`fill_l1`, under the blob's claim, so
 //! no eviction deletes the L1 file meanwhile; if the blob left L1 whole by

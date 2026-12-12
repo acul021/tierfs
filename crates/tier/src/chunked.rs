@@ -1638,21 +1638,36 @@ impl Tier {
             if !file.has_data(a, b - a)? {
                 continue;
             }
-            // Checked again for every chunk: a rename or link since the
-            // candidate query may have put the blob under a pinned path
-            // without `upload_early`. One that comes after this check is
-            // followed by the pin thread's `ensure_l1`, which waits for
-            // this claim and then brings the punched chunks back.
-            if !self.meta.punch_allowed(id)? {
-                debug!("tier: chunks of {id} may not be punched any more");
-                break;
-            }
             // Out of L1 in the metadata first: after a crash between the
             // two steps the chunk is read from L2, which has it.
             st.map.l1.set(k, false);
             if let Err(e) = self.meta.write_chunks(id, &st.map, None) {
                 st.map.l1.set(k, true);
                 return Err(e);
+            }
+            // Checked again for every chunk, after the chunk left L1 in the
+            // metadata: a rename or link since the candidate query may have
+            // put the blob under a pinned path without `upload_early`. One
+            // that commits before this check keeps the chunk in L1 (it is
+            // not punched yet). One that commits after it is followed by the
+            // pin thread, which then sees the blob not wholly in L1 and runs
+            // `ensure_l1`; that waits for this claim and brings the punched
+            // chunks back. Checked before the write, a rename committing in
+            // between would leave the pin thread looking at `in_l1` still
+            // set. A failed check counts as a refusal.
+            let allowed = self.meta.punch_allowed(id);
+            if !matches!(allowed, Ok(true)) {
+                debug!("tier: chunks of {id} may not be punched any more");
+                st.map.l1.set(k, true);
+                if let Err(e) = self.meta.write_chunks(id, &st.map, None) {
+                    // Memory never has more than the metadata: the chunk
+                    // counts as out of L1 (L2 has it) until a fill.
+                    st.map.l1.set(k, false);
+                    cell.set_holes(&st);
+                    return Err(e);
+                }
+                allowed?;
+                break;
             }
             cell.set_holes(&st);
             if let Err(e) = file.punch_hole(a, b - a) {

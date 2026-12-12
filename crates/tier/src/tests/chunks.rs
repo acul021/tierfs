@@ -869,6 +869,48 @@ fn the_second_stage_checks_the_blob_again_before_it_punches() {
     drop(w);
 }
 
+#[test]
+fn a_pin_that_commits_while_a_chunk_is_punched_ends_with_the_blob_in_l1() {
+    // The rename to a pinned path without the option commits right after
+    // one of the checks of the punch loop (check 1 is the one before the
+    // loop). The pin thread, queued by the rename, fetches the blob only if
+    // it is not wholly in L1 at that moment, as `fetch_pinned_entry` does.
+    for at in 2..=4 {
+        let e = env();
+        let data = pattern(3 * CU + 1000, 3);
+        let w = early_file(&e, &data);
+        e.tier.upload_pass().unwrap();
+        e.meta.punch_checks.store(0, Ordering::SeqCst);
+        let saw_in_l1 = Arc::new(AtomicBool::new(true));
+        {
+            let (meta, saw) = (Arc::clone(&e.meta), Arc::clone(&saw_in_l1));
+            *lock(&e.meta.after_punch_allowed) = Some((
+                at,
+                Box::new(move || {
+                    meta.set_early(EINO, false);
+                    meta.set_policy(EINO, Policy::Pinned);
+                    saw.store(meta.blob(E).unwrap().in_l1, Ordering::SeqCst);
+                }),
+            ));
+        }
+        e.tier.punch_pass(u64::MAX, 0).unwrap();
+        assert!(
+            lock(&e.meta.after_punch_allowed).is_none(),
+            "check {at} not reached"
+        );
+        if !saw_in_l1.load(Ordering::SeqCst) {
+            e.tier.ensure_l1(E).expect("ensure_l1");
+        }
+        assert!(
+            e.meta.map(E).l1.all(),
+            "check {at}: {:?}",
+            bits(&e.meta.map(E).l1)
+        );
+        assert_eq!(e.l1.get(E).as_deref(), Some(&data[..]), "check {at}");
+        drop(w);
+    }
+}
+
 /// A clean tiered `upload_early` file with its first three chunks punched
 /// and no open handle.
 fn punched_tiered_file(e: &Env, data: &[u8]) {

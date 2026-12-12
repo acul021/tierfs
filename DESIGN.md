@@ -366,11 +366,14 @@ L1 and L2, not dirty, with no write in progress, and not the last chunk of
 the blob. It takes blobs by their last access, oldest first, and within a
 blob the chunk uploaded first. It only punches blobs that a file with
 `upload_early` uses, and skips those that a pinned file without the option
-uses; it checks this again before every chunk, so a rename to such a path
-stops it. For each chunk it clears the `l1` bit in the metadata
-first, durably, and then punches the range (`fallocate` with
+uses. For each chunk it clears the `l1` bit in the metadata first,
+durably, then checks this again, and only then punches the range (`fallocate` with
 `FALLOC_FL_PUNCH_HOLE`), so after a crash or power failure in between the
-chunk is read from L2, which has it. The
+chunk is read from L2, which has it. A rename or link to a pinned path
+without the option that commits before the check stops the stage, and the
+chunk goes back into L1 in the metadata, unpunched. One that commits after
+the check finds the blob no longer wholly in L1, so the pin thread it
+queues brings the chunk back (it waits for the evictor's claim). The
 evictor holds the blob's claim and an exclusive lock that every read of the
 blob's L1 file holds shared, so no read sees a chunk vanish between its
 choice of L1 and its read. A blob that is being read is skipped for that
