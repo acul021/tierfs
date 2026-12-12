@@ -892,13 +892,24 @@ The waits, with what the waiting thread holds:
   points after it let go of `reserving` (`with_synced_room`). It holds
   no state lock and no claim then, at most a truncation's resize hold,
   which is above the claims, and no claim holder waits for a resize
-  hold. So it waits for the claim of each blob with sync work: another
-  thread's sync point or upload of the blob may hold it and make the
-  chunks clean a moment later. It does not wait for the claim of a fetch
-  (a fetch that no thread runs yet may need a fetch worker). It repeats
-  the sync points and the space check while a round made a chunk clean
-  or waited for a claim, up to `write_wait_timeout`, and fails with
-  `ENOSPC` after a round that did neither.
+  hold. Each round first runs the sync point of every blob with sync
+  work whose claim is free now and that has a chunk the sync point
+  would make clean, without waiting, and runs the space check again if
+  that made a chunk clean. So a busy blob does not hold up another one
+  whose sync point frees room at once. Only then, if the check still
+  fails, it waits for the claim of a blob that another job holds:
+  another thread's sync point or upload of the blob may make its chunks
+  clean a moment later. Each wait ends when such a claim is released,
+  after 100 ms (`FETCH_WAIT`), or on shutdown, and is followed by the
+  space check and a new round. It does not wait for the claim of a
+  fetch (a fetch that no thread runs yet may need a fetch worker). A
+  blob whose sync point made nothing clean is skipped for the rest of
+  the call until a write or an upload changes its state, so rounds do
+  not repeat syncs of L2 that commit nothing. It fails with `ENOSPC`
+  after a round that made nothing clean and found no claim to wait for,
+  or at `write_wait_timeout`: a claim that stays busy can stall the
+  write for that long, in waits of 100 ms. A shutdown wakes it and it
+  fails with an "interrupted by shutdown" error (`EIO`).
 - A fetch's runner and its readers wait for chunks that another of them
   copies, and the end of a fetch waits for the readers inside it; they
   hold no lock while they copy. `ensure_l1` waits for a fetch it joined.

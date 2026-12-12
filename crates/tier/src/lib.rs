@@ -464,8 +464,10 @@
 //! under `reserving`: the eviction of `make_room` and `reserve` takes only
 //! what is clean and wakes the evictor, and a write-side caller that
 //! fails for space runs the sync points holding nothing (at most a
-//! truncation's hold), waiting for each blob's claim up to
-//! `write_wait_timeout`, and tries again (`with_synced_room`). A
+//! truncation's hold) and tries again (`with_synced_room`): first those
+//! of the blobs whose claim is free, then, if that freed nothing, it waits
+//! for a busy claim in steps of 100 ms and tries again, for up to
+//! `write_wait_timeout` in all (a shutdown ends the wait). A
 //! truncation's hold comes before the state lock (or is taken under it
 //! without waiting for another hold); a fill holds no
 //! state lock and waits for no claim while it runs, and a fill under a
@@ -913,6 +915,10 @@ pub struct Tier {
     /// Threads waiting for `reserving` (tests only).
     #[cfg(test)]
     reserving_waiters: AtomicUsize,
+    /// Waits of `with_synced_room` for a claim held by another job (tests
+    /// only).
+    #[cfg(test)]
+    room_waits: AtomicUsize,
     /// Eviction passes of the eviction thread (tests only).
     #[cfg(test)]
     evict_passes: AtomicUsize,
@@ -1625,6 +1631,8 @@ impl Tier {
             #[cfg(test)]
             reserving_waiters: AtomicUsize::new(0),
             #[cfg(test)]
+            room_waits: AtomicUsize::new(0),
+            #[cfg(test)]
             evict_passes: AtomicUsize::new(0),
             reserving: Mutex::new(()),
             chunks: Mutex::new(HashMap::new()),
@@ -1763,6 +1771,12 @@ impl Tier {
         {
             let _g = lock(&self.fetch);
             self.fetch_cv.notify_all();
+        }
+        {
+            // A write-side caller that waits for a claim (`with_synced_room`)
+            // gives up now.
+            let _g = lock(&self.busy);
+            self.busy_cv.notify_all();
         }
         self.space_freed();
         let handles: Vec<_> = lock(&self.workers).drain(..).collect();
@@ -2963,27 +2977,24 @@ impl Tier {
         self.new_claim(&mut busy, id)
     }
 
-    /// The claim of `id` for a sync point of `with_synced_room`: waits for
-    /// the holder until `deadline`, but not for a fetch (a fetch that no
-    /// thread runs yet may need a fetch worker, and a fetched blob has no
-    /// uploads that wait for a sync point). `None` if it gave up, on
-    /// shutdown too. `waited` tells whether the claim was held.
-    fn claim_until(&self, id: BlobId, deadline: Instant, waited: &mut bool) -> Option<Claim<'_>> {
+    /// Waits until the claim of one of `ids` is released or turns into a
+    /// fetch, until `until`, or until shutdown (`with_synced_room`).
+    fn wait_claims_change(&self, ids: &[BlobId], until: Instant) {
+        #[cfg(test)]
+        self.room_waits.fetch_add(1, Ordering::SeqCst);
         let mut busy = lock(&self.busy);
         loop {
-            match busy.get(&id) {
-                None => return Some(self.new_claim(&mut busy, id)),
-                Some(e) if e.fetch.is_some() || e.starting => return None,
-                Some(_) => {}
-            }
-            *waited = true;
+            let held = ids.iter().all(|id| {
+                busy.get(id)
+                    .is_some_and(|e| e.fetch.is_none() && !e.starting)
+            });
             let now = Instant::now();
-            if self.stopping() || now >= deadline {
-                return None;
+            if !held || self.stopping() || now >= until {
+                return;
             }
             busy = self
                 .busy_cv
-                .wait_timeout(busy, deadline - now)
+                .wait_timeout(busy, until - now)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
@@ -3212,33 +3223,45 @@ impl Tier {
     /// clean. So a write that needs a fetch, a fill or a copy on write does
     /// not fail for space that only a sync point frees.
     ///
-    /// The sync points wait for the claim of their blob (`claim_until`):
-    /// another thread's sync point or upload of the blob may hold it and
-    /// make its chunks clean a moment later. The caller holds no state
-    /// lock and no claim, at most a truncation's resize hold, and no claim
-    /// holder waits for a resize hold (DESIGN.md, "Locks and waits"). It
-    /// repeats while a round made a chunk clean or waited for a claim and
-    /// sync work is left, until `write_wait_timeout`; a round that did
-    /// neither ends it, so it never spins.
+    /// The caller holds no state lock and no claim, at most a truncation's
+    /// resize hold, and no claim holder waits for a resize hold (DESIGN.md,
+    /// "Locks and waits"). Each round first runs the sync point of every
+    /// blob whose claim is free now (`sync_for_room`), so a busy blob does
+    /// not hold up one that frees room at once. If that made a chunk clean,
+    /// it runs `f` again. If not, it waits for the claim of a blob that
+    /// another job holds (its upload or sync point may make chunks clean a
+    /// moment later), for at most `FETCH_WAIT` per wait, then runs `f` and
+    /// a new round. A blob whose sync point made nothing clean is not
+    /// synced again in the same call until a write or an upload changes
+    /// it. It fails with `NoSpace` after a round that made nothing clean
+    /// with no claim to wait for, or at `write_wait_timeout`: a busy claim
+    /// can stall the caller for that long, in steps of `FETCH_WAIT`, but
+    /// it never syncs in a loop without waiting. A shutdown ends the wait
+    /// at once with an "interrupted by shutdown" error.
     fn with_synced_room<T>(&self, f: impl Fn() -> Result<T>) -> Result<T> {
         let mut deadline = None;
+        let mut tried = HashMap::new();
         loop {
             match f() {
                 Err(Error::NoSpace) if self.has_sync_work() => {
                     let deadline = *deadline
                         .get_or_insert_with(|| Instant::now() + self.cfg.write_wait_timeout);
-                    if Instant::now() >= deadline || self.stopping() {
+                    if self.stopping() {
+                        return Err(Error::Other("interrupted by shutdown".into()));
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
                         return Err(Error::NoSpace);
                     }
                     debug!("tier: L1 lacks room, running the pending sync points first");
-                    let mut waited = false;
-                    let (_, chunks) = self
-                        .sync_pending_with(tierfs_metrics::SyncReason::Evict, |id| {
-                            self.claim_until(id, deadline, &mut waited)
-                        });
-                    if chunks == 0 && !waited {
+                    let (chunks, busy) = self.sync_for_room(&mut tried);
+                    if chunks > 0 {
+                        continue;
+                    }
+                    if busy.is_empty() {
                         return Err(Error::NoSpace);
                     }
+                    self.wait_claims_change(&busy, deadline.min(Instant::now() + FETCH_WAIT));
                 }
                 r => return r,
             }

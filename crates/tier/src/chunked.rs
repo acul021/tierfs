@@ -58,6 +58,19 @@ pub(crate) struct Unsynced {
     pub(crate) since: Option<Instant>,
 }
 
+/// The state of a cell that a sync point for room (`sync_for_room`) left
+/// behind without making a chunk clean: the generation counter (a write
+/// moves it), the bytes uploaded since the last sync of L2 and the number
+/// of uploaded slots that wait for a sync point (an upload changes them).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct RoomMark(u64, u64, u64);
+
+impl RoomMark {
+    fn of(st: &ChunkState) -> Self {
+        RoomMark(st.next_gen, st.unsynced.bytes, st.touched.count_ones())
+    }
+}
+
 pub(crate) struct ChunkState {
     pub(crate) map: ChunkMap,
     pub(crate) mem: Vec<ChunkMem>,
@@ -1708,6 +1721,56 @@ impl Tier {
             }
         }
         (clean, chunks)
+    }
+
+    /// One round of the sync points of `with_synced_room`. Runs the sync
+    /// point of every blob with sync work whose claim is free now and that
+    /// has a chunk the sync point would make clean (`ChunkState::cleanable`;
+    /// without one it would sync L2 and commit nothing). It skips a blob
+    /// whose sync point in an earlier round of the same call made nothing
+    /// clean while its state is the same as after that sync point (`tried`):
+    /// no write and no upload of it came since. Waits for no claim.
+    /// Returns the number of chunks it made clean, and the blobs whose
+    /// claim another job (not a fetch) holds: their upload or sync point
+    /// may make chunks clean a moment later.
+    pub(crate) fn sync_for_room(
+        &self,
+        tried: &mut HashMap<BlobId, RoomMark>,
+    ) -> (u64, Vec<BlobId>) {
+        let (mut chunks, mut busy) = (0, Vec::new());
+        for cell in self.sync_cells() {
+            let id = cell.id;
+            let Some(claim) = self.try_claim(id) else {
+                if self.non_fetch_claim_held(id) {
+                    busy.push(id);
+                }
+                continue;
+            };
+            let mark = {
+                let st = cell.lock();
+                if !(0..st.map.count()).any(|k| st.cleanable(k)) {
+                    continue;
+                }
+                RoomMark::of(&st)
+            };
+            if tried.get(&id) == Some(&mark) {
+                continue;
+            }
+            match self.sync_blob(&claim, &cell, SyncReason::Evict) {
+                Ok(n) if n > 0 => {
+                    chunks += n;
+                    tried.remove(&id);
+                }
+                Ok(_) | Err(Error::NotFound) => {
+                    tried.insert(id, RoomMark::of(&cell.lock()));
+                }
+                Err(e) => {
+                    warn!("tier: sync point of {id} failed: {e}");
+                    tried.insert(id, RoomMark::of(&cell.lock()));
+                }
+            }
+        }
+        (chunks, busy)
     }
 
     /// A sync point of blob `id` for an application's `fsync`, if uploads

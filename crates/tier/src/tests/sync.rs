@@ -435,6 +435,130 @@ fn a_write_side_retry_waits_for_another_threads_sync_point() {
     drop(w);
 }
 
+const A: BlobId = BlobId(0xa);
+const AINO: Ino = 9;
+
+/// Blobs `A` and `E`, each with four chunks uploaded that wait for a sync
+/// point while their writers are open.
+fn two_pending(e: &Env) -> (Arc<Handle>, Arc<Handle>) {
+    let data = pattern(3 * CU + 100, 30);
+    let wa = early_empty(e, A, AINO);
+    let we = early_empty(e, E, EINO);
+    wa.write_at(&data, 0).expect("write");
+    we.write_at(&data, 0).expect("write");
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(dirty(e, A), vec![true; 4]);
+    assert_eq!(dirty(e, E), vec![true; 4]);
+    (wa, we)
+}
+
+/// Records the blobs that sync points reach `step` for, and fails the
+/// step for the blobs in `fail`.
+fn record_step(e: &Env, step: SyncStep, fail: &[BlobId]) -> Arc<Mutex<Vec<BlobId>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (s, fail) = (Arc::clone(&seen), fail.to_vec());
+    let hook: SyncHook = Arc::new(move |id: BlobId, at: SyncStep| {
+        if at == step {
+            lock(&s).push(id);
+            if fail.contains(&id) {
+                return Err(Error::Other("injected failure".into()));
+            }
+        }
+        Ok(())
+    });
+    *lock(&e.tier.sync_hook) = Some(hook);
+    seen
+}
+
+/// A write-side caller that fails for space while another job holds the
+/// claim of one blob with sync work runs the sync point of another blob
+/// whose claim is free first, and gets the room from it without waiting
+/// for the busy claim.
+#[test]
+fn a_busy_claim_does_not_hold_up_the_sync_point_of_another_blob() {
+    let mut c = cfg();
+    c.write_wait_timeout = Duration::from_secs(30);
+    let (e, m) = sparse_env(c, 8 * C);
+    let (wa, we) = two_pending(&e);
+    let synced = record_step(&e, SyncStep::L2, &[]);
+    let held = e.tier.try_claim(A).expect("claim of A");
+    e.tier
+        .with_synced_room(|| {
+            let _serial = e.tier.lock_reserving();
+            e.tier.make_room(3 * C)
+        })
+        .expect("room from the sync point of E");
+    drop(held);
+    assert_eq!(e.tier.room_waits.load(Ordering::SeqCst), 0, "no wait");
+    assert_eq!(*lock(&synced), vec![E]);
+    assert_eq!(syncs(&m, SyncReason::Evict), 1);
+    assert_eq!(dirty(&e, E), vec![false; 4]);
+    assert_eq!(dirty(&e, A), vec![true; 4]);
+    assert!(e.l1.punched(E) > 0);
+    drop((wa, we));
+}
+
+/// While a busy claim keeps a write-side caller waiting, its later rounds
+/// do not run the sync point of a blob again whose sync point made
+/// nothing clean and that no write or upload changed since.
+#[test]
+fn rounds_do_not_sync_a_blob_again_that_made_no_progress() {
+    let mut c = cfg();
+    c.write_wait_timeout = Duration::from_millis(600);
+    let (e, _m) = sparse_env(c, 8 * C);
+    let (wa, we) = two_pending(&e);
+    let commits = record_step(&e, SyncStep::Commit, &[E]);
+    let held = e.tier.try_claim(A).expect("claim of A");
+    let r = e.tier.with_synced_room(|| {
+        let _serial = e.tier.lock_reserving();
+        e.tier.make_room(100 * C)
+    });
+    drop(held);
+    assert!(matches!(r, Err(Error::NoSpace)), "{r:?}");
+    assert!(
+        e.tier.room_waits.load(Ordering::SeqCst) >= 2,
+        "several rounds"
+    );
+    assert_eq!(*lock(&commits), vec![E], "E synced once");
+    assert_eq!(dirty(&e, E), vec![true; 4]);
+    drop((wa, we));
+}
+
+/// A shutdown wakes a write-side caller that waits for a busy claim, and
+/// it fails as interrupted instead of waiting out `write_wait_timeout`.
+#[test]
+fn shutdown_wakes_a_caller_that_waits_for_a_claim() {
+    let mut c = cfg();
+    c.write_wait_timeout = Duration::from_secs(3600);
+    let (e, _m) = sparse_env(c, 8 * C);
+    let (wa, we) = two_pending(&e);
+    // E's sync point makes nothing clean: only A's claim is left to wait
+    // for.
+    let _commits = record_step(&e, SyncStep::Commit, &[E]);
+    let held = e.tier.try_claim(A).expect("claim of A");
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| {
+            e.tier.with_synced_room(|| {
+                let _serial = e.tier.lock_reserving();
+                e.tier.make_room(100 * C)
+            })
+        });
+        while e.tier.room_waits.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // The shutdown's own sync points wait for A's claim.
+        let stop = s.spawn(|| e.tier.shutdown());
+        let r = waiter.join().expect("waiter");
+        assert!(
+            matches!(&r, Err(Error::Other(msg)) if msg.contains("shutdown")),
+            "{r:?}"
+        );
+        drop(held);
+        stop.join().expect("shutdown");
+    });
+    drop((wa, we));
+}
+
 /// A write that waits for space while the uploaded chunks of a file with
 /// a writer wait for a sync point: the evictor runs the sync point in its
 /// own pass, outside `reserving`, punches the chunks, and the write goes
