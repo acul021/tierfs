@@ -31,8 +31,9 @@
 //! stores the bits the tier engine computed.
 //!
 //! Inodes carry an `early` flag next to their policy: an inode with a path
-//! under a rule with `upload_early` (`PolicyResolver::upload_early_for`).
-//! `retag` maintains it like the policy.
+//! under a rule with `upload_early` (`PolicyResolver::upload_early_for`)
+//! and no path that is pinned without the option (hard links). `retag`
+//! maintains it like the policy.
 //!
 //! `refs` and `pinned_refs` of a blob are not stored. They are computed from
 //! `inodes` with an index on `(blob, policy)`, so no counter can drift.
@@ -1520,10 +1521,18 @@ impl MetaStore for SqliteMeta {
                 } else {
                     Policy::Tiered
                 };
+                // A path pinned without the option wins over the option of
+                // another path (hard links): that file stays whole in L1.
                 let early = if paths.is_empty() {
                     None
                 } else {
-                    Some(paths.iter().any(|p| resolver.upload_early_for(p)))
+                    Some(
+                        paths.iter().any(|p| resolver.upload_early_for(p))
+                            && !paths.iter().any(|p| {
+                                resolver.policy_for(p) == Policy::Pinned
+                                    && !resolver.upload_early_for(p)
+                            }),
+                    )
                 };
                 let was_early: bool = early_of.query_row([size_i64(cur)?], |r| r.get(0))?;
                 let early = early.unwrap_or(was_early);

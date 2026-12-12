@@ -405,8 +405,9 @@ pub trait MetaStore: Send + Sync {
     /// Recomputes the policy of `ino` and everything below it with
     /// `resolver` (an inode is Pinned if any of its paths is) and updates the
     /// pinned_refs of the affected blobs. It also recomputes whether each
-    /// inode uploads early (`PolicyResolver::upload_early_for` of any of its
-    /// paths).
+    /// inode uploads early: some path of it is under `upload_early`
+    /// (`PolicyResolver::upload_early_for`), and none is pinned without
+    /// it.
     fn retag(&self, ino: Ino, resolver: &dyn PolicyResolver) -> Result<()>;
 
     // -- blobs --

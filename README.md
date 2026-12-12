@@ -142,7 +142,9 @@ If evicting whole files does not free enough, a second stage punches
 uploaded, unchanged 4 MiB chunks out of the L1 files that stay (with
 `fallocate` hole punching): files by their last access, oldest first, and
 within a file the chunk uploaded first. This also applies to pinned files
-under an `upload_early` rule, never to other pinned files. The last chunk
+under an `upload_early` rule, never to other pinned files (a file with a
+hard link under a pinned path without the option counts as one of those).
+The last chunk
 of a file stays in L1. Reads of such a file take the punched chunks from L2
 without putting them back into L1. A write into a punched chunk first
 copies the chunk back from L2.

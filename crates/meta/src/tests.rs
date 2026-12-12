@@ -1104,8 +1104,15 @@ fn early_flag_and_candidates() {
     assert!(m.early_upload_candidates(10).unwrap().is_empty());
     assert!(m.punch_candidates(10).unwrap().is_empty());
     assert!(!m.punch_allowed(aid).unwrap());
-    // A hard link into the early path brings it back.
+    // A hard link into the early path does not bring it back: the plain
+    // pinned path keeps the file whole.
     m.link(a, inbox, os("a2")).unwrap();
+    m.retag(a, &r).unwrap();
+    assert!(m.early_upload_candidates(10).unwrap().is_empty());
+    assert!(m.punch_candidates(10).unwrap().is_empty());
+    assert!(!m.punch_allowed(aid).unwrap());
+    // Without the plain pinned path it is early again.
+    m.unlink(hold, os("a")).unwrap();
     m.retag(a, &r).unwrap();
     assert_eq!(ids(m.early_upload_candidates(10).unwrap()), vec![aid]);
     assert!(m.punch_allowed(aid).unwrap());

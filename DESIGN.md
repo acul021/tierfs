@@ -52,7 +52,10 @@ uploaded yet: uploaded chunks are cache and may leave L1 under space
 pressure.
 
 The metadata stores the effective policy on each inode, and whether the
-inode uploads early (any of its paths under an `upload_early` rule). A
+inode uploads early: some path under an `upload_early` rule, and no path
+pinned without the option. A file with a hard link under each kind of
+path is pinned without early uploads, so its chunks are neither uploaded
+early nor punched. A
 rename, a link or a change of the rules retags the affected subtree. At startup tierfs retags
 the whole tree, so a changed config takes effect on the next start. A file
 with several hard links is pinned if any of its paths is pinned.
