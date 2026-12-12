@@ -9,7 +9,7 @@
 #   tests/e2e_noop.sh                      build the binary with cargo, test
 #   TIERFS_BIN=/path/to/tierfs tests/e2e_noop.sh   use an existing binary
 #   E2E_KEEP=1 tests/e2e_noop.sh           keep the work dir on success
-#   E2E_KNOWN_BUGS=1 tests/e2e_noop.sh     also run the known bugs (fails)
+#   E2E_KNOWN_BUGS=1 tests/e2e_noop.sh     also run operations marked as known bugs
 #
 # Files in five states, one file per state and operation:
 #   ev  /a    tiered, clean, evicted (only in L2)

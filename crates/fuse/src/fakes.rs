@@ -834,6 +834,8 @@ pub struct FakeTier {
     /// Evictable L1 bytes and `min_free` that `layer_spaces` reports.
     pub evictable: AtomicU64,
     pub min_free: AtomicU64,
+    /// `keep_len` fails (as when the blob row went away in a race).
+    pub keep_len_fails: AtomicBool,
 }
 
 /// Open handle count per blob, and blobs to delete at their release.
@@ -864,6 +866,7 @@ impl FakeTier {
             with_l2: AtomicBool::new(false),
             evictable: AtomicU64::new(0),
             min_free: AtomicU64::new(0),
+            keep_len_fails: AtomicBool::new(false),
         }
     }
 
@@ -969,6 +972,9 @@ impl Engine for FakeTier {
     type Handle = FakeHandle;
 
     fn keep_len(&self, ino: Ino, len: u64) -> Result<bool> {
+        if self.keep_len_fails.load(Ordering::SeqCst) {
+            return Err(Error::NotFound);
+        }
         let id = self.meta.blob_of(ino)?;
         if self.meta.blob(id)?.size != len {
             return Ok(false);

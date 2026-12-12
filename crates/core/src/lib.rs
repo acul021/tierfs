@@ -300,6 +300,19 @@ pub struct SetAttr {
     pub mtime: Option<SystemTime>,
 }
 
+impl SetAttr {
+    /// True if no field is set: a `setattr` with it changes nothing, not
+    /// even the ctime.
+    pub fn is_empty(&self) -> bool {
+        self.size.is_none()
+            && self.perm.is_none()
+            && self.uid.is_none()
+            && self.gid.is_none()
+            && self.atime.is_none()
+            && self.mtime.is_none()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirEntry {
     pub ino: Ino,

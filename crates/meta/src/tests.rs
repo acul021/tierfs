@@ -539,6 +539,18 @@ fn setattr_changes_fields_and_shared_sizes() {
     ));
 }
 
+/// A setattr that sets nothing changes nothing, not even the ctime.
+#[test]
+fn an_empty_setattr_keeps_the_ctime() {
+    let m = meta();
+    let f = mkfile(&m, ROOT_INO, "f", Policy::Tiered);
+    let before = m.getattr(f).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let attr = m.setattr(f, &SetAttr::default()).unwrap();
+    assert_eq!((attr.mtime, attr.ctime), (before.mtime, before.ctime));
+    assert_eq!(m.getattr(f).unwrap().ctime, before.ctime);
+}
+
 #[test]
 fn record_write_and_l1_bytes() {
     let m = meta();

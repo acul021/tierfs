@@ -117,7 +117,9 @@ whole blob is fetched into L1 in the background when
 - a second episode starts within `admit_window` after the previous one
   ended, or
 - one episode has read more than `admit_bytes`, or
-- a pinned file uses the blob.
+- a pinned file uses the blob. A file that only `upload_early` rules pin
+  does not count here: its punched chunks stay out of L1, and its reads
+  follow the two rules above.
 
 Even then it stays on L2 if it is larger than `max_fetch_fraction` of the
 L1 filesystem, or if it does not fit into the free L1 space minus
@@ -127,10 +129,15 @@ once per `episode_gap`. tierfs keeps the episodes of up to 100,000 blobs in
 memory and forgets the least recently read ones beyond that, and all of
 them on restart.
 
-Writes are different: opening an evicted file for writing fetches the whole
-blob first, without the episode rule. If it does not fit into L1, the open
-fails with `ENOSPC` instead of filling the disk. The same holds for the copy
-that the first write to a shared file makes (copy on write).
+Writes are different: the first write to an evicted file fetches the
+whole blob first, without the episode rule. If it does not fit into L1, the
+write fails with `ENOSPC` instead of filling the disk. The same holds for
+the copy that the first write to a shared file makes (copy on write).
+Opening a file for writing fetches nothing by itself: until the first
+write, the open file reads like one opened for reading. So `touch`,
+`fsync`, `fallocate` inside the size and a truncation to the current size
+leave an evicted file in L2. A truncation to another size and `fallocate`
+past the end count as writes.
 
 The evictor evicts clean, uploaded, tiered files also while they are open
 for reading. Their handles notice it on their next read and continue from
@@ -311,7 +318,10 @@ that nothing else writes to. tierfs relies on this in these places:
   zeros), `FALLOC_FL_KEEP_SIZE` only reserves, other modes return
   `EOPNOTSUPP`. A file that shares its blob with a copy is made private
   first. A truncation cuts the reservation down, and it is dropped when the
-  blob is evicted from L1 or deleted.
+  blob is evicted from L1 or deleted. A file that is not in L1 at all needs
+  no reservation inside its size, which is in L2: `fallocate` there
+  records nothing and fetches nothing. Past the end of such a file it
+  fetches the file first.
 - `fallocate` checks against the effective free space: it returns `ENOSPC`
   when `free - outstanding - request` would drop below `min_free` after
   evicting everything evictable, even if the disk physically has room. This
@@ -399,8 +409,8 @@ The CI workflow has three jobs:
   `cargo clippy --workspace --all-targets --all-features -- -D warnings`.
 - `test` runs `cargo test --workspace --all-features`.
 - `mount` installs `fuse3`, checks that `/dev/fuse` exists, runs the ignored
-  mount tests (`cargo test --workspace --all-features -- --ignored --skip
-  noop`), builds the `tierfs` binary and runs `tests/e2e.sh` and
+  mount tests (`cargo test --workspace --all-features -- --ignored`),
+  builds the `tierfs` binary and runs `tests/e2e.sh` and
   `tests/e2e_noop.sh` with `TIERFS_BIN` set to the debug binary.
 
 The `mount` job is required. GitHub-hosted Ubuntu runners are virtual
@@ -595,10 +605,12 @@ database you moved aside until you are sure nothing is missing.
 
 This is a draft. Among others:
 
-- Truncating an evicted or shared file fetches or copies it first. If an
-  evicted file does not fit into L1, the truncation fails with `ENOSPC`.
-  A truncation to the size the file has changes nothing and fetches
-  nothing, but opening an evicted file for writing fetches it.
+- Truncating an evicted or shared file to another size fetches or copies
+  it first. If an evicted file does not fit into L1, the truncation fails
+  with `ENOSPC`. A truncation to the size the file has changes nothing
+  and fetches nothing.
+- `fallocate` inside the size of an evicted file promises no L1 space: the
+  first write after it fetches the file and can fail with `ENOSPC`.
 - `readdir` offsets are positions, so entries added or removed between two
   calls on one open directory can be skipped or repeated.
 - A fetch brings a whole file back into L1. Eviction punches chunks only
@@ -611,9 +623,9 @@ This is a draft. Among others:
 
 ```sh
 cargo test --workspace --all-features
-cargo test --workspace --all-features -- --ignored --skip noop   # mount tests
-tests/e2e.sh                                          # real mount in a temp dir
-tests/e2e_noop.sh                                     # operations that change no data
+cargo test --workspace --all-features -- --ignored   # mount tests
+tests/e2e.sh                                         # real mount in a temp dir
+tests/e2e_noop.sh                                    # operations that change no data
 ```
 
 `tests/e2e.sh` needs `/dev/fuse`, `fusermount3`, `curl` and `sha256sum`. It
@@ -631,10 +643,11 @@ and written within `upload_delay`. The engine suite is in
 `crates/tier/src/tests/noop.rs`, the FUSE suite in
 `crates/fuse/src/noop_tests.rs` (feature `real-tier`), and
 `tests/e2e_noop.sh` makes the same syscalls on a real mount (it also needs
-`python3`). Known bugs and documented costs that the property flags are
-ignored tests whose reason starts with `bug:` or `design:`. They fail by
-intent, which is why the mount tests skip the modules named `noop`.
-`E2E_KNOWN_BUGS=1 tests/e2e_noop.sh` runs the known bugs on the mount.
+`python3`). `ftruncate` and `open(O_TRUNC)` may move the mtime and ctime,
+as on Linux; `truncate(2)` on a path to the current size moves neither. A
+known bug can be marked in the suites as an ignored test whose reason
+starts with `bug:`, and in `tests/e2e_noop.py` with a reason that
+`E2E_KNOWN_BUGS=1 tests/e2e_noop.sh` runs. None is marked now.
 
 ## License
 

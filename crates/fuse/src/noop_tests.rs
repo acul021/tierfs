@@ -9,9 +9,6 @@
 //! compares: the files of both stores (length, mtime, allocated blocks and,
 //! for L2, a hash of the bytes), the blob's chunk bits and write time, the
 //! inode's times, and the engine's upload, fetch and refill counters.
-//! Known bugs are `#[ignore = "bug: ..."]` tests that assert the wanted
-//! behaviour; documented costs that the property still flags are
-//! `#[ignore = "design: ..."]`.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -100,12 +97,6 @@ const CTIME: Allow = Allow {
     ..NONE
 };
 
-/// Chunks come from L2 into L1 (a fetch or a fill), nothing else.
-const FILL: Allow = Allow {
-    fetch: true,
-    ..NONE
-};
-
 const REAL_WRITE: Allow = Allow {
     fetch: true,
     upload: true,
@@ -114,15 +105,6 @@ const REAL_WRITE: Allow = Allow {
     mtime: true,
     ctime: true,
 };
-
-impl Allow {
-    fn or_open_fetch(self, state: State) -> Allow {
-        Allow {
-            fetch: self.fetch || state == State::Evicted,
-            ..self
-        }
-    }
-}
 
 struct Fx {
     fs: TierFs<Tier>,
@@ -548,23 +530,23 @@ fn set(fx: &Fx, set: SetAttr, fh: Option<u64>) {
     fx.fs.op_setattr(fx.ino, &set, fh).unwrap();
 }
 
-/// ftruncate(fd, size) on a descriptor opened O_RDWR.
+/// ftruncate(fd, size) on a descriptor opened O_RDWR. The kernel sends
+/// the size, the descriptor and the mtime (now): `do_sys_ftruncate` passes
+/// `ATTR_MTIME | ATTR_CTIME`, which FUSE sends as `FATTR_MTIME_NOW`.
 fn ftruncate_same(fx: &Fx) -> u64 {
     let fh = fx.open(libc::O_RDWR);
-    let size = Some(LEN as u64);
-    set(
-        fx,
-        SetAttr {
-            size,
-            ..SetAttr::default()
-        },
-        Some(fh),
-    );
+    let s = SetAttr {
+        size: Some(LEN as u64),
+        mtime: Some(SystemTime::now()),
+        ..SetAttr::default()
+    };
+    set(fx, s, Some(fh));
     fx.close(fh);
     0
 }
 
-/// truncate(path, size): no descriptor.
+/// truncate(path, size): no descriptor, and the kernel sends the size
+/// alone (`vfs_truncate` passes no time attributes).
 fn truncate_same(fx: &Fx) -> u64 {
     let size = Some(LEN as u64);
     set(
@@ -864,7 +846,7 @@ macro_rules! all_states {
             mod $name {
                 use super::*;
                 cases! {
-                    $(#[$attr])* evicted: Evicted, $op, $allow.or_open_fetch(State::Evicted);
+                    $(#[$attr])* evicted: Evicted, $op, $allow;
                     $(#[$attr])* clean: Clean, $op, $allow;
                     $(#[$attr])* punched: Punched, $op, $allow;
                     $(#[$attr])* pinned_dirty: PinnedDirty, $op, $allow;
@@ -900,54 +882,43 @@ all_states! {
     many_open_close_ro: many_open_close_ro, NONE;
 }
 
-// ftruncate and truncate to the current size. Linux sets the mtime and
-// ctime on a truncate even if the size stays (POSIX asks for it only if the
-// size changes), so the times may move. The blob must not.
+// ftruncate and truncate to the current size. ftruncate on Linux sets the
+// mtime and ctime even if the size stays (POSIX asks for it only if the
+// size changes): the kernel sends the mtime, so the times may move.
+// truncate(path) to the same size sends the size alone and changes no
+// time. The blob must not change in either case.
 const TRUNCATE: Allow = Allow {
     mtime: true,
     ..CTIME
 };
 
 all_states! {
-    #[ignore = "bug: truncate to the current size sets a new write time (upload delay) and truncates the L1 file"]
     ftruncate_same_size: ftruncate_same, TRUNCATE;
-    #[ignore = "bug: truncate to the current size sets a new write time (upload delay) and truncates the L1 file"]
-    truncate_same_size: truncate_same, TRUNCATE;
+    truncate_same_size: truncate_same, NONE;
 }
 
 cases! {
     // Reads come from L1 where it has the chunk, else from L2 without
-    // landing in L1 (not admitted in this config). A read of a punched
-    // chunk of a pinned file is admitted at once ("a pinned inode that
-    // uses it admits the blob"): the fill brings back every punched chunk,
-    // although the pin thread leaves blobs that only `upload_early` paths
-    // pin punched.
+    // landing in L1 (not admitted in this config). A blob that only
+    // `upload_early` paths pin counts as not pinned for the admission, as
+    // for the pin thread: a read of a punched chunk follows the episode
+    // rule. A handle opened for writing reads like one opened for reading
+    // until it writes.
     read_small_evicted: Evicted, read_small, NONE;
     read_small_clean: Clean, read_small, NONE;
-    read_small_punched: Punched, read_small, FILL;
-    #[ignore = "design: a read of a punched chunk of an upload_early file refills every punched chunk"]
-    read_small_punched_fills_nothing: Punched, read_small, NONE;
+    read_small_punched: Punched, read_small, NONE;
     read_small_pinned_dirty: PinnedDirty, read_small, NONE;
     read_small_fresh: Fresh, read_small, NONE;
     read_all_evicted: Evicted, read_all, NONE;
     read_all_clean: Clean, read_all, NONE;
-    read_all_punched: Punched, read_all, FILL;
+    read_all_punched: Punched, read_all, NONE;
     read_all_pinned_dirty: PinnedDirty, read_all, NONE;
     read_all_fresh: Fresh, read_all, NONE;
-    read_rw_handle_evicted: Evicted, read_rw_handle, FILL;
+    read_rw_handle_evicted: Evicted, read_rw_handle, NONE;
     read_rw_handle_clean: Clean, read_rw_handle, NONE;
-    read_rw_handle_punched: Punched, read_rw_handle, FILL;
+    read_rw_handle_punched: Punched, read_rw_handle, NONE;
     read_rw_handle_pinned_dirty: PinnedDirty, read_rw_handle, NONE;
     read_rw_handle_fresh: Fresh, read_rw_handle, NONE;
-
-    // Opening an evicted file for writing fetches it whole, also when
-    // nothing is written (`Engine::open_ino`).
-    #[ignore = "design: opening an evicted file for writing fetches the whole blob, even if nothing is written"]
-    open_rw_evicted_fetches_nothing: Evicted, open_rw, NONE;
-    #[ignore = "design: touch(1) opens the file for writing, which fetches the whole evicted blob"]
-    touch_evicted_fetches_nothing: Evicted, touch, Allow { mtime: true, ..CTIME };
-    #[ignore = "design: fallocate needs a writable descriptor, whose open fetches the whole evicted blob"]
-    fallocate_evicted_fetches_nothing: Evicted, fallocate_keep_size, NONE;
 
     // Renames between rules. The blob stays where it is; a move to a
     // pinned path brings it into L1 (fetch or refill), and nothing else.
@@ -1003,8 +974,8 @@ fn a_whole_file_copy_of_an_evicted_file_stays_in_l2() {
 }
 
 /// The state of a new empty file (uploaded), and the open of it that
-/// `apply` makes.
-fn o_trunc_empty(apply: impl Fn(&Fx, Ino)) {
+/// `apply` makes. The inode times must stay unless `times_may_move`.
+fn o_trunc_empty(times_may_move: bool, apply: impl Fn(&Fx, Ino)) {
     let fx = setup(State::Clean);
     let ino = fx.empty("empty");
     let id = fx.meta.blob_of(ino).unwrap();
@@ -1019,7 +990,9 @@ fn o_trunc_empty(apply: impl Fn(&Fx, Ino)) {
     let attr2 = fx.meta.getattr(ino).unwrap();
     assert_eq!(st2.last_write, st.last_write, "write time");
     assert_eq!((st2.dirty, st2.in_l2), (st.dirty, st.in_l2));
-    assert_eq!((attr2.mtime, attr2.ctime), (attr.mtime, attr.ctime));
+    if !times_may_move {
+        assert_eq!((attr2.mtime, attr2.ctime), (attr.mtime, attr.ctime));
+    }
     assert_eq!(files_under(&fx.dir.path().join("l2"), id, true), l2);
     assert_eq!(
         counter(&fx.metrics, "tierfs_upload_bytes_total", ""),
@@ -1031,7 +1004,7 @@ fn o_trunc_empty(apply: impl Fn(&Fx, Ino)) {
 /// `FUSE_ATOMIC_O_TRUNC`): nothing to truncate.
 #[test]
 fn open_o_trunc_of_an_empty_file_changes_nothing() {
-    o_trunc_empty(|fx, ino| {
+    o_trunc_empty(false, |fx, ino| {
         for flags in [RW | libc::O_TRUNC, libc::O_WRONLY | libc::O_TRUNC] {
             let fh = fx.fs.op_open(ino, flags).unwrap();
             fx.close(fh);
@@ -1042,11 +1015,12 @@ fn open_o_trunc_of_an_empty_file_changes_nothing() {
 /// `open(O_TRUNC)` of an empty file as the kernel sends it: `init` does
 /// not ask for `FUSE_ATOMIC_O_TRUNC`, so the kernel opens without
 /// `O_TRUNC` and then truncates to 0 with a setattr on the handle (with
-/// the mtime set to now).
+/// the mtime set to now). The blob stays as it is. The mtime and ctime
+/// move: POSIX asks for that on every `O_TRUNC` of an existing file, and
+/// Linux does it.
 #[test]
-#[ignore = "bug: truncate to the current size (0) sets a new write time, mtime and ctime"]
-fn open_o_trunc_of_an_empty_file_as_the_kernel_sends_it_changes_nothing() {
-    o_trunc_empty(|fx, ino| {
+fn open_o_trunc_of_an_empty_file_as_the_kernel_sends_it_changes_no_data() {
+    o_trunc_empty(true, |fx, ino| {
         let fh = fx.fs.op_open(ino, RW).unwrap();
         let s = SetAttr {
             size: Some(0),

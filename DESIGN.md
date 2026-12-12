@@ -138,7 +138,10 @@ into L1 is the admission rule:
   Opens and closes do not split an episode.
 - A second episode within `admit_window` after the end of the previous
   one, or an episode that read more than `admit_bytes`, admits the blob.
-  So does a pinned inode that uses it.
+  So does a pinned inode that uses it, unless only inodes with
+  `upload_early` pin it (`punch_allowed`): the pin thread leaves the
+  punched chunks of such a blob out of L1, and so does a read, which
+  follows the episode rule like a read of a tiered blob.
 - An admitted blob is still not fetched if it is larger than
   `max_fetch_fraction` of the L1 filesystem, or if it does not fit into the
   effective free space above `min_free` (free space minus outstanding
@@ -169,6 +172,47 @@ Within a fetch every byte crosses L2 once, and concurrent readers share one
 fetch. A write to an evicted file waits until the whole blob is in L1. It
 skips the episode rule, but if the blob does not fit into L1 even after an
 eviction pass, the write fails with `ENOSPC`.
+
+## Opening a file for writing
+
+An open for writing is lazy. It registers the handle as a writer at once,
+which keeps a blob that is in L1 from eviction and a dirty blob from
+upload, but it opens the blob like a read would: the L1 file if L1 has the
+blob (or some of its chunks), else the L2 copy. The blob comes into L1 on
+the first operation that changes data or needs the L1 file:
+
+- a write of at least one byte, and a truncation to another size (both
+  through `Handle::modify`);
+- `make_private` of a blob that another inode shares (copy on write), and
+  the first write to such a blob;
+- `fallocate` past the end of a blob that has no L1 file (the reservation
+  must have an L1 file to promise space to).
+
+Opens and closes, `fsync`, a write of 0 bytes, attribute changes (`touch`
+opens the file for writing), a truncation to the current size,
+`make_private` of a blob no other inode uses, and `fallocate` inside the
+size of a blob without an L1 file bring nothing into L1. A blob without
+an L1 file has no L1 space to promise inside its size: its bytes are in L2,
+and a reservation of a blob that left L1 is dropped anyway. So a
+`fallocate` there records nothing, and the first write after it can still
+fail with `ENOSPC` if the fetch does not fit. Reads through a handle opened
+for writing follow the admission rule like any read until the handle
+writes.
+
+The state transition of the handle is the one a reader's state already
+had when a writer of the same inode came along: `Handle::ready_to_write`
+runs `ready(true)` before the write path starts (before the space wait,
+and again before each attempt of `modify`, before the resize hold). It
+brings an evicted blob into L1 with `ensure_l1` without the state lock,
+or opens the L1 file of a blob with punched chunks for writing (the write
+brings back the chunks it touches), and gives the state a writable L1
+file. Until then the state is a reader's: it follows the blob when
+something else fetches it (`maybe_switch_to_l1`, also to a partial L1
+file), drops an evicted L1 file at its next access, and starts over from
+metadata when `share` or `refresh_ino` repoints it. The old open did the
+same `ready(true)` in `attach`, so a write starts from the same state as
+before; only the point in time moved. An open for writing of an evicted
+file therefore no longer fails with `ENOSPC`; the first write does.
 
 A fetch, an upload, an eviction and a delete of the same blob never run at
 the same time. A delete cancels an upload or fetch in progress, which then
@@ -551,9 +595,25 @@ Some programs call `ftruncate` or `truncate` with the size the file
 already has. That changes no data, so tierfs does nothing with the data:
 it does not open the file for writing, fetch it, bring punched chunks
 back, take the resize hold, mark a chunk dirty or record a write, and
-nothing is uploaded again. The inode keeps its mtime unless the request
-sets one, and the other attributes of the request apply as usual. A
-reservation beyond the size is cut down like with any truncation.
+nothing is uploaded again. A reservation beyond the size is cut down like
+with any truncation, unless another inode shares the blob: then the
+blob keeps its reservation, as with copy on write.
+
+The inode times follow Linux. `ftruncate` and `open(O_TRUNC)` arrive with
+the mtime set to now (the kernel passes `ATTR_MTIME | ATTR_CTIME`), so
+the mtime and ctime move, as POSIX asks for `O_TRUNC` and Linux does for
+`ftruncate`. `truncate(2)` on a path arrives with the size alone and
+changes neither: a setattr with nothing else to set writes nothing, not
+even the ctime. The other attributes of the request apply as usual. If
+the check fails (the blob row may be gone after a concurrent `share`),
+the truncation takes the full path.
+
+`open(O_TRUNC)` needs no `FUSE_ATOMIC_O_TRUNC`. Without it the kernel
+opens the file without `O_TRUNC` and then sends the truncation to 0 as a
+setattr on the new handle, which is the path above: an empty file stays
+as it is, and a non-empty file is truncated through the handle. With the
+flag, `op_open` would truncate itself, which saves one request but adds a
+second truncation path; tierfs does not ask for it.
 
 The engine checks the size under the lock of the blob's chunk cell
 (`Tier::keep_len`, and `Handle::set_len` for a truncation through a
@@ -636,10 +696,15 @@ The waits, with what the waiting thread holds:
 - `ready` drops the state lock before it brings a blob into L1
   (`ensure_l1`) and before it waits for a claim to change (a reader that
   meets an eviction in its window; a blob with chunks in L1 is not in such
-  a window, and a reader moves to it without the wait). The truncating
-  thread may do this while it holds its resize hold; it then waits for the
-  claim (`fill_l1`, or `start_for_write` for a whole fetch), and no claim
-  holder waits for a resize hold.
+  a window, and a reader moves to it without the wait). The open of a
+  writer waits like a reader's open, since it opens the blob the same way.
+  A write runs `ready(true)` (`ready_to_write`) before its space wait and
+  again at the start of each attempt, before the resize hold, so a
+  truncation brings its blob into L1 without holding its hold. Only if
+  `share` or `refresh_ino` repoints the state between that and the state
+  lock does the truncating thread do it while it holds its resize hold;
+  it then waits for the claim (`fill_l1`, or `start_for_write` for a
+  whole fetch), and no claim holder waits for a resize hold.
 - A delete waits for the claim and cancels the holder. An upload, a
   fetch and a fill check the cancel flag at every 1 MiB piece and in their
   waits; an eviction ends after its metadata calls (an undo that keeps
@@ -699,12 +764,15 @@ tierfs is correct only under these assumptions:
 
 The draft has these known gaps, collected from the crate docs:
 
-- Truncating a file (`O_TRUNC` or `truncate`) opens it for writing. If it
-  was evicted, the whole blob is fetched first, and the truncation fails
-  with `ENOSPC` if the blob does not fit into L1. If it is shared, it is
-  copied first, even to truncate to 0. A truncation to the size the file
-  has is the exception (see "Truncation to the current size"). An open
-  for writing of an evicted file still fetches it, whatever comes after.
+- Truncating a file (`O_TRUNC` or `truncate`) to another size counts as
+  a write. If it was evicted, the whole blob is fetched first, and the
+  truncation fails with `ENOSPC` if the blob does not fit into L1. If it
+  is shared, it is copied first, even to truncate to 0. A truncation to
+  the size the file has changes nothing (see "Truncation to the current
+  size").
+- `fallocate` inside the size of a file without an L1 copy promises no L1
+  space: the first write after it fetches the file and can fail with
+  `ENOSPC` (see "Opening a file for writing").
 - An unlink that the kernel sends after the path lookup of an open, but
   before the open request arrives, still deletes the file. The open then
   fails with `ENOENT`.

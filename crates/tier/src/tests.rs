@@ -1098,8 +1098,10 @@ fn write_to_evicted_blob_fetches_first() {
     e.meta.add_inode(2, A, Policy::Tiered);
 
     let h = e.tier.open_ino(2, true).expect("open");
-    assert!(e.meta.state(A).in_l1, "open for write fetched the blob");
+    assert!(!e.meta.state(A).in_l1, "the open alone fetched the blob");
+    assert_eq!(e.l2.reads(), 0);
     h.write_at(b"XY", 4).expect("write");
+    assert!(e.meta.state(A).in_l1, "the write fetched the blob");
     h.write_at(b"end", 10).expect("write past the end");
     assert_eq!(read_all(&h, 64), b"0123XY6789end");
     assert_eq!(e.l1.get(A).as_deref(), Some(&b"0123XY6789end"[..]));
@@ -1111,6 +1113,148 @@ fn write_to_evicted_blob_fetches_first() {
     h.set_len(3).expect("truncate");
     assert_eq!(e.meta.state(A).size, 3);
     assert_eq!(read_all(&h, 64), b"012");
+}
+
+/// An engine whose reads of a blob in L2 are never admitted: they leave
+/// nothing in L1.
+fn no_admit_env() -> Env {
+    let cfg = TierConfig {
+        admit_bytes: u64::MAX,
+        admit_window: Duration::ZERO,
+        ..cfg()
+    };
+    env_with(cfg, true, 1 << 40)
+}
+
+/// An open for writing is lazy: the handle reads like a reader until it
+/// writes, moves to L1 when something else brings the blob there, and
+/// writes in place then without another fetch.
+#[test]
+fn a_writer_follows_its_blob_into_l1_before_its_first_write() {
+    let e = no_admit_env();
+    e.l2.put(A, b"0123456789");
+    e.meta.add_blob(A, 10, false, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    let w = e.tier.open_ino(2, true).expect("open");
+    assert_eq!(read_all(&w, 64), b"0123456789");
+    assert!(!e.meta.state(A).in_l1, "a read through the writer fetched");
+    // Something else (the pin thread, an admitted reader) fetches it.
+    e.tier.ensure_l1(A).expect("ensure_l1");
+    let reads = e.l2.reads();
+    assert_eq!(read_all(&w, 64), b"0123456789");
+    w.write_at(b"XY", 4).expect("write");
+    assert_eq!(e.l2.reads(), reads, "read L2 after the blob came into L1");
+    assert_eq!(e.l1.get(A).as_deref(), Some(&b"0123XY6789"[..]));
+    assert_eq!(e.l2.get(A).as_deref(), Some(&b"0123456789"[..]));
+}
+
+/// A writer that has not written keeps its blob in L1 like any writer.
+#[test]
+fn an_idle_writer_keeps_its_blob_in_l1() {
+    let e = no_admit_env();
+    e.l1.put(A, b"0123456789");
+    e.l2.put(A, b"0123456789");
+    e.meta.add_blob(A, 10, true, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    let w = e.tier.open_ino(2, true).expect("open");
+    assert_eq!(e.tier.test_evict_all().expect("evict"), 0);
+    assert!(e.meta.state(A).in_l1);
+    drop(w);
+    assert_eq!(e.tier.test_evict_all().expect("evict"), 1);
+    assert!(!e.meta.state(A).in_l1);
+}
+
+/// A writer opened on an evicted blob follows a `share` that repoints its
+/// inode, and its first write copies the shared blob on write: the source
+/// keeps its bytes in both layers.
+#[test]
+fn an_idle_writer_follows_a_share_and_copies_on_its_first_write() {
+    let e = no_admit_env();
+    e.l2.put(A, b"aaaa");
+    e.meta.add_blob(A, 4, false, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    e.l2.put(B, b"bbbb");
+    e.meta.add_blob(B, 4, false, true, false, 0);
+    e.meta.add_inode(3, B, Policy::Tiered);
+    let w = e.tier.open_ino(3, true).expect("open");
+    assert_eq!(read_all(&w, 64), b"bbbb");
+    let rel = e.tier.share(2, 3).expect("share");
+    e.tier.delete_blobs(&rel.orphaned);
+    assert_eq!(w.blob_id(), A);
+    assert_eq!(read_all(&w, 64), b"aaaa");
+    w.write_at(b"X", 0).expect("write");
+    let new = w.blob_id();
+    assert_ne!(new, A, "wrote into the shared blob");
+    assert_eq!(read_all(&w, 64), b"Xaaa");
+    let r = e.tier.open_ino(2, false).expect("open");
+    assert_eq!(read_all(&r, 64), b"aaaa");
+    assert_eq!(e.l2.get(A).as_deref(), Some(&b"aaaa"[..]));
+    assert!(!e.meta.state(A).dirty);
+}
+
+/// `make_private` of a blob that no other inode uses changes nothing and
+/// fetches nothing; of a shared blob, it fetches and copies.
+#[test]
+fn make_private_fetches_only_to_copy() {
+    let e = no_admit_env();
+    e.l2.put(A, b"aaaa");
+    e.meta.add_blob(A, 4, false, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    let w = e.tier.open_ino(2, true).expect("open");
+    assert_eq!(w.make_private().expect("private"), A);
+    assert_eq!(e.l2.reads(), 0);
+    assert!(!e.meta.state(A).in_l1);
+    e.meta.add_inode(3, A, Policy::Tiered);
+    let new = w.make_private().expect("private");
+    assert_ne!(new, A);
+    assert_eq!(e.l1.get(new).as_deref(), Some(&b"aaaa"[..]));
+    assert_eq!(read_all(&w, 64), b"aaaa");
+}
+
+/// A reservation within the size of an evicted blob needs no L1 space:
+/// nothing is fetched or recorded. One beyond the size fetches the blob,
+/// so the reservation holds for the bytes past its end.
+#[test]
+fn a_reservation_of_an_evicted_blob_fetches_only_beyond_its_size() {
+    let e = no_admit_env();
+    e.l2.put(A, b"0123456789");
+    e.meta.add_blob(A, 10, false, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    assert_eq!(e.tier.reserve(A, 10).expect("reserve"), 0);
+    assert_eq!(e.tier.reserve(A, 4).expect("reserve"), 0);
+    assert_eq!(e.l2.reads(), 0);
+    assert!(!e.meta.state(A).in_l1);
+    assert!(e.meta.reservations().unwrap().is_empty());
+    assert_eq!(e.tier.reserve(A, 100).expect("reserve"), 0);
+    assert!(e.meta.state(A).in_l1);
+    assert_eq!(e.meta.reservations().unwrap(), vec![(A, 100)]);
+}
+
+/// A truncation to the current length cuts the reservation of a private
+/// blob down, but leaves the reservation of a shared blob alone, as copy
+/// on write does.
+#[test]
+fn a_truncation_to_the_current_length_keeps_the_reservation_of_a_shared_blob() {
+    let e = env();
+    e.l1.put(A, b"0123456789");
+    e.meta.add_blob(A, 10, true, false, true, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    e.meta.add_inode(3, A, Policy::Tiered);
+    e.meta.set_reservation(A, 1000).unwrap();
+    assert!(e.tier.keep_len(2, 10).expect("same length"));
+    let w = e.tier.open_ino(2, true).expect("open");
+    w.set_len(10).expect("same length");
+    assert_eq!(w.blob_id(), A, "copied on write");
+    assert_eq!(e.meta.reservations().unwrap(), vec![(A, 1000)]);
+    drop(w);
+    // Private again: the reservation is cut down.
+    {
+        let mut s = lock(&e.meta.s);
+        s.inodes.remove(&3);
+        s.recount();
+    }
+    assert!(e.tier.keep_len(2, 10).expect("same length"));
+    assert_eq!(e.meta.reservations().unwrap(), vec![(A, 10)]);
 }
 
 #[test]
@@ -3812,7 +3956,12 @@ fn l1_reads_do_not_touch_the_episodes() {
 fn ensure_l1_fails_with_no_space_for_a_blob_larger_than_l1() {
     let (e, _m, _data) = admit_env(cfg(), MIB / 2);
     assert!(matches!(e.tier.ensure_l1(A), Err(Error::NoSpace)));
-    assert!(matches!(e.tier.open_ino(2, true), Err(Error::NoSpace)));
+    // The open for writing fetches nothing; the first write needs the
+    // blob in L1 and fails.
+    let w = e.tier.open_ino(2, true).expect("open for writing");
+    assert!(matches!(w.write_at(b"x", 0), Err(Error::NoSpace)));
+    assert!(matches!(w.set_len(1), Err(Error::NoSpace)));
+    drop(w);
     assert!(not_fetched(&e, A));
     assert!(lock(&e.tier.busy).is_empty());
     // Reads still work, from L2 (the fetch is denied).

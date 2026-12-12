@@ -663,10 +663,12 @@ fn a_fetch_ends_the_retry_of_a_failed_eviction_delete() {
     e.tier.evict_to(u64::MAX, u64::MAX, 0).unwrap();
     assert!(!e.meta.state(E).in_l1);
     assert!(lock(&e.tier.evict_retry).contains(&E));
-    // A writer fetches it back: the fetch replaced the file.
+    // A write fetches it back: the fetch replaced the file. The open
+    // alone fetches nothing.
     let w = e.tier.open_ino(EINO, true).expect("open");
-    assert!(!lock(&e.tier.evict_retry).contains(&E));
+    assert!(lock(&e.tier.evict_retry).contains(&E));
     w.write_at(b"NEWDATA", 3 * C + 10).unwrap();
+    assert!(!lock(&e.tier.evict_retry).contains(&E));
     drop(w);
     e.tier.retry_evict_deletes();
     assert!(e.l1.has(E));

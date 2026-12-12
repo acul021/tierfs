@@ -114,6 +114,12 @@ def op_truncate_same(p):
     return p, 0
 
 
+def op_truncate_path_same(p):
+    # truncate(2) on the path: the kernel sends the size alone
+    os.truncate(p, os.stat(p).st_size)
+    return p, 0
+
+
 def op_chmod(p):
     run(["chmod", "600", p])
     return p, 0
@@ -288,28 +294,28 @@ def op_append_truncate_back(p):
 # "dirty" = mark chunks dirty; "wtime" = new write time of the blob;
 # "mtime", "ctime" = inode times.
 ATTR = {"ctime"}
-OPEN_FETCH = {"ev": {"fetch"}}
-PINNED_FILL = {"pu": {"fetch"}}
 REAL = {"fetch", "upload", "dirty", "wtime", "mtime", "ctime"}
 
 # (name, function, allowed for all states, extra allowed per state, known bug)
 OPS = [
     ("open_ro", op_open_ro, set(), {}, None),
-    ("open_rw", op_open_rw, set(), OPEN_FETCH, None),
-    ("open_wo", op_open_wo, set(), OPEN_FETCH, None),
+    # An open for writing is lazy: the file comes into L1 on the first
+    # write, not at the open.
+    ("open_rw", op_open_rw, set(), {}, None),
+    ("open_wo", op_open_wo, set(), {}, None),
     ("fsync_ro", op_fsync_ro, set(), {}, None),
-    ("fsync_rw", op_fsync_rw, set(), OPEN_FETCH, None),
-    # Linux sets mtime and ctime on any truncate; the blob must not change.
-    ("ftruncate_same", op_ftruncate_same, {"mtime", "ctime"}, OPEN_FETCH,
-     "truncate to the current size sets a new write time"),
-    ("truncate_same", op_truncate_same, {"mtime", "ctime"}, OPEN_FETCH,
-     "truncate to the current size sets a new write time"),
+    ("fsync_rw", op_fsync_rw, set(), {}, None),
+    # ftruncate on Linux sets mtime and ctime even if the size stays (the
+    # kernel sends the mtime); the blob must not change. truncate(2) on the
+    # path sends the size alone and changes nothing.
+    ("ftruncate_same", op_ftruncate_same, {"mtime", "ctime"}, {}, None),
+    ("truncate_same", op_truncate_same, {"mtime", "ctime"}, {}, None),
+    ("truncate_path_same", op_truncate_path_same, set(), {}, None),
     ("chmod", op_chmod, ATTR, {}, None),
     ("chown", op_chown, ATTR, {}, None),
-    # touch(1) opens the file O_WRONLY: an evicted file is fetched whole.
-    ("touch_atime", op_touch_atime, ATTR, OPEN_FETCH, None),
-    ("touch_mtime", op_touch_mtime, {"mtime", "ctime"}, OPEN_FETCH, None),
-    ("touch_now", op_touch_now, {"mtime", "ctime"}, OPEN_FETCH, None),
+    ("touch_atime", op_touch_atime, ATTR, {}, None),
+    ("touch_mtime", op_touch_mtime, {"mtime", "ctime"}, {}, None),
+    ("touch_now", op_touch_now, {"mtime", "ctime"}, {}, None),
     ("utime_omit", op_utime_omit, ATTR, {}, None),
     ("mv_same_dir", op_mv_same_dir, ATTR, {}, None),
     # pd: a pinned file that was never uploaded is uploaded once tiered.
@@ -320,17 +326,18 @@ OPS = [
     ("ln_rm", op_ln_rm, ATTR, {}, None),
     ("cp_reflink", op_cp_reflink, set(), {}, None),
     ("copy_zero", op_copy_zero, set(), {}, None),
-    # A read of a punched chunk of a pinned file is admitted at once: the
-    # punched chunks come back.
-    ("read_4k", op_read_4k, set(), PINNED_FILL, None),
-    ("mmap_read", op_mmap_read, set(), PINNED_FILL, None),
+    # A file that only upload_early paths pin counts as not pinned for the
+    # admission of reads: a read of a punched chunk refills nothing here.
+    ("read_4k", op_read_4k, set(), {}, None),
+    ("mmap_read", op_mmap_read, set(), {}, None),
     ("lseek_data_hole", op_lseek_data_hole, set(), {}, None),
     ("xattr", op_xattr, set(), {}, None),
     ("stat_readdir", op_stat_readdir, set(), {}, None),
-    ("fallocate_mode0", op_fallocate_mode0, set(), OPEN_FETCH, None),
-    ("fallocate_keep_size", op_fallocate_keep_size, set(), OPEN_FETCH, None),
-    ("fallocate_punch", op_fallocate_punch, set(), OPEN_FETCH, None),
-    ("many_open_close", op_many_open_close, set(), OPEN_FETCH, None),
+    # A reservation within the size of an evicted file needs no space.
+    ("fallocate_mode0", op_fallocate_mode0, set(), {}, None),
+    ("fallocate_keep_size", op_fallocate_keep_size, set(), {}, None),
+    ("fallocate_punch", op_fallocate_punch, set(), {}, None),
+    ("many_open_close", op_many_open_close, set(), {}, None),
     # Real writes, for the record.
     ("write_same", op_write_same, REAL, {}, None),
     ("append_truncate_back", op_append_truncate_back, REAL, {}, None),
@@ -571,12 +578,10 @@ def cmd_run(db, url, states, l2_root):
 
 
 def cmd_o_trunc_empty(db):
-    """open(O_TRUNC) of an empty file changes nothing. The kernel sends it
-    as an open and a truncation to size 0 (no FUSE_ATOMIC_O_TRUNC)."""
-    if not KNOWN_BUGS:
-        print("  open(O_TRUNC) of an empty file: SKIP (known bug: truncate to the current "
-              "size sets a new write time; E2E_KNOWN_BUGS=1 runs it)")
-        return
+    """open(O_TRUNC) of an empty file changes no data. The kernel sends it
+    as an open and a truncation to size 0 with the mtime (no
+    FUSE_ATOMIC_O_TRUNC). The mtime and ctime may move: POSIX asks for
+    that on every O_TRUNC of an existing file."""
     p = os.path.join(MNT, "a", "empty")
     os.close(os.open(p, os.O_WRONLY | os.O_CREAT, 0o644))
     time.sleep(2.5)
@@ -587,6 +592,8 @@ def cmd_o_trunc_empty(db):
     time.sleep(2.5)
     with db_conn(db) as c:
         after = blob_state(c, p[len(MNT):])
+    for s in (before, after):
+        del s["mtime"], s["ctime"]
     if after != before:
         sys.exit(f"open(O_TRUNC) of an empty file changed it: {before} -> {after}")
     print("  open(O_TRUNC) of an empty file: ok")

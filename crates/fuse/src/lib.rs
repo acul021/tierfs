@@ -33,10 +33,11 @@
 //! chunks of a running fetch it needs, and the engine decides on its own
 //! when to fetch the whole blob into L1 (see the admission rule in
 //! `tierfs-tier`). An
-//! open for writing of an evicted file fetches it first and fails with
-//! `ENOSPC` if it does not fit into the free L1 space. The engine may evict
-//! a file that is open for reading; its handles go on reading from L2, so
-//! this crate needs no invalidation for it.
+//! open for writing fetches nothing: the first write to an evicted file
+//! fetches it and fails with `ENOSPC` if it does not fit into the free L1
+//! space. The engine may evict a file that is open for reading; its
+//! handles go on reading from L2, so this crate needs no invalidation for
+//! it.
 //!
 //! Kernel page cache: with [`TierFs::with_keep_cache`], open and create
 //! reply with `FOPEN_KEEP_CACHE`, so the kernel keeps the cached pages of a
@@ -74,13 +75,15 @@
 //! when it was opened.
 //!
 //! Known gaps of the draft:
-//! - Truncation (`O_TRUNC` or `truncate`) opens the file for writing, so the
-//!   engine fetches the whole blob into L1 first if it was evicted, and
+//! - Truncation (`O_TRUNC` or `truncate`) to another size is a write, so
+//!   the engine fetches the whole blob into L1 first if it was evicted, and
 //!   copies it first if it is shared (copy on write), even to truncate to 0.
-//!   If the evicted blob does not fit into the free L1 space, that open
-//!   fails with `ENOSPC`, like any open for writing of such a file. A
+//!   If the evicted blob does not fit into the free L1 space, the
+//!   truncation fails with `ENOSPC`, like any write to such a file. A
 //!   truncation to the size the file has opens nothing
-//!   ([`Engine::keep_len`]).
+//!   ([`Engine::keep_len`]). `init` does not ask for `FUSE_ATOMIC_O_TRUNC`:
+//!   the kernel sends `O_TRUNC` as a setattr on the new handle, which takes
+//!   the same path.
 //! - An open counts as in use from the moment `op_open` starts. An unlink
 //!   that the kernel sends after its path lookup for that open but before
 //!   the FUSE open request arrives still deletes the file; the open then
@@ -913,9 +916,15 @@ impl<E: Engine> TierFs<E> {
             }
             // A truncation to the current length (some programs call
             // ftruncate with the size the file has) changes no data: no
-            // fetch, no dirty chunk, no new upload, and no new mtime unless
-            // the caller set one.
-            let unchanged = self.tier.keep_len(ino, size)?;
+            // fetch, no dirty chunk, no new upload, and no new mtime or
+            // ctime unless the request sets a time. On Linux, ftruncate
+            // and open(O_TRUNC) send the mtime (now), truncate(path) sends
+            // the size alone. An error (the blob row may be gone after a
+            // concurrent share) falls back to the full path.
+            let unchanged = self.tier.keep_len(ino, size).unwrap_or_else(|e| {
+                debug!("truncation of inode {ino} to its length: {e}, taking the full path");
+                false
+            });
             let open = fh.and_then(|fh| self.handle(fh).ok());
             match open {
                 _ if unchanged => {}
@@ -946,6 +955,9 @@ impl<E: Engine> TierFs<E> {
                 mtime,
                 ..set.clone()
             };
+            if rest.is_empty() {
+                return self.op_getattr(ino);
+            }
             return self.meta.setattr(ino, &rest).map(|a| self.fix_attr(a));
         }
         self.meta.setattr(ino, set).map(|a| self.fix_attr(a))
@@ -1212,8 +1224,9 @@ impl<E: Engine> TierFs<E> {
     }
 
     /// Opens a file and returns the handle number. The open counts as in
-    /// use from its start, so an unlink racing it (the engine may block for
-    /// a whole L2 fetch) silly-renames instead of deleting.
+    /// use from its start, so an unlink racing it (the engine may block,
+    /// for example until an eviction of the blob ends) silly-renames
+    /// instead of deleting.
     pub fn op_open(&self, ino: Ino, flags: i32) -> Result<u64> {
         self.begin_open(ino)?;
         let write = OpenFlags(flags).acc_mode() != OpenAccMode::O_RDONLY;
@@ -1525,7 +1538,10 @@ impl<E: Engine> TierFs<E> {
     ///
     /// A file whose blob is shared (after a whole-file copy) is made
     /// private first (copy on write), so the reservation belongs to this
-    /// file's own blob. If extending the file fails, the reservation is
+    /// file's own blob. A file whose blob has no L1 copy needs no
+    /// reservation inside its size: the engine records nothing and fetches
+    /// nothing then, and fetches the blob first for a range past the end
+    /// (see [`Engine::reserve`]). If extending the file fails, the reservation is
     /// rolled back. The size check and the extension are not atomic with
     /// concurrent writes of other handles; a write that grows the file in
     /// between is not undone, because the file only grows.

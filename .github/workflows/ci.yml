@@ -91,10 +91,8 @@ jobs:
           echo user_allow_other | sudo tee -a /etc/fuse.conf
           ls -l /dev/fuse "$(command -v fusermount3)"
 
-      # The ignored tests of the no-op suites (modules `noop`) are known
-      # bugs and design costs that fail by intent.
       - name: Ignored mount tests
-        run: cargo test --workspace --all-features --locked -- --ignored --skip noop
+        run: cargo test --workspace --all-features --locked -- --ignored
 
       - name: Build the tierfs binary
         run: cargo build --locked -p tierfs-bin --bin tierfs

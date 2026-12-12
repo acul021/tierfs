@@ -1876,7 +1876,11 @@ fn a_truncation_to_the_current_size_through_a_writable_handle_changes_no_data() 
     assert_eq!(e.read_all(f), b"0123");
 }
 
-/// `O_TRUNC` on an empty file truncates nothing.
+/// `open(O_TRUNC)` of an empty file as the kernel sends it: tierfs does
+/// not ask for `FUSE_ATOMIC_O_TRUNC`, so the kernel opens without `O_TRUNC`
+/// and then sends a setattr with size 0, the handle and the mtime (now).
+/// The blob changes nothing. The mtime and ctime move, as POSIX asks for
+/// an `O_TRUNC` of an existing file.
 #[test]
 fn o_trunc_of_an_empty_file_changes_no_data() {
     let e = env();
@@ -1892,12 +1896,58 @@ fn o_trunc_of_an_empty_file_changes_no_data() {
             },
         )
         .unwrap();
-    let before = e.meta.getattr(f).unwrap();
+    let old = SetAttr {
+        mtime: Some(std::time::SystemTime::UNIX_EPOCH),
+        ..SetAttr::default()
+    };
+    e.meta.setattr(f, &old).unwrap();
     let last_write = e.meta.blob(id).unwrap().last_write;
-    let fh = e.fs.op_open(f, RW | libc::O_TRUNC).unwrap();
+    let fh = e.fs.op_open(f, RW).unwrap();
+    let now = std::time::SystemTime::now();
+    let set = SetAttr {
+        size: Some(0),
+        mtime: Some(now),
+        ..SetAttr::default()
+    };
+    let a = e.fs.op_setattr(f, &set, Some(fh)).unwrap();
     e.fs.op_release(fh).unwrap();
+    e.fs.wait_reaper();
+    assert_eq!((a.size, a.mtime), (0, now));
     let b = e.meta.blob(id).unwrap();
-    assert!(!b.dirty);
+    assert!(!b.dirty && b.in_l2);
     assert_eq!(b.last_write, last_write);
-    assert_eq!(e.meta.getattr(f).unwrap().mtime, before.mtime);
+}
+
+/// truncate(path) to the size the file has: the kernel sends the size
+/// alone, and nothing changes, not even the ctime.
+#[test]
+fn a_path_truncation_to_the_current_size_keeps_the_times() {
+    let e = env();
+    let f = e.file(ROOT_INO, "f", b"0123456789");
+    let before = e.meta.getattr(f).unwrap();
+    let set = SetAttr {
+        size: Some(10),
+        ..SetAttr::default()
+    };
+    let a = e.fs.op_setattr(f, &set, None).unwrap();
+    assert_eq!((a.size, a.mtime, a.ctime), (10, before.mtime, before.ctime));
+    assert_eq!(e.meta.getattr(f).unwrap().ctime, before.ctime);
+}
+
+/// A failing check of the length (the blob row may be gone after a
+/// concurrent share) takes the full path of a truncation.
+#[test]
+fn a_failing_length_check_takes_the_full_path() {
+    let e = env();
+    let f = e.file(ROOT_INO, "f", b"0123456789");
+    e.tier.keep_len_fails.store(true, Ordering::SeqCst);
+    e.tier.opened.lock().unwrap().clear();
+    let set = SetAttr {
+        size: Some(4),
+        ..SetAttr::default()
+    };
+    assert_eq!(e.fs.op_setattr(f, &set, None).unwrap().size, 4);
+    e.fs.wait_reaper();
+    assert_eq!(*e.tier.opened.lock().unwrap(), vec![(f, true)]);
+    assert_eq!(e.read_all(f), b"0123");
 }

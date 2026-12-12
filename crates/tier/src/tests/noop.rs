@@ -8,9 +8,7 @@
 //!
 //! An operation may cause data work only where the expectation says so
 //! (`Allow`). Cases that the design asks for are allowed explicitly with a
-//! comment. Known bugs are `#[ignore = "bug: ..."]` tests that assert the
-//! wanted behaviour; documented costs that the property still flags are
-//! `#[ignore = "design: ..."]`.
+//! comment.
 
 use super::*;
 use tierfs_metrics::Metrics;
@@ -60,9 +58,7 @@ const NONE: Allow = Allow {
     write_time: false,
 };
 
-/// Chunks come from L2 into L1 (a fetch or a fill), nothing else. Opening
-/// a blob for writing fetches it whole if it is not in L1 (see the
-/// `Engine::open_ino` docs of the FUSE crate).
+/// Chunks come from L2 into L1 (a fetch or a fill), nothing else.
 const FETCH: Allow = Allow {
     fetch: true,
     ..NONE
@@ -524,11 +520,9 @@ cases! {
     open_ro_pinned_dirty: PinnedDirty, open_ro_close, NONE;
     open_ro_fresh: Fresh, open_ro_close, NONE;
 
-    // open O_RDWR or O_WRONLY (the same for the engine), close. Opening an
-    // evicted blob for writing fetches it whole (`Engine::open_ino`).
-    open_rw_evicted: Evicted, open_rw_close, FETCH;
-    #[ignore = "design: opening an evicted file for writing fetches the whole blob, even if nothing is written"]
-    open_rw_evicted_fetches_nothing: Evicted, open_rw_close, NONE;
+    // open O_RDWR or O_WRONLY (the same for the engine), close. The open
+    // is lazy: the blob comes into L1 on the first write.
+    open_rw_evicted: Evicted, open_rw_close, NONE;
     open_rw_clean: Clean, open_rw_close, NONE;
     open_rw_punched: Punched, open_rw_close, NONE;
     open_rw_pinned_dirty: PinnedDirty, open_rw_close, NONE;
@@ -540,63 +534,57 @@ cases! {
     fsync_ro_punched: Punched, fsync_ro, NONE;
     fsync_ro_pinned_dirty: PinnedDirty, fsync_ro, NONE;
     fsync_ro_fresh: Fresh, fsync_ro, NONE;
-    fsync_rw_evicted: Evicted, fsync_rw, FETCH;
+    fsync_rw_evicted: Evicted, fsync_rw, NONE;
     fsync_rw_clean: Clean, fsync_rw, NONE;
     fsync_rw_punched: Punched, fsync_rw, NONE;
     fsync_rw_pinned_dirty: PinnedDirty, fsync_rw, NONE;
     fsync_rw_fresh: Fresh, fsync_rw, NONE;
 
     // write of 0 bytes
-    empty_write_evicted: Evicted, empty_write, FETCH;
+    empty_write_evicted: Evicted, empty_write, NONE;
     empty_write_clean: Clean, empty_write, NONE;
     empty_write_punched: Punched, empty_write, NONE;
     empty_write_pinned_dirty: PinnedDirty, empty_write, NONE;
     empty_write_fresh: Fresh, empty_write, NONE;
 
     // ftruncate / truncate to the current size
-    #[ignore = "bug: truncate to the current size sets a new write time (mtime, upload delay)"]
-    truncate_same_evicted: Evicted, truncate_same, FETCH;
-    #[ignore = "bug: truncate to the current size sets a new write time (mtime, upload delay)"]
+    truncate_same_evicted: Evicted, truncate_same, NONE;
     truncate_same_clean: Clean, truncate_same, NONE;
-    #[ignore = "bug: truncate to the current size sets a new write time (mtime, upload delay)"]
     truncate_same_punched: Punched, truncate_same, NONE;
-    #[ignore = "bug: truncate to the current size sets a new write time (mtime, upload delay)"]
     truncate_same_pinned_dirty: PinnedDirty, truncate_same, NONE;
-    #[ignore = "bug: truncate to the current size sets a new write time (mtime, upload delay)"]
     truncate_same_fresh: Fresh, truncate_same, NONE;
 
     // reads: served from L1 where L1 has the chunk, else from L2 without
-    // landing in L1 (the reads are not admitted in this config). A read of
-    // a punched chunk of a pinned file is admitted at once ("a pinned
-    // inode that uses it admits the blob"): the fill brings back every
-    // punched chunk, although the pin thread leaves blobs that only
-    // `upload_early` paths pin punched.
+    // landing in L1 (the reads are not admitted in this config). A blob
+    // that only `upload_early` inodes pin counts as not pinned for the
+    // admission, like for the pin thread: a read of a punched chunk follows
+    // the episode rule and refills nothing here.
     read_small_evicted: Evicted, read_small, NONE;
     read_small_clean: Clean, read_small, NONE;
-    read_small_punched: Punched, read_small, FETCH;
-    #[ignore = "design: a read of a punched chunk of an upload_early file refills every punched chunk"]
-    read_small_punched_fills_nothing: Punched, read_small, NONE;
+    read_small_punched: Punched, read_small, NONE;
     read_small_pinned_dirty: PinnedDirty, read_small, NONE;
     read_small_fresh: Fresh, read_small, NONE;
     read_all_evicted: Evicted, read_all, NONE;
     read_all_clean: Clean, read_all, NONE;
-    read_all_punched: Punched, read_all, FETCH;
+    read_all_punched: Punched, read_all, NONE;
     read_all_pinned_dirty: PinnedDirty, read_all, NONE;
     read_all_fresh: Fresh, read_all, NONE;
-    read_rw_handle_evicted: Evicted, read_through_rw_handle, FETCH;
-    read_rw_handle_punched: Punched, read_through_rw_handle, FETCH;
+    read_rw_handle_evicted: Evicted, read_through_rw_handle, NONE;
+    read_rw_handle_punched: Punched, read_through_rw_handle, NONE;
 
     // repeated open and close
     many_open_close_ro_evicted: Evicted, many_open_close_ro, NONE;
     many_open_close_ro_punched: Punched, many_open_close_ro, NONE;
-    many_open_close_evicted: Evicted, many_open_close, FETCH;
+    many_open_close_evicted: Evicted, many_open_close, NONE;
     many_open_close_clean: Clean, many_open_close, NONE;
     many_open_close_punched: Punched, many_open_close, NONE;
     many_open_close_pinned_dirty: PinnedDirty, many_open_close, NONE;
     many_open_close_fresh: Fresh, many_open_close, NONE;
 
-    // fallocate within the size: make private, then reserve
-    make_private_evicted: Evicted, make_private, FETCH;
+    // fallocate within the size: make private, then reserve. A blob that
+    // no other inode uses is private already, and a reservation within
+    // the size of an evicted blob needs no space.
+    make_private_evicted: Evicted, make_private, NONE;
     make_private_clean: Clean, make_private, NONE;
     make_private_punched: Punched, make_private, NONE;
     make_private_pinned_dirty: PinnedDirty, make_private, NONE;

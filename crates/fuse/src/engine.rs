@@ -12,10 +12,11 @@ use tierfs_core::{BlobId, Ino, LayerSpace, Released, Result};
 pub trait Engine: Send + Sync + 'static {
     type Handle: EngineHandle;
 
-    /// Opens the blob of file `ino`. With `write = true` the engine first
-    /// makes sure the whole blob is in L1, and the handle does copy on write
-    /// if the blob is shared. The engine also creates the empty L1 blob of a
-    /// file that `MetaStore::create` just made.
+    /// Opens the blob of file `ino`. With `write = true` the handle may
+    /// write; the open itself fetches nothing (lazy), and the first write
+    /// brings the whole blob into L1 (failing with `NoSpace` if it does not
+    /// fit) and copies it on write if it is shared. The engine also creates
+    /// the empty L1 blob of a file that `MetaStore::create` just made.
     fn open_ino(&self, ino: Ino, write: bool) -> Result<Self::Handle>;
 
     /// Points file `dst` at the blob of file `src` (`MetaStore::share_blob`)
@@ -40,7 +41,8 @@ pub trait Engine: Send + Sync + 'static {
     /// Reserves L1 space for the first `bytes` bytes of blob `id` without
     /// allocating anything (`fallocate`). May evict to make room.
     /// `Error::NoSpace` if it cannot fit. Returns the reservation the blob
-    /// had before.
+    /// had before. A blob without an L1 copy needs nothing inside its size;
+    /// past it, the blob is fetched first.
     fn reserve(&self, id: BlobId, bytes: u64) -> Result<u64>;
 
     /// Undoes `reserve(id, reserved)` that returned `previous`, unless the
@@ -58,7 +60,7 @@ pub trait EngineHandle: Send + Sync + 'static {
     fn blob_id(&self) -> BlobId;
     /// Makes the file private (copy on write if the blob is shared) without
     /// writing. Returns the blob backing the file afterwards. Needs a
-    /// writable handle.
+    /// writable handle. Only a copy brings the blob into L1.
     fn make_private(&self) -> Result<BlobId>;
     fn read_at(&self, buf: &mut [u8], off: u64) -> Result<usize>;
     fn write_at(&self, buf: &[u8], off: u64) -> Result<()>;

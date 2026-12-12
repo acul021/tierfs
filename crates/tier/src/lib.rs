@@ -33,7 +33,9 @@
 //! - its episode has read more than `admit_bytes`, this read included
 //!   (`Admission::Bytes`), or
 //! - a pinned inode uses the blob (`Admission::Pinned`, checked once per
-//!   episode; the FUSE layer's pin thread fetches such blobs anyway).
+//!   episode; the FUSE layer's pin thread fetches such blobs anyway). A
+//!   blob that only `upload_early` inodes pin (`punch_allowed`) does not
+//!   count: the pin thread leaves its punched chunks out of L1 too.
 //!
 //! An admitted blob is still denied if it is larger than
 //! `max_fetch_fraction` of the L1 filesystem (`DeniedSize`, not for pinned
@@ -52,9 +54,12 @@
 //!
 //! Writes (`ensure_l1`) skip the admission rule but not the space check: a
 //! blob that does not fit fails with `Error::NoSpace` instead of filling
-//! L1. Copy on write checks the space of its copy the same way. An
-//! admission whose fetch cannot start (the claim is busy, or the check
-//! failed) holds the blob back for `episode_gap` like a denial. Only an
+//! L1. An open for writing is lazy: it opens the blob like a reader, and
+//! the first write (or truncation to another length, or copy on write)
+//! brings it into L1 (`Handle::ready_to_write`, see DESIGN.md, "Opening a
+//! file for writing"). Copy on write checks the space of its copy the same
+//! way. An admission whose fetch cannot start (the claim is busy, or the
+//! check failed) holds the blob back for `episode_gap` like a denial. Only an
 //! admitted read and `ensure_l1` start a fetch; the fetch workers only run
 //! fetches that exist.
 //!
@@ -199,8 +204,9 @@
 //! sees a different `last_write` and opens the current L2 object.
 //!
 //! A writer that registers after step 3 sees the bump or `in_l1 = false`
-//! and fetches the blob into a new L1 file; the readers of its inode share
-//! its state and follow it.
+//! and its first write fetches the blob into a new L1 file; the readers of
+//! its inode share its state and follow it. Until that write, the
+//! writer's state reads like a reader's.
 //!
 //! Space: on Linux filesystems the space of the deleted file comes back
 //! when its last descriptor is closed. Idle inode states lose their file in
@@ -216,6 +222,9 @@
 //! (`BlobStore::allocated`), never below 0. A reservation that is fully
 //! allocated is dropped, and so is the reservation of a blob that leaves L1
 //! (eviction). A truncation cuts the reservation down to the new length.
+//! A blob without an L1 file needs no reservation inside its size (its
+//! bytes are in L2): `reserve` records nothing there, and fetches the blob
+//! first for a reservation past its end.
 //! Copy on write copies the reservation to the private copy; the old blob
 //! keeps it until it is fully allocated or deleted. Every change
 //! other than a new reservation is a compare and set
@@ -1850,10 +1859,25 @@ impl Tier {
     /// `Error::NoSpace` if it still does not fit (a candidate can turn
     /// unevictable meanwhile, e.g. by being opened).
     ///
+    /// A blob without an L1 file (evicted whole) has no L1 space to
+    /// promise: its reservations are dropped (`outstanding_reservations`).
+    /// Its bytes are in L2, and a write fetches the blob with the space
+    /// check of a fetch. So a reservation within its size changes nothing
+    /// and fetches nothing; one beyond its size fetches the blob first
+    /// (`ensure_l1`), so the reservation holds for the bytes past the end.
+    ///
     /// `Error::FileTooBig` if `bytes` exceeds `MAX_FILE_SIZE`.
     pub fn reserve(&self, id: BlobId, bytes: u64) -> Result<u64> {
         if bytes > MAX_FILE_SIZE {
             return Err(Error::FileTooBig);
+        }
+        let bs = self.meta.blob(id)?;
+        if !bs.in_l1 && !self.l1.exists(id)? {
+            if bytes <= bs.size {
+                debug!("tier: reservation of {bytes} bytes for evicted blob {id} needs no space");
+                return self.reservation_of(id);
+            }
+            self.ensure_l1(id)?;
         }
         let _serial = self.lock_reserving();
         let old = self.reservation_of(id)?;
@@ -1945,11 +1969,18 @@ impl Tier {
     }
 
     /// `keep_len` for blob `id` (see `has_len`).
+    ///
+    /// The reservation of a blob that another inode shares stays as it
+    /// is, like with copy on write: a real truncation would copy the blob
+    /// first and cut the reservation of the copy, and the shared blob
+    /// keeps its own for the other inodes.
     fn keep_blob_len(&self, id: BlobId, len: u64) -> Result<bool> {
         if !self.has_len(id, len)? {
             return Ok(false);
         }
-        self.clamp_reservation(id, len);
+        if self.meta.blob(id)?.refs <= 1 {
+            self.clamp_reservation(id, len);
+        }
         Ok(true)
     }
 
@@ -2282,6 +2313,13 @@ impl Tier {
         // registration comes before any layer check: eviction never drops
         // the L1 copy under a writer, and a reader takes its eviction watch
         // after registering, so it notices an eviction of its L1 copy.
+        //
+        // A writer attaches like a reader (lazy open): the state gets the
+        // file a read would use, L1 if it has the blob, else L2, and the
+        // blob comes into L1 only on the first operation that changes data
+        // (`Handle::ready_to_write`). So an open for writing that writes
+        // nothing (touch, fsync, a truncation to the current size)
+        // fetches nothing.
         let handle = Handle {
             tier,
             state,
@@ -2289,7 +2327,7 @@ impl Tier {
             write,
             last_access: Mutex::new(Instant::now()),
         };
-        drop(handle.ready(write)?);
+        drop(handle.ready(false)?);
         if let Err(e) = self.meta.record_access(id, SystemTime::now()) {
             warn!("tier: record_access of {id} failed: {e}");
         }
@@ -2940,15 +2978,21 @@ impl Tier {
     }
 
     /// Size, pinning and rule label of `id`, for the episode map.
+    ///
+    /// A blob that only `upload_early` inodes pin (`punch_allowed`) counts
+    /// as not pinned: the pin thread leaves its punched chunks out of L1,
+    /// so a read of one of them follows the episode rule like a read of a
+    /// tiered blob, instead of bringing back every punched chunk.
     fn blob_info(&self, id: BlobId) -> Result<BlobInfo> {
         let bs = self.meta.blob(id)?;
         let rule = match &self.metrics {
             Some(m) => self.rule_of(m, id),
             None => RuleLabel::DEFAULT,
         };
+        let pinned = bs.is_pinned() && !self.meta.punch_allowed(id).unwrap_or(false);
         Ok(BlobInfo {
             size: bs.size,
-            pinned: bs.is_pinned(),
+            pinned,
             rule,
         })
     }
@@ -4450,12 +4494,18 @@ impl Handle {
         if !self.write {
             return Err(Error::Invalid("handle not opened for writing".into()));
         }
+        self.ready_to_write()?;
         let id = self.blob_id();
         // Held until the data is in L1.
         let _space = self.tier.wait_for_write_space(id, start, end)?;
         let mut op = Some(op);
         let mut orphaned = Vec::new();
         let r = loop {
+            // Again for a blob that `share` or `refresh_ino` put in place
+            // meanwhile: brought into L1 before the resize hold is taken.
+            if let Err(e) = self.ready_to_write() {
+                break Err(e);
+            }
             let id = self.blob_id();
             // Punched chunks come back from L2 without the state lock.
             if let Err(e) = self.tier.prefill(id, start, end, new_len) {
@@ -4481,6 +4531,27 @@ impl Handle {
         };
         self.tier.delete_blobs(&orphaned);
         r
+    }
+
+    /// Brings the blob of a handle opened for writing into L1 and gives its
+    /// state a writable L1 file: what the open of a writer did before the
+    /// open became lazy (see `Tier::attach`). The first operation that
+    /// changes data runs it before anything else (`modify`, before its
+    /// space wait and again at the start of every attempt, and
+    /// `make_private` of a shared blob), so the rest of the write path
+    /// starts from the state it always had. A whole fetch (`ensure_l1`)
+    /// runs without the state lock and before a truncation takes its
+    /// resize hold, which `fill_l1` under the blob's claim would wait for.
+    /// A blob with punched chunks needs no fetch here: the state opens its
+    /// L1 file, and the write brings back the chunks it touches. Once the
+    /// state has a writable L1 file, this is one lock and two checks.
+    ///
+    /// The blob stays in L1 while the handle is open: an open writer keeps
+    /// it from eviction. `share` and `refresh_ino` may repoint the state
+    /// afterwards; the next attempt of `modify` brings the new blob in.
+    fn ready_to_write(&self) -> Result<()> {
+        drop(self.ready(true)?);
+        Ok(())
     }
 
     /// Locks the state with a writable L1 file whose blob no other inode
@@ -4538,10 +4609,21 @@ impl Handle {
     /// Makes the file private (copy on write if its blob is shared) without
     /// writing anything. Returns the blob that backs the file afterwards.
     /// Another inode may share the blob again later (a whole-file copy).
+    ///
+    /// A blob that no other inode uses is already private: then this reads
+    /// the metadata only and leaves the blob where it is, also in L2. Only
+    /// a copy on write brings the blob into L1 first.
     pub fn make_private(&self) -> Result<BlobId> {
         if !self.write {
             return Err(Error::Invalid("handle not opened for writing".into()));
         }
+        {
+            let st = lock(&self.state.st);
+            if !st.cow_running && self.tier.meta.blob(st.id)?.refs <= 1 {
+                return Ok(st.id);
+            }
+        }
+        self.ready_to_write()?;
         let mut orphaned = Vec::new();
         let r = self.private_state(&mut orphaned).map(|(st, _)| st.id);
         self.tier.delete_blobs(&orphaned);
@@ -4636,8 +4718,13 @@ impl Handle {
         if !self.write {
             return Err(Error::Invalid("handle not opened for writing".into()));
         }
-        if self.tier.keep_blob_len(self.blob_id(), len)? {
-            return Ok(());
+        // An error of the check (the blob row may be gone after a
+        // concurrent share or copy on write) takes the full path.
+        let id = self.blob_id();
+        match self.tier.keep_blob_len(id, len) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) => debug!("tier: length check of blob {id}: {e}, taking the full path"),
         }
         self.modify(len, len, Some(len), |f| {
             f.set_len(len)?;
