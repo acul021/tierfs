@@ -127,6 +127,20 @@
 //! - `evict_open_blobs_total{rule}`: evictions of blobs with open read
 //!   handles (also counted in `evict_blobs_total`). The handles go on
 //!   reading from L2.
+//!
+//! # Chunks and write backpressure
+//!
+//! - `chunks_dirty{rule}`: chunks waiting for upload, over the blobs that
+//!   are uploaded (tiered or under an `upload_early` rule), set with the
+//!   other gauges.
+//! - `chunks_uploaded_early_total{rule}`: chunks of `upload_early` files
+//!   uploaded while the file could still be written. Their bytes also count
+//!   in `upload_bytes_total`.
+//! - `chunks_punched_total{rule}`: uploaded chunks punched out of L1 by the
+//!   second eviction stage.
+//! - `write_wait_seconds{rule}`: how long writes waited for L1 space
+//!   (only writes that waited), and `write_wait_timeouts_total{rule}` the
+//!   writes that gave up after `write_wait_timeout`.
 
 mod coverage;
 mod server;
@@ -613,6 +627,11 @@ pub struct Metrics {
     l1_blobs: U64Gauge,
     l1_resident_bytes: Family<RuleLabels, U64Gauge>,
     l1_resident_blobs: Family<RuleLabels, U64Gauge>,
+    chunks_dirty: Family<RuleLabels, U64Gauge>,
+    chunks_uploaded_early: Family<RuleLabels, Counter>,
+    chunks_punched: Family<RuleLabels, Counter>,
+    write_wait_seconds: HistogramFamily<RuleLabels>,
+    write_wait_timeouts: Family<RuleLabels, Counter>,
     dirty_blobs: U64Gauge,
     dirty_bytes: U64Gauge,
     open_handles: U64Gauge,
@@ -634,6 +653,11 @@ fn transfer_buckets() -> impl Iterator<Item = f64> {
 
 fn transfer_histogram() -> Histogram {
     Histogram::new(transfer_buckets())
+}
+
+/// Buckets for `write_wait_seconds`: 10 ms to about 5.5 minutes.
+fn wait_histogram() -> Histogram {
+    Histogram::new(exponential_buckets(0.01, 2.0, 16))
 }
 
 /// Buckets for `refetch_interval_seconds`: 10 s to about 1.9 days.
@@ -719,6 +743,11 @@ impl Metrics {
             l1_blobs: U64Gauge::default(),
             l1_resident_bytes: Family::default(),
             l1_resident_blobs: Family::default(),
+            chunks_dirty: Family::default(),
+            chunks_uploaded_early: Family::default(),
+            chunks_punched: Family::default(),
+            write_wait_seconds: Family::new_with_constructor(wait_histogram),
+            write_wait_timeouts: Family::default(),
             dirty_blobs: U64Gauge::default(),
             dirty_bytes: U64Gauge::default(),
             open_handles: U64Gauge::default(),
@@ -797,6 +826,9 @@ impl Metrics {
                 &self.evict_open_blobs,
                 &self.refetch_blobs,
                 &self.refetch_bytes,
+                &self.chunks_uploaded_early,
+                &self.chunks_punched,
+                &self.write_wait_timeouts,
             ] {
                 let _ = f.get_or_create(&l);
             }
@@ -806,11 +838,13 @@ impl Metrics {
                 &self.evict_idle_seconds,
                 &self.evict_residency_seconds,
                 &self.refetch_interval_seconds,
+                &self.write_wait_seconds,
             ] {
                 let _ = f.get_or_create(&l);
             }
             let _ = self.l1_resident_bytes.get_or_create(&l);
             let _ = self.l1_resident_blobs.get_or_create(&l);
+            let _ = self.chunks_dirty.get_or_create(&l);
             for a in Admission::ALL {
                 let _ = self.fetch_admissions.get_or_create(&ReasonRuleLabels {
                     reason: a.as_str(),
@@ -989,6 +1023,31 @@ impl Metrics {
             "l1_resident_blobs",
             "Blobs in L1 that the coverage tracker knows, by rule",
             self.l1_resident_blobs.clone(),
+        );
+        r.register(
+            "chunks_dirty",
+            "Chunks modified in L1 and not yet uploaded, over the blobs that are uploaded, by rule",
+            self.chunks_dirty.clone(),
+        );
+        r.register(
+            "chunks_uploaded_early",
+            "Chunks of files under an upload_early rule uploaded while the file could still be written, by rule",
+            self.chunks_uploaded_early.clone(),
+        );
+        r.register(
+            "chunks_punched",
+            "Uploaded chunks punched out of L1 by the second eviction stage, by rule",
+            self.chunks_punched.clone(),
+        );
+        r.register(
+            "write_wait_seconds",
+            "Time writes waited for L1 space (only writes that waited), by rule",
+            self.write_wait_seconds.clone(),
+        );
+        r.register(
+            "write_wait_timeouts",
+            "Writes that failed after waiting write_wait_timeout for L1 space, by rule",
+            self.write_wait_timeouts.clone(),
         );
         r.register(
             "dirty_blobs",
@@ -1229,6 +1288,51 @@ impl Metrics {
             .observe(elapsed.as_secs_f64());
         if raced {
             self.upload_raced.get_or_create(&l).inc();
+        }
+    }
+
+    /// A chunk of `bytes` bytes of blob `id` was uploaded on its own (not
+    /// as part of a whole-blob upload). Counts the bytes in `upload_bytes`,
+    /// and with `early` (a file under an `upload_early` rule) the chunk in
+    /// `chunks_uploaded_early`.
+    pub fn chunk_uploaded(&self, id: BlobId, bytes: u64, early: bool) {
+        let l = self.rule_labels(self.coverage.rule_of(id).unwrap_or(RuleLabel::UNTRACKED));
+        self.upload_bytes.get_or_create(&l).inc_by(bytes);
+        if early {
+            self.chunks_uploaded_early.get_or_create(&l).inc();
+        }
+    }
+
+    /// A chunk of blob `id` was punched out of L1.
+    pub fn chunk_punched(&self, id: BlobId) {
+        let l = self.rule_labels(self.coverage.rule_of(id).unwrap_or(RuleLabel::UNTRACKED));
+        self.chunks_punched.get_or_create(&l).inc();
+    }
+
+    /// A write of a blob with rule `rule` waited `waited` for L1 space, and
+    /// gave up if `timed_out`.
+    pub fn write_waited(&self, rule: RuleLabel, waited: Duration, timed_out: bool) {
+        let l = self.rule_labels(rule);
+        self.write_wait_seconds
+            .get_or_create(&l)
+            .observe(waited.as_secs_f64());
+        if timed_out {
+            self.write_wait_timeouts.get_or_create(&l).inc();
+        }
+    }
+
+    /// Sets `chunks_dirty` per rule. Rules not in `counts` are set to 0.
+    pub fn set_chunks_dirty(&self, counts: &HashMap<RuleLabel, u64>) {
+        for r in self.configured_rules() {
+            let l = self.rule_labels(r);
+            self.chunks_dirty
+                .get_or_create(&l)
+                .set(counts.get(&r).copied().unwrap_or(0));
+        }
+        if let Some(&n) = counts.get(&RuleLabel::UNTRACKED) {
+            self.chunks_dirty
+                .get_or_create(&self.rule_labels(RuleLabel::UNTRACKED))
+                .set(n);
         }
     }
 

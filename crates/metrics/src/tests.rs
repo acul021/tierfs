@@ -54,6 +54,11 @@ fn fresh_exposition_has_all_series() {
         "tierfs_dirty_bytes",
         "tierfs_open_handles",
         "tierfs_evict_open_blobs_total{rule=\"default\"}",
+        "tierfs_chunks_dirty{rule=\"default\"}",
+        "tierfs_chunks_uploaded_early_total{rule=\"default\"}",
+        "tierfs_chunks_punched_total{rule=\"default\"}",
+        "tierfs_write_wait_seconds_count{rule=\"default\"}",
+        "tierfs_write_wait_timeouts_total{rule=\"default\"}",
     ] {
         assert_series(&t, name, "0");
     }
@@ -789,5 +794,63 @@ fn admissions_open_evictions_and_reads_with_a_rule() {
         &t,
         "tierfs_read_bytes_total{source=\"l2\",rule=\"default\"}",
         "1000",
+    );
+}
+
+#[test]
+fn chunk_and_write_wait_series() {
+    let m = ruled();
+    let id = BlobId(42);
+    m.l1_resident(id, 8 * MIB, || m.rule_for_paths(&[PathBuf::from("/bulk/x")]));
+    m.chunk_uploaded(id, 4 * MIB, true);
+    m.chunk_uploaded(id, MIB, false);
+    m.chunk_punched(id);
+    m.chunk_punched(BlobId(7));
+    let rule_a = m.rule_for_paths(&[PathBuf::from("/bulk/x")]);
+    m.write_waited(rule_a, Duration::from_millis(30), false);
+    m.write_waited(RuleLabel::DEFAULT, Duration::from_secs(3), true);
+    let mut dirty = HashMap::new();
+    dirty.insert(rule_a, 5);
+    m.set_chunks_dirty(&dirty);
+    let t = text(&m);
+    let a = m.rule_name(rule_a).to_string();
+    assert_series(
+        &t,
+        &format!("tierfs_upload_bytes_total{{rule=\"{a}\"}}"),
+        &(5 * MIB).to_string(),
+    );
+    assert_series(
+        &t,
+        &format!("tierfs_chunks_uploaded_early_total{{rule=\"{a}\"}}"),
+        "1",
+    );
+    assert_series(
+        &t,
+        &format!("tierfs_chunks_punched_total{{rule=\"{a}\"}}"),
+        "1",
+    );
+    assert_series(&t, "tierfs_chunks_punched_total{rule=\"untracked\"}", "1");
+    assert_series(
+        &t,
+        &format!("tierfs_write_wait_seconds_count{{rule=\"{a}\"}}"),
+        "1",
+    );
+    assert_series(
+        &t,
+        &format!("tierfs_write_wait_timeouts_total{{rule=\"{a}\"}}"),
+        "0",
+    );
+    assert_series(
+        &t,
+        "tierfs_write_wait_timeouts_total{rule=\"default\"}",
+        "1",
+    );
+    assert_series(&t, &format!("tierfs_chunks_dirty{{rule=\"{a}\"}}"), "5");
+    assert_series(&t, "tierfs_chunks_dirty{rule=\"default\"}", "0");
+    m.set_chunks_dirty(&HashMap::new());
+    assert_series(
+        &text(&m),
+        &format!("tierfs_chunks_dirty{{rule=\"{a}\"}}"),
+        "0",
     );
 }
