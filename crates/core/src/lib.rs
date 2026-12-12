@@ -466,13 +466,20 @@ pub trait MetaStore: Send + Sync {
         Ok(Vec::new())
     }
     /// Blobs with chunks that may be punched out of L1 (in L1 and L2, not
-    /// dirty, not the last chunk, see [`ChunkMap::punchable`]) and no inode
-    /// that pins them without the `upload_early` option, least recently
-    /// accessed first, each with the bytes of those chunks. The default has
-    /// none.
+    /// dirty, not the last chunk, see [`ChunkMap::punchable`]) that
+    /// [`MetaStore::punch_allowed`] allows, least recently accessed first,
+    /// each with the bytes of those chunks. The default has none.
     fn punch_candidates(&self, limit: usize) -> Result<Vec<(BlobState, u64)>> {
         let _ = limit;
         Ok(Vec::new())
+    }
+    /// True if the second eviction stage may punch chunks of blob `id`:
+    /// an inode with the `upload_early` option uses it, and no pinned inode
+    /// without the option does. `Error::NotFound` if the blob does not
+    /// exist. The default allows none.
+    fn punch_allowed(&self, id: BlobId) -> Result<bool> {
+        self.blob(id)?;
+        Ok(false)
     }
 
     // -- reservations (fallocate) --

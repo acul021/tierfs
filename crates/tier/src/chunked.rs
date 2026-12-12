@@ -880,7 +880,7 @@ impl Tier {
             v.sort();
             v.into_iter().map(|(_, i)| i).collect()
         };
-        if order.is_empty() {
+        if order.is_empty() || !self.meta.punch_allowed(id)? {
             return Ok(0);
         }
         let file = self.l1.open(id, true)?;
@@ -898,6 +898,15 @@ impl Tier {
             let m = st.mem[k as usize];
             if !st.map.punchable(k) || m.writing > 0 || m.filling {
                 continue;
+            }
+            // Checked again for every chunk: a rename or link since the
+            // candidate query may have put the blob under a pinned path
+            // without `upload_early`. One that comes after this check is
+            // followed by the pin thread's `ensure_l1`, which waits for
+            // this claim and then brings the punched chunks back.
+            if !self.meta.punch_allowed(id)? {
+                debug!("tier: chunks of {id} may not be punched any more");
+                break;
             }
             // Out of L1 in the metadata first: after a crash between the
             // two steps the chunk is read from L2, which has it.

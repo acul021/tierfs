@@ -1574,6 +1574,7 @@ impl MetaStore for SqliteMeta {
                 .prepare_cached(&format!(
                     "{PUNCH_SELECT}
                      WHERE b.punchable > 0
+                       AND EXISTS (SELECT 1 FROM inodes i WHERE i.blob = b.id AND i.early = 1)
                        AND NOT EXISTS (SELECT 1 FROM inodes i
                                        WHERE i.blob = b.id AND i.policy = 0 AND i.early = 0)
                      ORDER BY b.last_access, b.id LIMIT ?1"
@@ -1586,6 +1587,22 @@ impl MetaStore for SqliteMeta {
                 .into_iter()
                 .map(|(b, n)| (blob_state(b), i64_u64(n)))
                 .collect())
+        })
+    }
+
+    fn punch_allowed(&self, id: BlobId) -> Result<bool> {
+        self.read(|c| {
+            if !blob_exists(c, id)? {
+                return fail(Error::NotFound);
+            }
+            let ok: bool = c
+                .prepare_cached(
+                    "SELECT EXISTS (SELECT 1 FROM inodes WHERE blob = ?1 AND early = 1)
+                        AND NOT EXISTS (SELECT 1 FROM inodes
+                                        WHERE blob = ?1 AND policy = 0 AND early = 0)",
+                )?
+                .query_row([&id_bytes(id)[..]], |r| r.get(0))?;
+            Ok(ok)
         })
     }
 

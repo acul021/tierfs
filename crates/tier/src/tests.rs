@@ -411,6 +411,8 @@ struct FakeMeta {
     after_blob_on: Mutex<Option<(BlobId, String, Hook)>>,
     /// `write_chunks` fails without a change while set.
     fail_write_chunks: AtomicBool,
+    /// Runs once, at the end of the next `punch_candidates`.
+    after_punch_candidates: Mutex<Option<Hook>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -459,6 +461,12 @@ impl FakeMeta {
     /// The chunk map of `id`.
     fn map(&self, id: BlobId) -> ChunkMap {
         lock(&self.s).map_mut(id).expect("blob").clone()
+    }
+    /// Changes the policy of inode `ino`, as a rename does.
+    fn set_policy(&self, ino: Ino, policy: Policy) {
+        let mut s = lock(&self.s);
+        s.inodes.get_mut(&ino).expect("inode").1 = policy;
+        s.recount();
     }
     fn add_inode(&self, ino: Ino, id: BlobId, policy: Policy) {
         let mut s = lock(&self.s);
@@ -684,7 +692,7 @@ impl MetaStore for FakeMeta {
         let mut v: Vec<_> = s
             .blobs
             .values()
-            .filter(|b| !s.strictly_pinned(b.id))
+            .filter(|b| s.early_blob(b.id) && !s.strictly_pinned(b.id))
             .filter_map(|b| {
                 let n = s.maps.get(&b.id)?.punchable_bytes();
                 (n > 0).then(|| (b.clone(), n))
@@ -692,7 +700,19 @@ impl MetaStore for FakeMeta {
             .collect();
         v.sort_by_key(|(b, _)| b.last_access);
         v.truncate(limit);
+        drop(s);
+        let hook = lock(&self.after_punch_candidates).take();
+        if let Some(h) = hook {
+            h();
+        }
         Ok(v)
+    }
+    fn punch_allowed(&self, id: BlobId) -> Result<bool> {
+        let s = lock(&self.s);
+        if !s.blobs.contains_key(&id) {
+            return Err(Error::NotFound);
+        }
+        Ok(s.early_blob(id) && !s.strictly_pinned(id))
     }
     fn record_access(&self, id: BlobId, now: SystemTime) -> Result<()> {
         self.accesses.fetch_add(1, Ordering::SeqCst);

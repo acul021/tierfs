@@ -1058,29 +1058,28 @@ fn early_flag_and_candidates() {
     m.record_access(tid, t(100)).unwrap();
     m.record_access(aid, t(200)).unwrap();
     let p = m.punch_candidates(10).unwrap();
-    // The pinned blob without the early option stays whole.
+    // Only the blob of the early file: the pinned blob without the early
+    // option stays whole, and so does the plain tiered one.
     assert_eq!(
         p.iter().map(|(b, n)| (b.id, *n)).collect::<Vec<_>>(),
-        vec![(tid, MB4), (aid, MB4)]
+        vec![(aid, MB4)]
     );
+    assert!(m.punch_allowed(aid).unwrap());
+    assert!(!m.punch_allowed(hid).unwrap());
+    assert!(!m.punch_allowed(tid).unwrap());
+    assert!(matches!(m.punch_allowed(BlobId(7)), Err(Error::NotFound)));
 
     // Moving the early file under a plain pinned path ends both.
     m.rename(inbox, os("a"), hold, os("a")).unwrap();
     m.retag(a, &r).unwrap();
     assert!(m.early_upload_candidates(10).unwrap().is_empty());
-    assert_eq!(
-        ids(m
-            .punch_candidates(10)
-            .unwrap()
-            .into_iter()
-            .map(|x| x.0)
-            .collect()),
-        vec![tid]
-    );
+    assert!(m.punch_candidates(10).unwrap().is_empty());
+    assert!(!m.punch_allowed(aid).unwrap());
     // A hard link into the early path brings it back.
     m.link(a, inbox, os("a2")).unwrap();
     m.retag(a, &r).unwrap();
     assert_eq!(ids(m.early_upload_candidates(10).unwrap()), vec![aid]);
+    assert!(m.punch_allowed(aid).unwrap());
 }
 
 /// Schema of version 1, before the chunk state.
@@ -1201,7 +1200,17 @@ fn migrates_a_version_1_database() {
         vec![BlobId(100), BlobId(103)]
     );
     assert_eq!(ids(m.eviction_candidates(10).unwrap()), vec![BlobId(101)]);
-    // Tiered clean blob with three chunks: chunks 0 and 1 punchable.
+    // A tiered clean blob with three chunks has chunks 0 and 1 punchable,
+    // but only files under an `upload_early` rule lose chunks.
+    assert!(m.punch_candidates(10).unwrap().is_empty());
+    {
+        let c = m.conn().unwrap();
+        c.execute(
+            "UPDATE inodes SET early = 1 WHERE blob = ?1",
+            [&id_bytes(BlobId(101))[..]],
+        )
+        .unwrap();
+    }
     assert_eq!(
         m.punch_candidates(10)
             .unwrap()

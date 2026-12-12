@@ -813,3 +813,38 @@ fn one_worker_at_a_time_uploads_the_chunks_of_a_blob() {
     assert_eq!(e.tier.upload_chunks(&*e.l2, E, true).expect("upload"), 2);
     assert_eq!(e.l2.get(E).as_deref(), Some(&data[..]));
 }
+
+#[test]
+fn the_second_stage_punches_only_blobs_of_upload_early_files() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 1);
+    let (w, _, _) = tiered_file(&e, data.len());
+    drop(w);
+    e.tier.upload_pass().unwrap();
+    assert!(!e.meta.state(E).dirty);
+    // A tiered blob without the option: stage 1 evicts it whole when it
+    // can, stage 2 never punches it (here a writer keeps it from stage 1).
+    let w = e.tier.open_ino(EINO, true).expect("open");
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).unwrap(), 0);
+    assert!(e.meta.map(E).l1.all());
+    drop(w);
+}
+
+#[test]
+fn the_second_stage_checks_the_blob_again_before_it_punches() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 2);
+    let w = early_file(&e, &data);
+    e.tier.upload_pass().unwrap();
+    // A rename to a pinned path without the option, after the candidate
+    // query and before the punch.
+    let meta = Arc::clone(&e.meta);
+    *lock(&e.meta.after_punch_candidates) = Some(Box::new(move || {
+        meta.set_early(EINO, false);
+        meta.set_policy(EINO, Policy::Pinned);
+    }));
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).unwrap(), 0);
+    assert!(e.meta.map(E).l1.all());
+    assert_eq!(e.l1.punched(E), 0);
+    drop(w);
+}
