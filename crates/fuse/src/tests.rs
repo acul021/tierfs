@@ -1,13 +1,13 @@
 use std::ffi::OsStr;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tierfs_core::*;
 
 use crate::fakes::{FakeTier, MemMeta, MemStore, Prefixes};
-use crate::TierFs;
+use crate::{fetch_pinned, TierFs};
 
 struct Env {
     fs: TierFs<FakeTier>,
@@ -1763,4 +1763,17 @@ fn pin_all_fetches_pinned_blobs_out_of_l1_but_not_early_ones() {
         !e.tier.ensured.lock().unwrap().contains(&gid),
         "the chunks of an early file may stay punched"
     );
+}
+
+#[test]
+fn a_failing_entry_does_not_stop_the_fetch_of_pinned_blobs() {
+    let e = env();
+    let pin = e.mkdir(ROOT_INO, "pin");
+    let a = e.file(pin, "a", b"a");
+    let b = e.file(pin, "b", b"b");
+    let (aid, _) = (e.evict(a), e.evict(b));
+    // The walk takes `b` before `a`.
+    e.meta.fail_blob_of.lock().unwrap().insert(b);
+    fetch_pinned(&*e.meta, &*e.tier, ROOT_INO, &AtomicBool::new(false));
+    assert!(e.tier.ensured.lock().unwrap().contains(&aid));
 }

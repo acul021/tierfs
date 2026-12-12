@@ -1650,9 +1650,7 @@ fn pin_loop<E: Engine>(rx: Receiver<Ino>, meta: &dyn MetaStore, tier: &E, stop: 
             skipped += 1;
             continue;
         }
-        if let Err(e) = fetch_pinned(meta, tier, ino, stop) {
-            warn!("fetching pinned blobs below inode {ino}: {e}");
-        }
+        fetch_pinned(meta, tier, ino, stop);
     }
     if skipped > 0 {
         info!("shutdown: skipped {skipped} queued pin fetches");
@@ -1727,42 +1725,48 @@ fn run_job<E: Engine>(
 }
 
 /// Fetches into L1 the blobs of Pinned files at or below `ino` that are not
-/// in L1. Runs on the pin thread after a rename, link or share. Stops early
-/// when `stop` is set.
-fn fetch_pinned<E: Engine + ?Sized>(
-    meta: &dyn MetaStore,
-    tier: &E,
-    ino: Ino,
-    stop: &AtomicBool,
-) -> Result<()> {
+/// in L1. Runs on the pin thread after a rename, link or share, and for the
+/// whole tree at the start (`pin_all`). Stops early when `stop` is set. An
+/// entry that fails is logged and skipped; the walk goes on with the rest.
+fn fetch_pinned<E: Engine + ?Sized>(meta: &dyn MetaStore, tier: &E, ino: Ino, stop: &AtomicBool) {
     let mut stack = vec![ino];
     while let Some(ino) = stack.pop() {
         if stop.load(Ordering::SeqCst) {
-            return Ok(());
+            return;
         }
-        let attr = match meta.getattr(ino) {
-            Ok(a) => a,
+        match fetch_pinned_entry(meta, tier, ino, &mut stack) {
             // Removed in the meantime.
-            Err(Error::NotFound) => continue,
-            Err(e) => return Err(e),
-        };
-        match attr.kind {
-            FileKind::Dir => {
-                stack.extend(meta.readdir(ino, 0)?.into_iter().map(|e| e.ino));
-            }
-            FileKind::File if attr.policy == Policy::Pinned => {
-                let id = meta.blob_of(ino)?;
-                // A blob that only `upload_early` files pin may keep its
-                // chunks punched out of L1.
-                if !meta.blob(id)?.in_l1 && !meta.punch_allowed(id).unwrap_or(false) {
-                    debug!("inode {ino} became pinned, fetching blob {id} into L1");
-                    if let Err(e) = tier.ensure_l1(id) {
-                        warn!("fetching blob {id} of pinned inode {ino}: {e}");
-                    }
+            Ok(()) | Err(Error::NotFound) => {}
+            Err(e) => warn!("fetching pinned blobs: inode {ino} skipped: {e}"),
+        }
+    }
+}
+
+/// One entry of `fetch_pinned`: pushes the children of a directory onto
+/// `stack`, fetches the blob of a pinned file.
+fn fetch_pinned_entry<E: Engine + ?Sized>(
+    meta: &dyn MetaStore,
+    tier: &E,
+    ino: Ino,
+    stack: &mut Vec<Ino>,
+) -> Result<()> {
+    let attr = meta.getattr(ino)?;
+    match attr.kind {
+        FileKind::Dir => {
+            stack.extend(meta.readdir(ino, 0)?.into_iter().map(|e| e.ino));
+        }
+        FileKind::File if attr.policy == Policy::Pinned => {
+            let id = meta.blob_of(ino)?;
+            // A blob that only `upload_early` files pin may keep its
+            // chunks punched out of L1.
+            if !meta.blob(id)?.in_l1 && !meta.punch_allowed(id).unwrap_or(false) {
+                debug!("inode {ino} became pinned, fetching blob {id} into L1");
+                if let Err(e) = tier.ensure_l1(id) {
+                    warn!("fetching blob {id} of pinned inode {ino}: {e}");
                 }
             }
-            _ => {}
         }
+        _ => {}
     }
     Ok(())
 }

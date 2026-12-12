@@ -195,6 +195,8 @@ pub struct MemMeta {
     pub on_setattr: Mutex<Option<SetattrHook>>,
     /// Test hook: runs at the start of every `retag`.
     pub on_retag: Mutex<Option<SetattrHook>>,
+    /// Test hook: `blob_of` fails with `Error::Other` for these inodes.
+    pub fail_blob_of: Mutex<std::collections::HashSet<Ino>>,
 }
 
 pub type SetattrHook = Box<dyn Fn(&MemMeta) + Send + Sync>;
@@ -227,6 +229,7 @@ impl MemMeta {
             durable: std::sync::atomic::AtomicU32::new(0),
             on_setattr: Mutex::new(None),
             on_retag: Mutex::new(None),
+            fail_blob_of: Mutex::new(std::collections::HashSet::new()),
             s: Mutex::new(State {
                 nodes,
                 dentries: BTreeMap::new(),
@@ -630,6 +633,9 @@ impl MetaStore for MemMeta {
     }
 
     fn blob_of(&self, ino: Ino) -> Result<BlobId> {
+        if self.fail_blob_of.lock().unwrap().contains(&ino) {
+            return Err(Error::Other("injected blob_of failure".into()));
+        }
         let s = self.s.lock().unwrap();
         s.node(ino)?
             .blob
