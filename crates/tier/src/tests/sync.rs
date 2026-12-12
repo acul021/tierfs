@@ -303,3 +303,172 @@ fn a_shrink_to_a_slot_boundary_cuts_the_l2_blob_at_the_sync_point() {
     assert_eq!(e.l2.get(E).map(|d| d.len()), Some(CU + (64 << 10)));
     assert_eq!(value(&m, UPLOADED), 128, "no slot went up again");
 }
+
+/// Records every sync point step, and whether some thread held
+/// `reserving` at it.
+fn watch_syncs(e: &Env) -> (Arc<AtomicUsize>, Arc<AtomicBool>) {
+    let steps = Arc::new(AtomicUsize::new(0));
+    let under = Arc::new(AtomicBool::new(false));
+    let tier = Arc::downgrade(&e.tier);
+    let (s, u) = (Arc::clone(&steps), Arc::clone(&under));
+    let hook: SyncHook = Arc::new(move |_: BlobId, _: SyncStep| {
+        s.fetch_add(1, Ordering::SeqCst);
+        if let Some(t) = tier.upgrade() {
+            if t.reserving.try_lock().is_err() {
+                u.store(true, Ordering::SeqCst);
+            }
+        }
+        Ok(())
+    });
+    *lock(&e.tier.sync_hook) = Some(hook);
+    (steps, under)
+}
+
+/// The space check of an admission, a fill, a fetch for a write or a copy
+/// on write (`make_room`) runs under `reserving` and runs no sync point.
+/// A write-side caller that fails for space only a sync point frees runs
+/// the sync points without `reserving` and tries again.
+#[test]
+fn make_room_runs_no_sync_point_and_a_write_side_retry_does() {
+    const B: BlobId = BlobId(0xb);
+    let (e, m) = sparse_env(cfg(), 6 * C);
+    let data = pattern(3 * CU + 100, 13);
+    let w = early_empty(&e, E, EINO);
+    w.write_at(&data, 0).expect("write");
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(dirty(&e, E), vec![true; 4], "the writer keeps them waiting");
+    // A clean tiered blob that eviction can take.
+    let other = pattern(2 * CU, 16);
+    e.l1.put(B, &other);
+    e.l2.put(B, &other);
+    e.meta.add_blob(B, 2 * C, true, true, false, 0);
+    e.meta.add_inode(8, B, Policy::Tiered);
+    let (steps, under) = watch_syncs(&e);
+    // Room once B is evicted: the sync point of E would make its chunks
+    // candidates too, but make_room does not run it.
+    {
+        let _serial = e.tier.lock_reserving();
+        e.tier.make_room(2 * C + C / 2).expect("room");
+    }
+    assert!(!e.meta.state(B).in_l1, "B evicted");
+    // Room only with E's chunks punched.
+    {
+        let _serial = e.tier.lock_reserving();
+        let r = e.tier.make_room(4 * C);
+        assert!(matches!(r, Err(Error::NoSpace)), "{r:?}");
+    }
+    assert_eq!(
+        steps.load(Ordering::SeqCst),
+        0,
+        "no sync point in make_room"
+    );
+    assert_eq!(e.l1.punched(E), 0);
+    e.tier
+        .with_synced_room(|| {
+            let _serial = e.tier.lock_reserving();
+            e.tier.make_room(4 * C)
+        })
+        .expect("room after the sync points");
+    assert!(steps.load(Ordering::SeqCst) > 0);
+    assert!(
+        !under.load(Ordering::SeqCst),
+        "a sync point under reserving"
+    );
+    assert_eq!(syncs(&m, SyncReason::Evict), 1);
+    assert_eq!(dirty(&e, E), vec![false; 4]);
+    assert!(e.l1.punched(E) >= 2 * C);
+    drop(w);
+}
+
+/// A write that waits for space while the uploaded chunks of a file with
+/// a writer wait for a sync point: the evictor runs the sync point in its
+/// own pass, outside `reserving`, punches the chunks, and the write goes
+/// on.
+#[test]
+fn a_waiting_write_goes_on_after_the_evictors_sync_point_and_punch() {
+    let mut c = cfg();
+    c.upload_workers = 1;
+    c.fetch_workers = 1;
+    c.write_wait_timeout = Duration::from_secs(20);
+    let (e, m) = sparse_env(c, 4 * C);
+    let data = pattern(3 * CU + 100, 14);
+    let w = early_empty(&e, E, EINO);
+    w.write_at(&data, 0).expect("write");
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(dirty(&e, E), vec![true; 4]);
+    let (_steps, under) = watch_syncs(&e);
+    e.tier.start().expect("start");
+    // Needs 2 MiB more than is free.
+    let more = pattern(CU + CU / 2, 15);
+    let started = Instant::now();
+    w.write_at(&more, data.len() as u64)
+        .expect("write after waiting");
+    assert!(started.elapsed() < Duration::from_secs(20));
+    e.tier.shutdown();
+    assert!(syncs(&m, SyncReason::Evict) >= 1);
+    assert!(
+        !under.load(Ordering::SeqCst),
+        "a sync point under reserving"
+    );
+    assert!(e.l1.punched(E) > 0);
+    let mut want = data;
+    want.extend_from_slice(&more);
+    let mut got = vec![0u8; want.len()];
+    let mut n = 0;
+    while n < got.len() {
+        let k = w.read_at(&mut got[n..], n as u64).expect("read");
+        assert!(k > 0, "short read at {n}");
+        n += k;
+    }
+    assert_eq!(got, want);
+}
+
+/// A chunk that a shrink to a slot boundary made dirty has no slot to
+/// upload, so no upload makes a sync point wait. An `fsync` with the
+/// writer still open makes it clean anyway: it needs only the length of
+/// the L2 blob.
+#[test]
+fn an_fsync_cleans_a_dirty_chunk_with_no_slot_to_upload() {
+    let (e, m) = sparse_env(cfg(), 1 << 40);
+    let data = pattern(2 * CU, 18);
+    let w = early_empty(&e, E, EINO);
+    w.write_at(&data, 0).expect("write");
+    e.tier.upload_pass().expect("upload");
+    w.sync().expect("fsync");
+    w.set_len(C + (64 << 10)).expect("shrink");
+    assert_eq!(dirty(&e, E), vec![false, true]);
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(dirty(&e, E), vec![false, true], "the writer is still open");
+    w.sync().expect("fsync");
+    assert_eq!(dirty(&e, E), vec![false, false]);
+    assert_eq!(e.l2.get(E).map(|d| d.len()), Some(CU + (64 << 10)));
+    assert_eq!(syncs(&m, SyncReason::Fsync), 2);
+    drop(w);
+}
+
+/// The delete of a blob whose slot uploads wait for a sync point closes
+/// the L2 blob they wrote into before it deletes it, and forgets the
+/// slots. An upload worker that still holds the cell opens nothing again.
+#[test]
+fn a_delete_closes_the_l2_blob_of_pending_slot_uploads() {
+    let (e, _m) = sparse_env(cfg(), 1 << 40);
+    let w = early_empty(&e, E, EINO);
+    w.write_at(&pattern(2 * CU, 19), 0).expect("write");
+    e.tier.upload_pass().expect("upload");
+    let cell = e.tier.chunk_cell(E).expect("cell");
+    let file = Arc::downgrade(&cell.lock().unsynced.l2.clone().expect("L2 blob open"));
+    assert!(cell.pending.load(Ordering::SeqCst));
+    e.meta.remove_inode(EINO);
+    e.tier.delete_blobs(&[E]);
+    // Deleted when the writer goes.
+    drop(w);
+    assert!(!e.l2.has(E) && !e.l1.has(E));
+    assert!(file.upgrade().is_none(), "the L2 blob is still open");
+    assert!(!cell.pending.load(Ordering::SeqCst));
+    assert!(cell.lock().unsynced.l2.is_none());
+    // A sync point through the old cell finds the blob gone.
+    let claim = e.tier.try_claim(E).expect("claim");
+    let r = e.tier.sync_blob(&claim, &cell, SyncReason::Fsync);
+    assert!(matches!(r, Err(Error::NotFound)), "{r:?}");
+    assert!(!e.l2.has(E));
+}

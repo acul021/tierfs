@@ -403,6 +403,11 @@ point of a blob runs under the blob's claim, in this order:
    (an unchecked chunk needs all its slots uploaded), with the `data` bits
    of its slots, and the chunk is checked from then on.
 
+A sync point for `fsync`, for the evictor or on shutdown also makes clean
+a dirty chunk of a blob with an L2 blob of chunk uploads that has no slot
+to upload, such as the chunk that a shrink to a slot boundary made dirty:
+it needs only the length of the L2 blob (step 1).
+
 A failed sync of L2 or L1 sends the uploaded slots back to their upload
 (L2 or L1 may have dropped them); a failed commit leaves the chunks dirty,
 and the next sync point commits them. A crash before a sync point leaves
@@ -415,9 +420,16 @@ Sync points run on demand, not on a timer:
 - when every dirty chunk of a blob waits only for one and no writer is
   registered (an upload pass checks it after the uploads of the blob);
 - on `fsync` of the file;
-- before the evictor evicts or punches: it runs the sync points of all
-  blobs with uploads that wait for one, so their chunks are candidates of
-  both stages;
+- before the evictor evicts or punches, in its own pass: it runs the sync
+  points of all blobs with uploads that wait for one, so their chunks are
+  candidates of both stages. The eviction that the space check of a
+  fetch, a fill, a copy on write or a reservation runs under `reserving`
+  (`make_room`, `reserve`) runs none: it takes what is clean already and
+  wakes the evictor. A write that waits for space wakes the evictor too,
+  and the evictor counts the bytes the waiting writes need, so its next
+  pass runs the sync points and punches the chunks. A fetch, a fill or a
+  copy on write for a write that fails for space while sync points wait
+  runs them itself, holding no lock, and checks once more;
 - on shutdown;
 - as a bound: once the uploads of a blob since its last sync point wrote
   `sync_max_bytes` (default 1 GiB) or the first of them is `sync_max_age`
@@ -507,7 +519,8 @@ unchecked chunks are read as L2 has them.
 An eviction thread checks the free space of the L1 filesystem every
 `evict_interval`. When free space drops below `min_free`, it first runs
 the sync points of the blobs whose uploads wait for one (see
-[Chunks](#chunks)), then evicts the L1 copies of clean tiered blobs, least
+[Chunks](#chunks); the eviction that a space check runs under
+`reserving` skips them), then evicts the L1 copies of clean tiered blobs, least
 recently used first, until `target_free` is free again. "Used" means opened or read. Writes and closes do not count.
 A blob is never evicted while it has a writer (a handle opened for
 writing counts from its first operation that needs write access, see
@@ -772,6 +785,7 @@ with the locks it holds.
    recorded.
 3. `reserving`, held across the space check of a fetch, a fill, a copy on
    write or a reservation, including the eviction pass that check may run.
+   That pass runs no sync point.
 4. The engine's table of open inodes (`files`). Only `share` holds it
    while it takes state locks. The evictor only tries it, under a claim
    (`drop_l1_files`), and skips its cleanup if `share` holds it.
@@ -850,7 +864,11 @@ The waits, with what the waiting thread holds:
   waits; an eviction ends after its metadata calls (an undo that keeps
   failing keeps the claim until it succeeds or the engine stops). The
   delete's sync of the metadata runs under the claim, without other
-  locks.
+  locks. Under the claim the delete closes the L2 blob that slot uploads
+  of the blob wrote into and forgets their slots, before it deletes the
+  blob in both layers. An upload or sync point that still holds the
+  blob's cell finds the blob gone in the metadata, under a later claim,
+  before it opens L2 again.
 - A chunk upload waits for the reads from L2 in progress in steps of
   100 ms under its claim, checking the cancel flag. Reads that start while
   it waits wait for it. Those reads hold at most the `punch` lock, which
@@ -861,9 +879,12 @@ The waits, with what the waiting thread holds:
   claim holding nothing (it dropped the state lock), and so does the
   shutdown, after the workers stopped. The upload workers and the evictor
   only try it and skip a busy blob. The evictor runs its sync points
-  first in every pass that evicts; inside `make_room` or `reserve` that is
-  under `reserving`, so admissions and reservations wait for the syncs of
-  L2 then.
+  first in every pass of its own that evicts, holding nothing. The
+  eviction inside `make_room` or `reserve` runs none, so no admission or
+  reservation waits under `reserving` for a sync of L2. A fetch, a fill
+  or a copy on write for a write that failed for space runs the sync
+  points after it let go of `reserving` (`with_synced_room`), holding
+  nothing (at most a truncation's resize hold, above the claims).
 - A fetch's runner and its readers wait for chunks that another of them
   copies, and the end of a fetch waits for the readers inside it; they
   hold no lock while they copy. `ensure_l1` waits for a fetch it joined.

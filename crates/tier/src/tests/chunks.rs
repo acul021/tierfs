@@ -2395,7 +2395,9 @@ fn a_write_that_ends_during_the_undo_of_an_eviction_keeps_the_undo() {
     *lock(&e.l1.s.on_write) = Some(Box::new(move |id| {
         if id == E && armed.swap(false, Ordering::SeqCst) {
             lock(&in_write_tx).send(()).unwrap();
-            lock(&go_rx).recv().unwrap();
+            lock(&go_rx)
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the undo of the eviction did not let the append go on within 10 s");
         }
     }));
     let (done_tx, done_rx) = mpsc::channel::<()>();
@@ -2416,7 +2418,9 @@ fn a_write_that_ends_during_the_undo_of_an_eviction_keeps_the_undo() {
                 h.write_at(b"APPENDED", 3 * C + 1000).expect("append");
                 done.send(()).unwrap();
             }));
-            lock(&in_write_rx).recv().unwrap();
+            lock(&in_write_rx)
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the append did not reach its data write within 10 s");
         }
         Ok(())
     });

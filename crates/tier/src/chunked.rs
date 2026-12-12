@@ -150,6 +150,14 @@ impl ChunkState {
             && (!self.map.unchecked.get(k) || self.touched.all_in(a, b))
     }
 
+    /// A sync point would make a chunk clean that no upload since the last
+    /// one touched: a dirty chunk of a blob that chunk uploads write into,
+    /// with no slot to upload (the chunk that held the old end of a
+    /// growth, say). It needs the L2 blob's length, no data.
+    pub(crate) fn cleanable_unsynced(&self) -> bool {
+        self.l2_blob && self.map.is_dirty() && (0..self.map.count()).any(|k| self.cleanable(k))
+    }
+
     /// Every dirty chunk may become clean: nothing waits for an upload.
     fn complete(&self) -> bool {
         (0..self.map.count()).all(|k| !self.map.dirty.get(k) || self.cleanable(k))
@@ -881,8 +889,15 @@ impl Tier {
         let cell = lock(&self.chunks).remove(&id);
         if let Some(c) = cell {
             self.cells_gen.fetch_add(1, Ordering::SeqCst);
-            let bytes = std::mem::take(&mut c.lock().unsynced.bytes);
-            self.unsynced_sub(bytes);
+            // Closes the L2 blob that uploads wrote into (the caller
+            // deletes it next, and some servers refuse to delete an open
+            // file) and forgets the slots that wait for a sync point.
+            // `delete_now` holds the claim, so no upload or sync point uses
+            // the file then; one that holds the cell and claims the blob
+            // later finds it gone in the metadata before it opens L2 again.
+            let mut st = c.lock();
+            st.touched.fill(false);
+            self.forget_unsynced(&c, &mut st);
         }
     }
 
@@ -1653,7 +1668,7 @@ impl Tier {
     /// blobs that are clean after it.
     pub(crate) fn sync_pending(&self, reason: SyncReason, wait: bool) -> usize {
         let mut clean = 0;
-        for cell in self.pending_cells() {
+        for cell in self.sync_cells() {
             let claim = if wait {
                 Some(self.claim_wait(cell.id))
             } else {
@@ -1677,7 +1692,7 @@ impl Tier {
         let Some(cell) = lock(&self.chunks).get(&id).cloned() else {
             return Ok(0);
         };
-        if !cell.pending.load(Ordering::SeqCst) {
+        if !cell.pending.load(Ordering::SeqCst) && !cell.lock().cleanable_unsynced() {
             return Ok(0);
         }
         let claim = self.claim_wait(id);
@@ -1691,6 +1706,26 @@ impl Tier {
             .filter(|c| c.pending.load(Ordering::SeqCst))
             .cloned()
             .collect()
+    }
+
+    /// The cells whose sync point would make a chunk clean: those with
+    /// uploads that wait for one, and those with a chunk that needs no
+    /// upload (`ChunkState::cleanable_unsynced`). Each cell is locked
+    /// after the table lock is gone.
+    fn sync_cells(&self) -> Vec<Arc<ChunkCell>> {
+        let cells: Vec<Arc<ChunkCell>> = lock(&self.chunks).values().cloned().collect();
+        cells
+            .into_iter()
+            .filter(|c| c.pending.load(Ordering::SeqCst) || c.lock().cleanable_unsynced())
+            .collect()
+    }
+
+    /// Some sync point would make a chunk clean (`sync_cells`).
+    pub(crate) fn has_sync_work(&self) -> bool {
+        let cells: Vec<Arc<ChunkCell>> = lock(&self.chunks).values().cloned().collect();
+        cells
+            .iter()
+            .any(|c| c.pending.load(Ordering::SeqCst) || c.lock().cleanable_unsynced())
     }
 
     /// The sync point of the claimed blob of `cell` (see the crate docs,
@@ -1709,6 +1744,9 @@ impl Tier {
     ) -> Result<u64> {
         let id = cell.id;
         let started = Instant::now();
+        // A blob deleted since the caller found its cell: its L2 blob must
+        // not be opened or created again (see `drop_cell`).
+        self.meta.blob(id)?;
         // The L2 length below is the one of memory: it must be in the
         // metadata first (see `upload_slots`).
         self.persist_unsaved(cell)?;
@@ -2155,7 +2193,20 @@ impl Tier {
     /// space (minus `extra`) reaches `target`: blobs by their last access,
     /// oldest first, and within a blob the oldest upload first. Returns the
     /// number of chunks punched.
+    ///
+    /// Runs the sync points that wait first, like the evictor
+    /// (`evict_to`): their chunks are punchable after them.
+    #[cfg(test)]
     pub(crate) fn punch_pass(&self, target: u64, extra: u64) -> Result<u64> {
+        if self.free_after(extra)? < i128::from(target) {
+            let _ = self.sync_pending(SyncReason::Evict, false);
+        }
+        self.punch_clean(target, extra)
+    }
+
+    /// `punch_pass` without the sync points: punches only chunks that are
+    /// clean already.
+    pub(crate) fn punch_clean(&self, target: u64, extra: u64) -> Result<u64> {
         if self.punch_unsupported.load(Ordering::SeqCst) {
             return Ok(0);
         }
@@ -2164,8 +2215,6 @@ impl Tier {
         if free >= target {
             return Ok(0);
         }
-        // Uploaded chunks that wait for a sync point: punchable after it.
-        let _ = self.sync_pending(SyncReason::Evict, false);
         let mut punched = 0u64;
         for (c, _) in self.meta.punch_candidates(crate::EVICT_BATCH)? {
             if free >= target || self.stopping() {

@@ -378,9 +378,12 @@
 //! dirty. Sync points run on demand: when every dirty chunk of a blob
 //! waits only for one and no writer is registered (`Complete`), when the
 //! uploads since the last one reach `sync_max_bytes` or `sync_max_age`
-//! (`Bound`), on an `fsync` of the file (`Fsync`), before the evictor
-//! evicts or punches (`Evict`, for every blob with uploads that wait), and
-//! on shutdown. A crash before a sync point loses only the knowledge of
+//! (`Bound`), on an `fsync` of the file (`Fsync`), when the evictor's own
+//! pass evicts or punches (`Evict`, for every blob with uploads that wait,
+//! never inside `make_room` or `reserve` under `reserving`), and on
+//! shutdown. `Fsync`, `Evict` and shutdown also clean a dirty chunk that
+//! has no slot to upload (`ChunkState::cleanable_unsynced`, a chunk that a
+//! shrink to a slot boundary made dirty, say). A crash before a sync point loses only the knowledge of
 //! the uploads: the chunks are dirty in the metadata, and the next run
 //! uploads all their slots with data again. Nothing that relies on L2
 //! being the only copy (a punch, an eviction) happens before the sync
@@ -455,7 +458,11 @@
 //! the cell lock. A sync point holds the blob's claim across its syncs and
 //! takes the `rewrite` lock (for a length change) and the cell lock under
 //! it, like a chunk upload; an `fsync` waits for the claim holding nothing,
-//! the evictor and the upload workers only try it. A truncation's hold comes before the state lock (or is
+//! the evictor and the upload workers only try it. No sync point runs
+//! under `reserving`: the eviction of `make_room` and `reserve` takes only
+//! what is clean and wakes the evictor, and a write-side caller that
+//! fails for space runs the sync points holding nothing and tries once
+//! more (`with_synced_room`). A truncation's hold comes before the state lock (or is
 //! taken under it without waiting for another hold); a fill holds no
 //! state lock and waits for no claim while it runs, and a fill under a
 //! claim waits for no hold.
@@ -1927,7 +1934,15 @@ impl Tier {
     /// minus outstanding reservations minus what running fetches still
     /// copy) without dropping below `min_free`, it runs an eviction pass,
     /// and fails with `Error::NoSpace` if the blob still does not fit.
+    ///
+    /// If L1 lacks the room because uploaded chunks wait for a sync point,
+    /// it runs those sync points (holding nothing) and tries once more
+    /// (`with_synced_room`).
     pub fn ensure_l1(&self, id: BlobId) -> Result<()> {
+        self.with_synced_room(|| self.ensure_l1_once(id))
+    }
+
+    fn ensure_l1_once(&self, id: BlobId) -> Result<()> {
         if !self.repair_one(id) {
             // A pending undo of an eviction means L1 may hold newer data than
             // L2: a fetch would overwrite it.
@@ -2024,6 +2039,11 @@ impl Tier {
             }
             self.ensure_l1(id)?;
         }
+        self.with_synced_room(|| self.reserve_in_l1(id, bytes))
+    }
+
+    /// The part of `reserve` under `reserving`, for a blob with an L1 file.
+    fn reserve_in_l1(&self, id: BlobId, bytes: u64) -> Result<u64> {
         let _serial = self.lock_reserving();
         let old = self.reservation_of(id)?;
         if bytes <= old {
@@ -2052,7 +2072,7 @@ impl Tier {
                 return Err(Error::NoSpace);
             }
             let need = extra.saturating_add(inflight);
-            self.evict_to(self.cfg.min_free, self.cfg.target_free, need)?;
+            self.evict_clean(need)?;
             if !self.fits(need)? {
                 info!("tier: reservation of {bytes} bytes for blob {id} does not fit in L1");
                 return Err(Error::NoSpace);
@@ -2674,7 +2694,7 @@ impl Tier {
         // The copy lands in L1: it must fit like a fetch. Checked under
         // `reserving`; the copy itself runs without it, so its size counts
         // as in flight (`cow_inflight`) until it is committed or discarded.
-        let inflight = {
+        let inflight = self.with_synced_room(|| {
             let _serial = self.lock_reserving();
             let size = src.len()?;
             self.make_room(size).inspect_err(|e| {
@@ -2682,8 +2702,8 @@ impl Tier {
                     info!("tier: copy on write of blob {old} ({size} bytes) does not fit into L1");
                 }
             })?;
-            CowInflight::new(self, size)
-        };
+            Ok(CowInflight::new(self, size))
+        })?;
         let new = loop {
             let id = random_blob_id()?;
             if !self.l1.exists(id)? {
@@ -3110,11 +3130,42 @@ impl Tier {
         {
             return Err(Error::NoSpace);
         }
-        self.evict_to(self.cfg.min_free, self.cfg.target_free, extra)?;
+        self.evict_clean(extra)?;
         if self.fits(extra)? {
             Ok(())
         } else {
             Err(Error::NoSpace)
+        }
+    }
+
+    /// The eviction pass of `make_room` and `reserve`, under `reserving`:
+    /// evicts and punches only what is clean already, and runs no sync
+    /// point (a sync of L2 under `reserving` would hold up every
+    /// admission, reservation and write-side fetch). If uploaded chunks
+    /// wait for a sync point, it wakes the evictor, which runs them in its
+    /// own pass.
+    fn evict_clean(&self, extra: u64) -> Result<usize> {
+        let r = self.evict_inner(self.cfg.min_free, self.cfg.target_free, extra, false);
+        if self.has_sync_work() {
+            self.kick();
+        }
+        r
+    }
+
+    /// Runs `f`, a space check under `reserving` and what it guards. If it
+    /// fails with `Error::NoSpace` while uploaded chunks wait for a sync
+    /// point, runs those sync points here, holding nothing, and runs `f`
+    /// once more: its eviction pass can then evict and punch the chunks
+    /// that became clean. So a write that needs a fetch, a fill or a copy
+    /// on write does not fail for space that only a sync point frees.
+    fn with_synced_room<T>(&self, f: impl Fn() -> Result<T>) -> Result<T> {
+        match f() {
+            Err(Error::NoSpace) if self.has_sync_work() => {
+                debug!("tier: L1 lacks room, running the pending sync points first");
+                self.sync_pending(tierfs_metrics::SyncReason::Evict, false);
+                f()
+            }
+            r => r,
         }
     }
 
@@ -4218,9 +4269,16 @@ impl Tier {
             .is_some_and(|f| f >= self.cfg.min_free))
     }
 
-    /// The eviction loop: if `effective_free(extra) < trigger`, evicts until
-    /// it reaches `target`.
+    /// The evictor's eviction loop: if `effective_free(extra) < trigger`,
+    /// runs the sync points that wait, then evicts until it reaches
+    /// `target`.
     fn evict_to(&self, trigger: u64, target: u64, extra: u64) -> Result<usize> {
+        self.evict_inner(trigger, target, extra, true)
+    }
+
+    /// `evict_to`, with the sync points first only with `sync`. Without,
+    /// it evicts and punches only what is clean already (`evict_clean`).
+    fn evict_inner(&self, trigger: u64, target: u64, extra: u64, sync: bool) -> Result<usize> {
         if self.l2.is_none() {
             return Ok(0);
         }
@@ -4237,7 +4295,9 @@ impl Tier {
         // Uploaded chunks that wait for a sync point: clean after it, they
         // are candidates of both stages. Nothing is evicted or punched
         // before L2 has it on disk and the bits are durable.
-        let _ = self.sync_pending(tierfs_metrics::SyncReason::Evict, false);
+        if sync {
+            let _ = self.sync_pending(tierfs_metrics::SyncReason::Evict, false);
+        }
         let mut evicted = 0;
         'rounds: loop {
             let cands = self.meta.eviction_candidates(EVICT_BATCH)?;
@@ -4272,7 +4332,7 @@ impl Tier {
         }
         // Second stage: uploaded chunks of blobs that stay in L1.
         if free < target_i && !self.stopping() {
-            if let Err(e) = self.punch_pass(target, extra) {
+            if let Err(e) = self.punch_clean(target, extra) {
                 warn!("tier: punching uploaded chunks failed: {e}");
             }
             free = self.free_after(extra)?;
