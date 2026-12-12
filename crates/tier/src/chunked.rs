@@ -101,9 +101,12 @@ impl ChunkState {
 
 /// The chunk state of one blob, shared by everyone who works on it.
 ///
-/// `st` is held across the metadata call that persists a change, so memory
-/// and metadata change together. Every change of the bits by the engine
-/// goes through it.
+/// The cell is the only writer of the blob's chunk bits while the engine
+/// runs. `st` is held across the metadata call that persists a change, so
+/// memory and metadata change together, and every change goes through it:
+/// those of single chunks and the whole-blob ones (`Tier::change_cell`).
+/// Memory therefore has the truth, and the metadata has the same bits
+/// unless the cell is `unsaved`.
 pub(crate) struct ChunkCell {
     pub(crate) id: BlobId,
     pub(crate) st: Mutex<ChunkState>,
@@ -133,13 +136,12 @@ pub(crate) struct ChunkCell {
     /// so the chunks of one blob are uploaded by one worker at a time.
     uploading: AtomicBool,
     /// A persist of the bits failed while memory had the truth (the end of
-    /// a write, a failed upload, a reload that kept chunks dirty), or the
-    /// reload after a whole-blob change failed (`reload_after_change`): the
-    /// metadata may lack dirty bits or the size that memory has. Changed
-    /// under `st`. While set, the next persist writes the whole map, a
-    /// reload merges the dirty bits and the size of memory into what it
-    /// reads, and the cell is not pruned. Memory is never more dirty than
-    /// the metadata without this flag.
+    /// a write, a failed upload, a failed whole-blob change): the metadata
+    /// may differ from memory, for example lack dirty bits or the size that
+    /// memory has. Changed under `st`. While set, the next persist writes
+    /// the whole map (`persist_unsaved`, every upload pass), no chunk is
+    /// uploaded, eviction skips the blob, and the cell is not pruned.
+    /// Memory is never more dirty than the metadata without this flag.
     pub(crate) unsaved: AtomicBool,
 }
 
@@ -480,7 +482,7 @@ impl WriteMark<'_> {
                 .meta
                 .write_chunks(self.cell.id, &st.map, Some(wall));
             // The data may be in L1: memory keeps the bits, and the
-            // metadata gets them with the next persist or reload.
+            // metadata gets them with the next persist.
             self.cell.unsaved.store(r.is_err(), Ordering::SeqCst);
             r
         };
@@ -549,8 +551,11 @@ impl Tier {
     // -- cells ---------------------------------------------------------------
 
     /// The chunk cell of `id`, loaded from the metadata if no one has it.
-    /// The load runs without the table lock; a layer change that overlaps
-    /// it (`apply_layers` bumps `cells_gen`) makes it load again.
+    /// The load runs without the table lock. It cannot miss a change: only
+    /// a cell in the table changes the bits of a blob (`change_cell`); a
+    /// load that finds a cell in the table when it is done takes that one,
+    /// and one that overlapped the removal of a cell from the table
+    /// (`cells_gen` moved) loads again.
     pub(crate) fn chunk_cell(&self, id: BlobId) -> Result<Arc<ChunkCell>> {
         loop {
             let gen = {
@@ -596,72 +601,31 @@ impl Tier {
             });
             if table.len() >= CELL_PRUNE_AT {
                 // A cell with unsaved bits stays until they are written.
+                let before = table.len();
                 table.retain(|_, c| Arc::strong_count(c) > 1 || c.unsaved.load(Ordering::SeqCst));
+                if table.len() != before {
+                    self.cells_gen.fetch_add(1, Ordering::SeqCst);
+                }
             }
             table.insert(id, Arc::clone(&cell));
             return Ok(cell);
         }
     }
 
-    /// Reloads the bits of a cell from the metadata, which has every change
-    /// the engine made (it persists under the cell lock) and possibly more.
-    ///
-    /// A whole-blob change (`apply_layers`) writes the metadata without the
-    /// cell lock, so it can clear the dirty bit of a chunk that a write has
-    /// marked and not finished yet. The reload keeps such chunks dirty (and
-    /// persists that), so a flip to clean between a write's marking and its
-    /// end cannot lose the write. `WriteMark::end` marks its chunks dirty
-    /// again as well.
-    ///
-    /// If the cell has unsaved bits (`ChunkCell::unsaved`), the reload
-    /// takes the size and the dirty bits of memory into the map it read and
-    /// writes that back; the flag stays set until a write succeeds.
-    pub(crate) fn refresh_cell(&self, cell: &ChunkCell) -> Result<()> {
-        let mut st = cell.lock();
-        let mut map = self.meta.chunks(cell.id)?;
-        let unsaved = cell.unsaved.load(Ordering::SeqCst);
-        let mut kept = false;
-        let mut resized = false;
-        if unsaved {
-            if map.size != st.map.size {
-                map.resize(st.map.size);
-                resized = true;
-            }
-            // Only chunks in L1: one the metadata has out of L1 was
-            // evicted or punched while it was clean there, and its L1
-            // bytes are gone.
-            for i in 0..map.count().min(st.map.count()) {
-                if st.map.dirty.get(i) && map.l1.get(i) && !map.dirty.get(i) {
-                    map.dirty.set(i, true);
-                    kept = true;
-                }
-            }
+    /// Writes the bits of a cell with unsaved bits (`ChunkCell::unsaved`)
+    /// to the metadata: the whole map, with the size of memory. Does
+    /// nothing for a cell without unsaved bits, whose map is the one the
+    /// metadata has.
+    pub(crate) fn persist_unsaved(&self, cell: &ChunkCell) -> Result<()> {
+        let st = cell.lock();
+        if !cell.unsaved.load(Ordering::SeqCst) {
+            return Ok(());
         }
-        for (i, m) in st.mem.iter().enumerate() {
-            let i = i as u64;
-            if m.writing > 0 && i < map.count() && !map.dirty.get(i) {
-                map.dirty.set(i, true);
-                kept = true;
-            }
-        }
-        if kept || resized || unsaved {
-            // A size change also goes to the inodes, which only a write
-            // record updates.
-            let when = resized.then(SystemTime::now);
-            if let Err(e) = self.meta.write_chunks(cell.id, &map, when) {
-                if kept || resized {
-                    cell.unsaved.store(true, Ordering::SeqCst);
-                }
-                return Err(e);
-            }
-            cell.unsaved.store(false, Ordering::SeqCst);
-        }
-        st.l2_blob |= map.l2.any();
-        if map != st.map {
-            st.map = map;
-            st.fit_mem();
-            cell.set_holes(&st);
-        }
+        // A size change also goes to the inodes, which only a write record
+        // updates.
+        let when = (self.meta.blob(cell.id)?.size != st.map.size).then(SystemTime::now);
+        self.meta.write_chunks(cell.id, &st.map, when)?;
+        cell.unsaved.store(false, Ordering::SeqCst);
         Ok(())
     }
 
@@ -674,7 +638,7 @@ impl Tier {
             .cloned()
             .collect();
         for cell in cells {
-            match self.refresh_cell(&cell) {
+            match self.persist_unsaved(&cell) {
                 Ok(()) => {}
                 Err(Error::NotFound) => self.drop_cell(cell.id),
                 Err(e) => warn!("tier: writing the chunk state of {} failed: {e}", cell.id),
@@ -688,45 +652,94 @@ impl Tier {
         let Some(cell) = lock(&self.chunks).get(&id).cloned() else {
             return true;
         };
-        if !cell.unsaved.load(Ordering::SeqCst) {
-            return true;
-        }
-        self.refresh_cell(&cell).is_ok()
+        self.persist_unsaved(&cell).is_ok()
     }
 
     /// Forgets the cell of a deleted blob.
     pub(crate) fn drop_cell(&self, id: BlobId) {
-        lock(&self.chunks).remove(&id);
+        if lock(&self.chunks).remove(&id).is_some() {
+            self.cells_gen.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
-    /// Applies a whole-blob layer change to the metadata, then reloads the
-    /// cell of the blob, if it has one. No lock is held across the metadata
-    /// call. Every change the engine makes to a cell is persisted under the
-    /// cell lock, so the reload loses nothing.
+    /// Changes the bits of blob `id` with `change` and persists the whole
+    /// map, under the cell lock (the cell is loaded if no one has it). The
+    /// cell is the only writer of the blob's bits: every change, the
+    /// engine's per-chunk ones and the whole-blob ones, goes to memory and
+    /// to the metadata under its lock, so no persist can overwrite a change
+    /// that another one made meanwhile.
+    ///
+    /// Chunks with a write in progress stay dirty, so a flip to clean
+    /// between a write's marking and its end cannot lose the write
+    /// (`WriteMark::end` marks its chunks dirty again as well). If the
+    /// persist fails, memory keeps its bits and the cell is flagged
+    /// `unsaved`: the metadata may or may not have the change, and the next
+    /// persist writes the bits of memory.
+    pub(crate) fn change_cell(&self, id: BlobId, change: impl FnOnce(&mut ChunkMap)) -> Result<()> {
+        let cell = self.chunk_cell(id)?;
+        let mut st = cell.lock();
+        let mut map = st.map.clone();
+        change(&mut map);
+        for (i, m) in st.mem.iter().enumerate() {
+            let i = i as u64;
+            if m.writing > 0 && i < map.count() {
+                map.dirty.set(i, true);
+            }
+        }
+        if let Err(e) = self.meta.write_chunks(id, &map, None) {
+            cell.unsaved.store(true, Ordering::SeqCst);
+            return Err(e);
+        }
+        cell.unsaved.store(false, Ordering::SeqCst);
+        st.l2_blob |= map.l2.any();
+        st.map = map;
+        st.fit_mem();
+        cell.set_holes(&st);
+        Ok(())
+    }
+
+    /// Applies a whole-blob layer change (`ChunkMap::apply`) through the
+    /// blob's cell (`change_cell`).
     pub(crate) fn apply_layers(&self, id: BlobId, update: LayerUpdate) -> Result<()> {
-        let r = self.meta.update_layers(id, update);
-        self.reload_after_change(id);
+        self.layers_hook(id, update, crate::Phase::Before)?;
+        let r = self.change_cell(id, |m| m.apply(update));
+        self.layers_hook(id, update, crate::Phase::After).ok();
         r
     }
 
-    /// Reloads the cell of `id`, if it has one, after a whole-blob change
-    /// of the metadata. If the reload fails, memory may be more dirty than
-    /// the metadata (a flip to clean): the cell is flagged `unsaved`, so the
-    /// next persist writes the dirty bits of memory back and eviction skips
-    /// the blob until then. Otherwise a write into such a chunk would find
-    /// it dirty in memory and persist nothing.
-    pub(crate) fn reload_after_change(&self, id: BlobId) {
-        self.cells_gen.fetch_add(1, Ordering::SeqCst);
-        let cell = lock(&self.chunks).get(&id).cloned();
-        if let Some(cell) = cell {
-            match self.refresh_cell(&cell) {
-                Ok(()) | Err(Error::NotFound) => {}
-                Err(e) => {
-                    warn!("tier: reloading the chunk state of {id} failed: {e}");
-                    cell.unsaved.store(true, Ordering::SeqCst);
+    /// Sets the `l1` bits of `l1` and of the dirty chunks
+    /// (`ChunkMap::restore_l1`) through the blob's cell (`change_cell`):
+    /// the undo of a whole-blob eviction.
+    pub(crate) fn restore_l1(&self, id: BlobId, l1: &tierfs_core::Bits) -> Result<()> {
+        let u = crate::L1_BACK;
+        self.layers_hook(id, u, crate::Phase::Before)?;
+        let r = self.change_cell(id, |m| m.restore_l1(l1));
+        self.layers_hook(id, u, crate::Phase::After).ok();
+        r
+    }
+
+    /// Runs the test hook of whole-blob changes, outside every lock. An
+    /// error before the change fails it like a failed persist.
+    #[cfg(test)]
+    fn layers_hook(&self, id: BlobId, u: LayerUpdate, phase: crate::Phase) -> Result<()> {
+        let hook = lock(&self.layers_hook).clone();
+        match hook {
+            Some(h) => {
+                let r = h(id, u, phase);
+                if r.is_err() && phase == crate::Phase::Before {
+                    if let Some(c) = lock(&self.chunks).get(&id) {
+                        c.unsaved.store(true, Ordering::SeqCst);
+                    }
                 }
+                r
             }
+            None => Ok(()),
         }
+    }
+
+    #[cfg(not(test))]
+    fn layers_hook(&self, _: BlobId, _: LayerUpdate, _: crate::Phase) -> Result<()> {
+        Ok(())
     }
 
     /// The L1 file `file` of blob `id` wrapped with the blob's chunk state.
@@ -736,7 +749,6 @@ impl Tier {
         file: Arc<dyn BlobFile>,
     ) -> Result<(Arc<dyn BlobFile>, Arc<ChunkCell>)> {
         let cell = self.chunk_cell(id)?;
-        self.refresh_cell(&cell)?;
         let mixed = MixedFile {
             tier: self.this.clone(),
             cell: Arc::clone(&cell),
@@ -755,11 +767,10 @@ impl Tier {
         Ok(Arc::new(L2File { cell, file }))
     }
 
-    /// The cell of `id` if some but not all of its chunks are in L1 (after
-    /// a reload from the metadata).
+    /// The cell of `id` if some of its chunks are in L1. The caller saw the
+    /// blob out of L1 (`in_l1` false), so not all of them are.
     pub(crate) fn partial_cell(&self, id: BlobId) -> Result<Option<Arc<ChunkCell>>> {
         let cell = self.chunk_cell(id)?;
-        self.refresh_cell(&cell)?;
         let partial = cell.lock().map.l1.any();
         Ok(partial.then_some(cell))
     }
@@ -1155,7 +1166,6 @@ impl Tier {
                     crate::CowInflight::new(self, missing)
                 };
                 let claim = self.claim_wait(id);
-                self.refresh_cell(cell)?;
                 if !cell.lock().map.l1.any() {
                     return Ok(false);
                 }
@@ -1196,7 +1206,7 @@ impl Tier {
             debug!("tier: chunks of {id} are uploaded by another worker");
             return Ok(0);
         };
-        self.refresh_cell(&cell)?;
+        self.persist_unsaved(&cell)?;
         let pressed =
             self.space_waiters.load(Ordering::SeqCst) > 0 || self.low_space.load(Ordering::SeqCst);
         let quiet = if early && !pressed {
@@ -1528,7 +1538,7 @@ impl Tier {
             return Ok(0);
         }
         let cell = self.chunk_cell(id)?;
-        self.refresh_cell(&cell)?;
+        self.persist_unsaved(&cell)?;
         // Readers in the middle of a read keep the blob for this pass.
         let Ok(_excl) = cell.punch.try_write() else {
             debug!("tier: chunks of {id} not punched, reads in progress");

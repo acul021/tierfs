@@ -184,11 +184,14 @@ The engine keeps the invariants: a dirty chunk is in L1, a chunk that is
 not dirty is in L2, and a chunk is read from L2 only if its `l2` bit is
 set. In memory, each chunk also has a write generation, a count of writes
 in progress, and its last write and upload time. The engine changes the
-bits under a lock per blob and persists them before it releases the lock,
-so the metadata never has less than memory. A whole-blob change writes the
-metadata without that lock and then reloads the bits; the reload keeps the
-chunks of writes in progress dirty, and every write marks its chunks dirty
-again when it ends, so such a change cannot leave a written chunk clean.
+bits under a lock per blob and persists the whole bitmap before it
+releases the lock. Whole-blob changes (a fetch, an eviction and its undo, a
+whole upload, a repair) take the same lock and change the bits in memory
+first, so memory is the only writer of a blob's bits and no persist
+overwrites a change that another one made meanwhile. A whole-blob change
+keeps the chunks of writes in progress dirty, and every write marks its
+chunks dirty again when it ends, so such a change cannot leave a written
+chunk clean.
 
 Writes. A write first brings the chunks it touches back from L2 if they
 are not in L1. Then it marks them dirty. If that changed a bit, the bits
@@ -231,9 +234,9 @@ length change also marks the chunk that holds the end of the shorter
 length, and new chunks are dirty holes in L1. If persisting the bits
 fails, memory never stays more dirty than the metadata unnoticed: a write
 that could not mark its chunks restores the bits and fails; otherwise the
-blob is flagged, and its bits are written again with the next write, the
-next reload of the bits or the next upload pass, and eviction skips the
-blob until then.
+blob is flagged, and its bits are written again with the next change or
+the next upload pass, and eviction and chunk uploads skip the blob until
+then.
 
 A fetch of a whole blob never replaces an L1 file while the blob has a
 dirty chunk: the start and the commit of a fetch check that. At its start

@@ -237,11 +237,12 @@ fn a_reader_never_sees_a_chunk_that_l2_is_still_writing() {
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0], new[..2 * COPY_BUF], "read the L1 copy");
     // A chunk that is in neither layer is an error, never a guess.
-    let mut bad = e.meta.map(E);
-    bad.l1.set(1, false);
-    bad.l2.set(1, false);
-    e.meta.write_chunks(E, &bad, None).expect("break the map");
-    // A new state loads the bits again.
+    e.tier
+        .change_cell(E, |m| {
+            m.l1.set(1, false);
+            m.l2.set(1, false);
+        })
+        .expect("break the map");
     let r2 = e.tier.open(E, false).expect("reader");
     let mut buf = vec![0u8; 16];
     assert!(matches!(r2.read_at(&mut buf, C), Err(Error::Corrupt(_))));
@@ -718,11 +719,9 @@ fn the_end_of_a_write_marks_its_chunks_dirty_again() {
     // An upload's flip to clean lands in between ...
     e.tier.apply_layers(E, CLEAN).unwrap();
     file.write_at(&[0xAA; 210], C - 10).unwrap();
-    // ... and its undo writes the metadata, but the write ends before the
-    // undo reloads the cell.
-    e.meta.update_layers(E, DIRTY_AGAIN).unwrap();
+    // ... and its undo, before the write ends.
+    e.tier.apply_layers(E, DIRTY_AGAIN).unwrap();
     mark.finish(C + 200).unwrap();
-    e.tier.refresh_cell(&cell).unwrap();
     let map = e.meta.map(E);
     assert!(map.dirty.get(0), "chunk 0 written in L1 but clean");
     assert!(cell.lock().map.dirty.get(0));
@@ -1276,7 +1275,7 @@ fn the_undo_of_an_eviction_restores_only_the_chunks_that_were_in_l1() {
     // Without the second stage, which would punch the chunks again.
     e.tier.punch_unsupported.store(true, Ordering::SeqCst);
     assert_eq!(e.tier.evict_to(u64::MAX, u64::MAX, 0).unwrap(), 0);
-    *lock(&e.meta.on_update_layers) = None;
+    *lock(&e.tier.layers_hook) = None;
     let _ = e.tier.unregister(E, 1, 1);
     // The punched chunks are still out of L1.
     assert_eq!(e.meta.map(E).l1, before);
@@ -1302,7 +1301,7 @@ fn a_failed_undo_of_an_eviction_leaves_a_repair_of_the_saved_chunks() {
     });
     e.tier.punch_unsupported.store(true, Ordering::SeqCst);
     assert_eq!(e.tier.evict_to(u64::MAX, u64::MAX, 0).unwrap(), 0);
-    *lock(&e.meta.on_update_layers) = None;
+    *lock(&e.tier.layers_hook) = None;
     e.tier.stop.store(false, Ordering::SeqCst);
     let _ = e.tier.unregister(E, 1, 1);
     assert_eq!(
@@ -1333,7 +1332,7 @@ fn the_second_stage_skips_a_blob_with_a_pending_repair() {
     });
     assert_eq!(e.tier.punch_pass(u64::MAX, 0).expect("punch"), 0);
     assert!(e.meta.map(E).l1.all());
-    *lock(&e.meta.on_update_layers) = None;
+    *lock(&e.tier.layers_hook) = None;
     // Once it is written, nothing is clean to punch.
     assert_eq!(e.tier.punch_pass(u64::MAX, 0).expect("punch"), 0);
     assert!(lock(&e.tier.repair).is_empty());
@@ -1804,7 +1803,7 @@ fn a_failed_reload_after_a_flip_to_clean_leaves_the_cell_unsaved() {
     let w = early_file(&e, &pattern(CU + 5, 11));
     {
         let meta = Arc::clone(&e.meta);
-        *lock(&e.meta.on_update_layers) = Some(Arc::new(move |_, _, phase| {
+        *lock(&e.tier.layers_hook) = Some(Arc::new(move |_, _, phase| {
             if phase == Phase::After {
                 meta.fail_blob.store(true, Ordering::SeqCst);
             }
@@ -1823,7 +1822,7 @@ fn a_failed_reload_after_a_flip_to_clean_leaves_the_cell_unsaved() {
             },
         )
         .expect("update");
-    *lock(&e.meta.on_update_layers) = None;
+    *lock(&e.tier.layers_hook) = None;
     e.meta.fail_blob.store(false, Ordering::SeqCst);
     assert!(!e.meta.map(E).dirty.any());
     // A write into chunk 0 must reach the metadata as dirty.
@@ -1927,7 +1926,7 @@ fn eviction_undo_keeps_a_chunk_written_in_the_window_in_l1() {
     });
     e.tier.punch_unsupported.store(true, Ordering::SeqCst);
     assert_eq!(e.tier.evict_to(u64::MAX, u64::MAX, 0).expect("evict"), 0);
-    *lock(&e.meta.on_update_layers) = None;
+    *lock(&e.tier.layers_hook) = None;
     assert!(done.load(Ordering::SeqCst), "the write ran in the window");
     let map = e.meta.map(E);
     assert_eq!(bits(&map.l1), vec![true, false, false, true]);
@@ -2248,7 +2247,10 @@ fn chunk_regrown_during_its_upload_stays_dirty() {
     }
     e.tier.upload_pass().expect("upload");
     *lock(&e.l2.s.on_write) = None;
-    assert!(e.meta.map(E).dirty.get(1), "chunk 1 changed during its upload");
+    assert!(
+        e.meta.map(E).dirty.get(1),
+        "chunk 1 changed during its upload"
+    );
     assert_eq!(read_range(&w, C, 16), newd[CU..CU + 16].to_vec());
     e.tier.punch_pass(u64::MAX, 0).expect("punch");
     assert_eq!(read_range(&w, C, 16), newd[CU..CU + 16].to_vec());
@@ -2256,4 +2258,74 @@ fn chunk_regrown_during_its_upload_stays_dirty() {
     while e.tier.upload_pass().expect("upload") > 0 {}
     e.tier.punch_pass(u64::MAX, 0).expect("punch");
     assert_eq!(read_range(&w, 0, newd.len()), newd);
+}
+
+#[test]
+fn a_write_that_ends_during_the_undo_of_an_eviction_keeps_the_undo() {
+    // An append marks chunk 3 dirty, then the evictor flips the blob out of
+    // L1, finds the writer and undoes the flip. The append ends while the
+    // undo writes the metadata: it must not persist bits from before the
+    // undo over it.
+    let e = env();
+    let w = tiered_early(&e);
+    w.write_at(&pattern(3 * CU + 1000, 5), 0).unwrap();
+    e.tier.upload_pass().unwrap();
+    drop(w);
+    e.tier.punch_unsupported.store(true, Ordering::SeqCst);
+    // The append's data write waits for `go`.
+    let (in_write_tx, in_write_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (in_write_tx, go_rx) = (Mutex::new(in_write_tx), Mutex::new(go_rx));
+    let in_write_rx = Mutex::new(in_write_rx);
+    let armed = AtomicBool::new(true);
+    *lock(&e.l1.s.on_write) = Some(Box::new(move |id| {
+        if id == E && armed.swap(false, Ordering::SeqCst) {
+            lock(&in_write_tx).send(()).unwrap();
+            lock(&go_rx).recv().unwrap();
+        }
+    }));
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let appender: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+    let slot = Arc::clone(&appender);
+    let done_tx = Mutex::new(Some(done_tx));
+    let flipped = Arc::new(AtomicBool::new(false));
+    let f2 = Arc::clone(&flipped);
+    set_layers_hook(&e, move |tier, _, u, phase| {
+        if phase == Phase::After && u == L1_OFF {
+            f2.store(true, Ordering::SeqCst);
+        }
+        if phase == Phase::Before && u == L1_OFF {
+            let tier = Arc::clone(tier);
+            let done = lock(&done_tx).take().unwrap();
+            *lock(&slot) = Some(std::thread::spawn(move || {
+                let h = tier.open_ino(EINO, true).expect("open");
+                h.write_at(b"APPENDED", 3 * C + 1000).expect("append");
+                done.send(()).unwrap();
+            }));
+            lock(&in_write_rx).recv().unwrap();
+        }
+        Ok(())
+    });
+    // When the undo after the flip has written the `l1` bits back: let the
+    // append end,
+    // and give it time to persist.
+    let go_tx = Mutex::new(Some(go_tx));
+    let done_rx = Mutex::new(done_rx);
+    *lock(&e.meta.after_map_write) = Some(Arc::new(move |id, map| {
+        if id == E && flipped.load(Ordering::SeqCst) && map.l1.get(0) {
+            if let Some(go) = lock(&go_tx).take() {
+                go.send(()).unwrap();
+                let _ = lock(&done_rx).recv_timeout(Duration::from_millis(500));
+            }
+        }
+    }));
+    let _ = e.tier.evict_to(u64::MAX, u64::MAX, 0);
+    lock(&appender).take().expect("appender").join().unwrap();
+    *lock(&e.tier.layers_hook) = None;
+    *lock(&e.meta.after_map_write) = None;
+    *lock(&e.l1.s.on_write) = None;
+    let map = e.meta.map(E);
+    assert_eq!(bits(&map.l1), vec![true; 4], "the undo stays");
+    assert!(map.dirty.get(3));
+    assert_eq!(e.tier.chunk_cell(E).unwrap().lock().map, map);
 }

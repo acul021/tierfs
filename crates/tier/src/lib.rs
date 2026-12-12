@@ -248,21 +248,24 @@
 //! `ChunkCell` per blob while someone works on it (module `chunked`), with
 //! what only memory knows: per chunk a write generation, the writes in
 //! progress, a "being brought back" flag, the last write time and the
-//! upload order. Every change of the bits by the engine is persisted under
-//! the cell lock, so the metadata always has at least what memory has;
-//! whole-blob changes (`apply_layers`: fetch, eviction, whole uploads,
-//! repairs) write the metadata first and then reload the cell. The reload
-//! keeps every chunk with a write in progress dirty (and persists that), and
-//! the end of a write marks its chunks dirty again, so a whole-blob flip to
-//! clean that overlaps a write cannot leave a written chunk clean.
+//! upload order. The cell is the only writer of the blob's bits: every
+//! change, of single chunks and of the whole blob (`change_cell`, used by
+//! `apply_layers` for fetches, evictions, whole uploads and repairs, and by
+//! `restore_l1` for the undo of an eviction), is made in memory and
+//! persisted as the whole map under the cell lock, so no persist overwrites
+//! a change that another one made meanwhile, and memory is never reloaded
+//! from the metadata. A whole-blob change keeps every chunk with a write in
+//! progress dirty, and the end of a write marks its chunks dirty again, so
+//! a whole-blob flip to clean that overlaps a write cannot leave a written
+//! chunk clean.
 //!
 //! A failed persist never leaves memory more dirty than the metadata
 //! unnoticed: a write that fails to mark its chunks restores the bits it
 //! had; when memory has the truth (the end of a write, whose data may be in
 //! L1, or a chunk upload whose record may or may not have been written), the
 //! cell is flagged `unsaved`. Then the next persist writes the whole map,
-//! a reload merges the size and the dirty bits of memory into the metadata,
-//! every upload pass retries, and eviction skips the blob until it worked.
+//! every upload pass retries, no chunk of the blob is uploaded, and
+//! eviction skips the blob until it worked.
 //!
 //! Invariants: a dirty chunk is in L1, a chunk that is not dirty is in L2,
 //! and L2 is only read where `l2` is set.
@@ -444,6 +447,26 @@ const UPLOAD_BATCH: usize = 64;
 const EVICT_BATCH: usize = 1024;
 /// A handle reports reads to `record_access` at most this often.
 const ACCESS_INTERVAL: Duration = Duration::from_secs(1);
+/// When a test hook of a whole-blob change runs (`Tier::layers_hook`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+    /// Before the change. An error fails it like a failed persist.
+    Before,
+    /// After the change, outside every lock.
+    After,
+}
+
+/// The test hook of whole-blob changes.
+#[cfg(test)]
+type LayersHook = Arc<dyn Fn(BlobId, LayerUpdate, Phase) -> Result<()> + Send + Sync>;
+
+/// How the test hook sees the undo of an eviction (`Tier::restore_l1`).
+pub(crate) const L1_BACK: LayerUpdate = LayerUpdate {
+    in_l1: Some(true),
+    in_l2: None,
+    dirty: None,
+};
+
 /// A layer change that undoes an optimistic flip (`undo_layers`), or a
 /// pending one in `Tier::repair`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -783,9 +806,13 @@ pub struct Tier {
     /// Chunk state of the blobs someone works on (see `chunked`). Cells
     /// without a user are pruned when the table grows.
     chunks: Mutex<HashMap<BlobId, Arc<ChunkCell>>>,
-    /// Bumped by every whole-blob layer change, so a cell load that
-    /// overlaps one loads again.
+    /// Bumped whenever a cell leaves `chunks`, so a cell load that overlaps
+    /// that loads again (`chunk_cell`).
     cells_gen: AtomicU64,
+    /// Test hook around the whole-blob changes of the bits
+    /// (`apply_layers`, `restore_l1`), called outside every lock.
+    #[cfg(test)]
+    layers_hook: Mutex<Option<LayersHook>>,
     /// Numbers the chunk uploads, for the order of the second eviction
     /// stage.
     upload_seq: AtomicU64,
@@ -1432,6 +1459,8 @@ impl Tier {
             reserving: Mutex::new(()),
             chunks: Mutex::new(HashMap::new()),
             cells_gen: AtomicU64::new(0),
+            #[cfg(test)]
+            layers_hook: Mutex::new(None),
             upload_seq: AtomicU64::new(0),
             space_waiters: AtomicUsize::new(0),
             space_needed: AtomicU64::new(0),
@@ -1505,7 +1534,7 @@ impl Tier {
         };
         for id in ids {
             let r = (|| {
-                let mut map = self.meta.chunks(id)?;
+                let map = self.meta.chunks(id)?;
                 let out: Vec<u64> = (0..map.count())
                     .filter(|&i| map.dirty.get(i) && !map.l1.get(i))
                     .collect();
@@ -1524,10 +1553,13 @@ impl Tier {
                     }
                     Err(e) => return Err(e),
                 }
-                for &i in &out {
-                    map.l1.set(i, true);
-                }
-                self.meta.write_chunks(id, &map, None)?;
+                self.change_cell(id, |m| {
+                    for &i in &out {
+                        if i < m.count() && m.dirty.get(i) {
+                            m.l1.set(i, true);
+                        }
+                    }
+                })?;
                 warn!(
                     "tier: marked {} dirty chunks of blob {id} in L1 again, \
                      whose mark a crash lost",
@@ -3755,13 +3787,11 @@ impl Tier {
         }
     }
 
-    /// Writes a fix to the metadata: first the saved `l1` bits, then the
-    /// whole-blob flags; then reloads the blob's cell (see `apply_layers`).
+    /// Writes a fix through the blob's cell: first the saved `l1` bits,
+    /// then the whole-blob flags.
     fn apply_repair(&self, id: BlobId, fix: &Repair) -> Result<()> {
         if let Some(l1) = &fix.l1 {
-            let r = self.meta.restore_l1(id, l1);
-            self.reload_after_change(id);
-            r?;
+            self.restore_l1(id, l1)?;
         }
         if fix.update != LayerUpdate::default() {
             self.apply_layers(id, fix.update)?;

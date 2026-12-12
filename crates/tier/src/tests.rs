@@ -463,9 +463,6 @@ struct FakeMeta {
     /// Called after a successful `replace_blob`, outside the fake's lock.
     after_replace: Mutex<Option<Hook>>,
     accesses: AtomicUsize,
-    /// Called around `update_layers`, outside the fake's lock. An error in
-    /// the `Before` phase fails the update without applying it.
-    on_update_layers: Mutex<Option<LayersHook>>,
     /// `blob()` fails with `Error::Other` while set.
     fail_blob: AtomicBool,
     /// Runs once, inside the next `reservations()` after it read the list.
@@ -480,6 +477,10 @@ struct FakeMeta {
     /// `write_chunks` makes its change and then fails while set (a commit
     /// whose outcome the caller cannot tell).
     fail_after_write_chunks: AtomicBool,
+    /// Called after every change of a chunk map (`write_chunks`,
+    /// `update_layers`, `restore_l1`) with the new map, outside the fake's
+    /// lock.
+    after_map_write: Mutex<Option<MapHook>>,
     /// Runs once, at the end of the next `punch_candidates`.
     after_punch_candidates: Mutex<Option<Hook>>,
     /// Calls of `make_durable`.
@@ -488,21 +489,23 @@ struct FakeMeta {
     fail_durable: AtomicBool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
-    Before,
-    After,
-}
-
-type LayersHook = Arc<dyn Fn(BlobId, LayerUpdate, Phase) -> Result<()> + Send + Sync>;
-
 type Hook = Box<dyn Fn() + Send + Sync>;
+
+type MapHook = Arc<dyn Fn(BlobId, &ChunkMap) + Send + Sync>;
 
 fn t(secs: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(1_000_000 + secs)
 }
 
 impl FakeMeta {
+    /// Runs `after_map_write` for the map of `id`.
+    fn map_written(&self, id: BlobId) {
+        let hook = lock(&self.after_map_write).clone();
+        if let Some(h) = hook {
+            let map = self.map(id);
+            h(id, &map);
+        }
+    }
     fn add_blob(&self, id: BlobId, size: u64, in_l1: bool, in_l2: bool, dirty: bool, access: u64) {
         let mut s = lock(&self.s);
         s.blobs.insert(
@@ -700,35 +703,12 @@ impl MetaStore for FakeMeta {
         Ok(r)
     }
     fn update_layers(&self, id: BlobId, u: LayerUpdate) -> Result<()> {
-        let hook = lock(&self.on_update_layers).clone();
-        if let Some(h) = &hook {
-            h(id, u, Phase::Before)?;
-        }
         {
             let mut s = lock(&self.s);
             s.map_mut(id).ok_or(Error::NotFound)?.apply(u);
             s.sync(id);
         }
-        if let Some(h) = &hook {
-            h(id, u, Phase::After).ok();
-        }
-        Ok(())
-    }
-    /// Runs the `on_update_layers` hook as for `L1_BACK`, the whole-blob
-    /// update it stands in for.
-    fn restore_l1(&self, id: BlobId, l1: &tierfs_core::Bits) -> Result<()> {
-        let hook = lock(&self.on_update_layers).clone();
-        if let Some(h) = &hook {
-            h(id, L1_BACK, Phase::Before)?;
-        }
-        {
-            let mut s = lock(&self.s);
-            s.map_mut(id).ok_or(Error::NotFound)?.restore_l1(l1);
-            s.sync(id);
-        }
-        if let Some(h) = &hook {
-            h(id, L1_BACK, Phase::After).ok();
-        }
+        self.map_written(id);
         Ok(())
     }
     fn record_write(&self, id: BlobId, size: u64, now: SystemTime) -> Result<()> {
@@ -763,6 +743,8 @@ impl MetaStore for FakeMeta {
         if let Some(now) = write {
             s.blobs.get_mut(&id).ok_or(Error::NotFound)?.last_write = now;
         }
+        drop(s);
+        self.map_written(id);
         if self.fail_after_write_chunks.load(Ordering::SeqCst) {
             return Err(Error::Other("injected failure after write_chunks".into()));
         }
@@ -1739,8 +1721,8 @@ fn blob_is_marked_dirty_before_data_reaches_l1() {
         w.write_at(b"!", 5).expect("write");
         drop(w);
         // An upload in between cleans the blob again.
-        e.meta
-            .update_layers(
+        e.tier
+            .apply_layers(
                 A,
                 LayerUpdate {
                     dirty: Some(false),
@@ -2034,7 +2016,7 @@ fn set_layers_hook(
     f: impl Fn(&Arc<Tier>, BlobId, LayerUpdate, Phase) -> Result<()> + Send + Sync + 'static,
 ) {
     let tier = Arc::downgrade(&e.tier);
-    *lock(&e.meta.on_update_layers) = Some(Arc::new(move |id, u, phase| {
+    *lock(&e.tier.layers_hook) = Some(Arc::new(move |id, u, phase| {
         let tier = tier.upgrade().expect("tier");
         f(&tier, id, u, phase)
     }));
@@ -2052,11 +2034,6 @@ const DIRTY_AGAIN: LayerUpdate = LayerUpdate {
 };
 const L1_OFF: LayerUpdate = LayerUpdate {
     in_l1: Some(false),
-    in_l2: None,
-    dirty: None,
-};
-const L1_BACK: LayerUpdate = LayerUpdate {
-    in_l1: Some(true),
     in_l2: None,
     dirty: None,
 };
@@ -2150,13 +2127,7 @@ fn upload_undo_failing_until_shutdown_is_repaired() {
         Ok(())
     });
     assert_eq!(e.tier.upload_pass().expect("upload"), 0);
-    // The reload of the cell after the flip failed as well, so the cell
-    // kept its dirty bits as unsaved, and the pass wrote them back: the
-    // metadata is dirty again although the undo is still pending.
-    assert!(
-        e.meta.state(A).dirty,
-        "the unsaved cell made the blob dirty"
-    );
+    // The undo is pending.
     assert_eq!(lock(&e.tier.repair).get(&A), Some(&DIRTY_AGAIN.into()));
     e.tier.stop.store(false, Ordering::SeqCst);
 
@@ -2171,7 +2142,7 @@ fn upload_undo_failing_until_shutdown_is_repaired() {
     // hook above stopped the engine again.)
     e.tier.stop.store(false, Ordering::SeqCst);
     broken.store(false, Ordering::SeqCst);
-    *lock(&e.meta.on_update_layers) = None;
+    *lock(&e.tier.layers_hook) = None;
     e.tier.upload_pass().expect("upload");
     assert!(lock(&e.tier.repair).is_empty());
     assert!(!e.meta.state(A).dirty, "uploaded again after the repair");
@@ -2255,7 +2226,7 @@ fn evict_undo_with_writer_inside_the_window() {
         "write survives"
     );
     assert!(e.meta.state(A).dirty);
-    *lock(&e.meta.on_update_layers) = None;
+    *lock(&e.tier.layers_hook) = None;
     assert_eq!(e.tier.upload_pass().expect("upload"), 1);
     assert_eq!(e.l2.get(A).as_deref(), Some(&b"Cached"[..]));
 }
@@ -2464,7 +2435,7 @@ fn evict_delete_retry_waits_for_a_pending_repair() {
     let id = ids[0];
     // An eviction whose L1 delete failed, then a repair that says L1 is
     // valid after all.
-    e.meta.update_layers(id, L1_OFF).expect("update");
+    e.tier.apply_layers(id, L1_OFF).expect("update");
     lock(&e.tier.evict_retry).insert(id);
     lock(&e.tier.repair).insert(id, L1_BACK.into());
     let broken = Arc::new(AtomicBool::new(true));
@@ -3943,19 +3914,13 @@ fn a_state_takes_its_eviction_watch_before_the_layer_check() {
     lock(&r.state.st).drop_l1_file();
     // An eviction (flip and bump, delete later) right after the reader's
     // layer check saw in_l1 = true.
-    let (tier, meta) = (Arc::downgrade(&e.tier), Arc::clone(&e.meta));
+    let tier = Arc::downgrade(&e.tier);
     *lock(&e.meta.after_blob) = Some((
         A,
         Box::new(move || {
-            meta.update_layers(
-                A,
-                LayerUpdate {
-                    in_l1: Some(false),
-                    ..Default::default()
-                },
-            )
-            .expect("flip");
-            tier.upgrade().expect("tier").bump_evicted(A);
+            let tier = tier.upgrade().expect("tier");
+            tier.apply_layers(A, L1_OFF).expect("flip");
+            tier.bump_evicted(A);
         }),
     ));
     // Opens the L1 file, which still exists.
@@ -3978,18 +3943,12 @@ fn an_evicted_empty_blob_is_not_created_again() {
     let r = e.tier.open(A, false).expect("open");
     lock(&r.state.st).drop_l1_file();
     // The empty blob is evicted right after the reader's layer check.
-    let (meta, l1) = (Arc::clone(&e.meta), Arc::clone(&e.l1));
+    let (tier, l1) = (Arc::downgrade(&e.tier), Arc::clone(&e.l1));
     *lock(&e.meta.after_blob) = Some((
         A,
         Box::new(move || {
-            meta.update_layers(
-                A,
-                LayerUpdate {
-                    in_l1: Some(false),
-                    ..Default::default()
-                },
-            )
-            .expect("flip");
+            let tier = tier.upgrade().expect("tier");
+            tier.apply_layers(A, L1_OFF).expect("flip");
             l1.delete(A).expect("delete");
         }),
     ));
