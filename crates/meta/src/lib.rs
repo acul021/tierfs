@@ -71,7 +71,11 @@
 //! evictor about as much each on theirs. [`MetaStore::make_durable`] (the
 //! `fsync` of a file) syncs the WAL file if a commit with `NORMAL` came
 //! after the last durable commit or WAL sync (about 0.5 ms), and does
-//! nothing otherwise.
+//! nothing otherwise. Namespace changes (`unlink`, `rename`, `share_blob`,
+//! `replace_blob`) commit with `NORMAL` as well. The engine calls
+//! `make_durable` before it deletes the files of a blob they orphaned
+//! (`Released::orphaned`): otherwise a power failure could undo the change
+//! and leave a name pointing at a deleted blob. `fsyncdir` calls it too.
 //!
 //! `record_access` buffers timestamps in memory and writes them at most
 //! every [`ACCESS_FLUSH_INTERVAL`], before the eviction query, on [`SqliteMeta::flush`], and on drop. A crash loses at

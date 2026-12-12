@@ -348,7 +348,9 @@ impl BlobState {
 /// What the caller has to do after a namespace change.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Released {
-    /// Blobs whose last reference went away: delete them from L1 and L2.
+    /// Blobs whose last reference went away: delete them from L1 and L2,
+    /// after [`MetaStore::make_durable`] (the change may not be durable
+    /// yet).
     pub orphaned: Vec<BlobId>,
 }
 

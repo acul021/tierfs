@@ -1248,6 +1248,17 @@ impl<E: Engine> TierFs<E> {
         handle.sync()
     }
 
+    /// `fsyncdir`: makes the metadata commits so far durable, so the
+    /// creates, renames and unlinks in the directory survive a power
+    /// failure. Commits of namespace changes are not synced one by one
+    /// (see the metadata docs on durability).
+    pub fn op_fsyncdir(&self, ino: Ino) -> Result<()> {
+        if self.meta.getattr(ino)?.kind != FileKind::Dir {
+            return Err(Error::NotDir);
+        }
+        self.meta.make_durable()
+    }
+
     /// Releases a handle. The reaper thread drops it (the engine's
     /// release, which may delete an orphaned blob) and, for the last handle
     /// of a file unlinked while open, unlinks it from the hidden directory.
@@ -2026,6 +2037,19 @@ impl<E: Engine> Filesystem for TierFs<E> {
     ) {
         let r = self.op_fsync(fh.0);
         self.count(FuseOp::Fsync, &r);
+        reply_empty(reply, r);
+    }
+
+    fn fsyncdir(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        let r = self.op_fsyncdir(ino.0);
+        self.count(FuseOp::Fsyncdir, &r);
         reply_empty(reply, r);
     }
 

@@ -189,6 +189,8 @@ pub struct MemMeta {
     pub early: Mutex<std::collections::HashSet<Ino>>,
     /// Test hook: the next this many `unlink` calls fail with `Error::Other`.
     pub fail_unlinks: std::sync::atomic::AtomicU32,
+    /// Calls of `make_durable`.
+    pub durable: std::sync::atomic::AtomicU32,
 }
 
 impl MemMeta {
@@ -216,6 +218,7 @@ impl MemMeta {
             fail_retags: std::sync::atomic::AtomicU32::new(0),
             early: Mutex::new(std::collections::HashSet::new()),
             fail_unlinks: std::sync::atomic::AtomicU32::new(0),
+            durable: std::sync::atomic::AtomicU32::new(0),
             s: Mutex::new(State {
                 nodes,
                 dentries: BTreeMap::new(),
@@ -337,6 +340,12 @@ impl State {
 }
 
 impl MetaStore for MemMeta {
+    fn make_durable(&self) -> Result<()> {
+        self.durable
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
     fn lookup(&self, parent: Ino, name: &OsStr) -> Result<Attr> {
         let s = self.s.lock().unwrap();
         let ino = s.get(parent, name)?;

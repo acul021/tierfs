@@ -484,6 +484,8 @@ struct FakeMeta {
     after_punch_candidates: Mutex<Option<Hook>>,
     /// Calls of `make_durable`.
     durable: AtomicUsize,
+    /// `make_durable` fails while set.
+    fail_durable: AtomicBool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -826,6 +828,9 @@ impl MetaStore for FakeMeta {
         Ok(v)
     }
     fn make_durable(&self) -> Result<()> {
+        if self.fail_durable.load(Ordering::SeqCst) {
+            return Err(Error::Other("injected make_durable failure".into()));
+        }
         self.durable.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -1450,6 +1455,26 @@ fn shutdown_joins_threads() {
 /// 64 MiB blob: with a 30 ms delay per 1 MiB read, a full copy takes about
 /// two seconds, a cancelled one about one chunk.
 const BIG: usize = 64 << 20;
+
+/// An orphaned blob is deleted only after the metadata change that
+/// orphaned it is durable.
+#[test]
+fn delete_makes_the_metadata_durable_first() {
+    let e = env();
+    e.l1.put(A, b"bye");
+    e.l2.put(A, b"bye");
+    e.meta.fail_durable.store(true, Ordering::SeqCst);
+    e.tier.delete_blobs(&[A]);
+    assert!(
+        e.l1.has(A) && e.l2.has(A),
+        "deleted without a durable commit"
+    );
+    e.meta.fail_durable.store(false, Ordering::SeqCst);
+    let before = e.meta.durable.load(Ordering::SeqCst);
+    e.tier.delete_blobs(&[A]);
+    assert!(!e.l1.has(A) && !e.l2.has(A));
+    assert_eq!(e.meta.durable.load(Ordering::SeqCst), before + 1);
+}
 
 #[test]
 fn delete_cancels_upload_promptly() {

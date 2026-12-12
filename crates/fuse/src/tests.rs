@@ -1612,3 +1612,12 @@ fn a_failed_cleanup_of_a_failed_create_is_logged_as_an_error_with_the_path() {
         "{logs:?}"
     );
 }
+
+#[test]
+fn fsyncdir_makes_the_metadata_durable() {
+    let e = env();
+    let dir = e.fs.op_mkdir(ROOT_INO, n("d"), 0o755, 0, 0, 0).unwrap();
+    e.fs.op_fsyncdir(dir.ino).unwrap();
+    assert_eq!(e.meta.durable.load(Ordering::SeqCst), 1);
+    assert_eq!(errno_of(e.fs.op_fsyncdir(9999)), libc::ENOENT);
+}

@@ -2539,8 +2539,20 @@ impl Tier {
 
     /// Deletes a blob from both layers. Cancels the claim holder (an upload
     /// or fetch gives up at its next chunk) and takes the claim itself.
+    ///
+    /// The metadata change that orphaned the blob (an unlink, a rename over
+    /// a file, a whole-file copy over it) may still be in a commit that a
+    /// power failure loses, and then a name would point at the deleted
+    /// blob: the metadata is made durable first (`make_durable`, which
+    /// costs nothing when no commit came since the last time, so a batch
+    /// of deletes syncs once). If that fails, the blob stays in both
+    /// layers; `tierfs fsck` reports it as unknown to the metadata.
     fn delete_now(&self, id: BlobId) {
         let _claim = self.claim_cancel(id);
+        if let Err(e) = self.meta.make_durable() {
+            error!("tier: blob {id} not deleted, making the metadata durable failed: {e}");
+            return;
+        }
         if let Err(e) = self.l1.delete(id) {
             warn!("tier: delete of blob {id} from L1 failed: {e}");
         }

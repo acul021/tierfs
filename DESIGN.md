@@ -214,7 +214,12 @@ coming back into L1 keep the cheap commit. `fsync` and `fdatasync` of a
 file sync its L1 data and then the WAL file of the database, if anything
 was committed with `NORMAL` since the last durable commit (about 0.5 ms;
 nothing otherwise), so the size and the chunk bits of the writes before
-it survive a power failure. A chunk upload works only
+it survive a power failure. Namespace changes (create, rename, unlink,
+whole-file copies) keep the cheap commit too; `fsync` of a directory syncs
+the WAL file the same way. Before the files of a blob that such a change
+orphaned are deleted from L1 and L2, the WAL file is synced (once for a
+batch of deletes), so a power failure cannot bring back a name whose blob
+is gone. A chunk upload works only
 while the bits in memory are all in the metadata, so it never cuts the L2
 blob to a length the metadata does not have.
 
