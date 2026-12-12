@@ -839,7 +839,7 @@ impl Tier {
                     st.fills += 1;
                 }
                 drop(st);
-                let r = self.refill(cell, l1, &missing);
+                let r = self.refill(cell, l1, &missing, &|| Ok(()));
                 st = cell.lock();
                 for &i in &missing {
                     if let Some(m) = st.mem.get_mut(i as usize) {
@@ -919,8 +919,16 @@ impl Tier {
     /// whose bytes never reached the disk (it would read as zeros, and an
     /// upload would copy the zeros over the good L2 copy). Takes the space
     /// check of a write into account: the caller waited for the space
-    /// before.
-    fn refill(&self, cell: &ChunkCell, l1: &dyn BlobFile, chunks: &[u64]) -> Result<()> {
+    /// before. Reads each chunk in pieces of `COPY_BUF` and calls `check`
+    /// before each piece: a fill under a claim gives up there when the
+    /// claim is cancelled or the engine stops.
+    fn refill(
+        &self,
+        cell: &ChunkCell,
+        l1: &dyn BlobFile,
+        chunks: &[u64],
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         let l2 = self.l2.as_ref().ok_or(Error::NotFound)?;
         let src = l2.open(cell.id, false)?;
         let ranges: Vec<(u64, u64, u64)> = {
@@ -939,7 +947,13 @@ impl Tier {
             // The whole chunk first: it reaches L1 only if it matches the
             // digest of its upload.
             buf.resize((b - a) as usize, 0);
-            read_full(&*src, &mut buf, a)?;
+            let mut off = 0usize;
+            while off < buf.len() {
+                check()?;
+                let n = (buf.len() - off).min(COPY_BUF);
+                read_full(&*src, &mut buf[off..off + n], a + off as u64)?;
+                off += n;
+            }
             self.check_chunk(cell.id, i, &buf, hashes.get(&i))?;
             l1.write_at(&buf, a)?;
         }
@@ -1066,8 +1080,9 @@ impl Tier {
     /// a length change: the thread that holds one may wait for the claim
     /// (its write brings the blob into L1 first, `ensure_l1`). It returns
     /// `Filled::Yielded` instead, and the caller lets go of the claim and
-    /// waits. Its wait for another thread's chunk copy gives up when the
-    /// claim is cancelled or the engine stops.
+    /// waits. It gives up when the claim is cancelled or the engine stops:
+    /// checked before every chunk, at every 1 MiB piece of a chunk copy, and
+    /// in its wait for another thread's chunk copy.
     fn fill_chunks(
         &self,
         cell: &ChunkCell,
@@ -1077,7 +1092,11 @@ impl Tier {
     ) -> Result<Filled> {
         let me = std::thread::current().id();
         let mut done: BTreeSet<u64> = BTreeSet::new();
+        let check = || claim.map_or(Ok(()), |c| c.check());
         loop {
+            // A delete or a shutdown ends a fill under a claim before the
+            // next chunk (and inside a chunk, at every piece).
+            check()?;
             let mut st = cell.lock();
             // No length change while a chunk is copied, see
             // `ChunkState::resizing`. A thread's own hold does not count:
@@ -1108,15 +1127,12 @@ impl Tier {
                         .wait_timeout(st, crate::FETCH_WAIT)
                         .unwrap_or_else(|e| e.into_inner()),
                 );
-                if let Some(c) = claim {
-                    c.check()?;
-                }
                 continue;
             };
             st.mem[i as usize].filling = true;
             st.fills += 1;
             drop(st);
-            let r = self.refill(cell, l1, &[i]);
+            let r = self.refill(cell, l1, &[i], &check);
             let mut st = cell.lock();
             if let Some(m) = st.mem.get_mut(i as usize) {
                 m.filling = false;

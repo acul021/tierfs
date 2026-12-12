@@ -1993,13 +1993,27 @@ fn a_truncation_waits_for_one_chunk_of_a_fill_and_not_under_the_state_lock() {
         })
     };
     let write_ok = write_done.recv_timeout(Duration::from_secs(10)).is_ok();
-    // The next chunk copy of the fill stops at a second gate.
-    let (started2, resume2) = e.l2.arm_gate(E);
+    // The next chunk copy of the fill stops at a second gate, armed when
+    // the copy of the first chunk reaches L1.
+    type Gate2 = (mpsc::Receiver<()>, mpsc::Sender<()>);
+    let gate2: Arc<Mutex<Option<Gate2>>> = Arc::default();
+    {
+        let (gate2, l2) = (Arc::clone(&gate2), Arc::clone(&e.l2));
+        *lock(&e.l1.s.on_write) = Some(Box::new(move |id| {
+            let mut g = lock(&gate2);
+            if id == E && g.is_none() {
+                *g = Some(l2.arm_gate(E));
+            }
+        }));
+    }
     resume.send(()).ok();
     let trunc_ok = trunc_done.recv_timeout(Duration::from_secs(10)).is_ok();
     // Let the fill go on in any case, so the threads end.
-    started2.recv_timeout(Duration::from_secs(10)).ok();
-    resume2.send(()).ok();
+    *lock(&e.l1.s.on_write) = None;
+    if let Some((started2, resume2)) = lock(&gate2).take() {
+        started2.recv_timeout(Duration::from_secs(10)).ok();
+        resume2.send(()).ok();
+    }
     assert!(read_ok, "the read waited for the truncation");
     assert!(write_ok, "the write waited for the truncation");
     writer.join().unwrap().expect("write");
@@ -2388,4 +2402,32 @@ fn a_whole_upload_syncs_the_l1_file_before_the_blob_is_clean() {
     assert_eq!(e.tier.upload_pass().expect("upload"), 1);
     assert!(!e.meta.state(E).dirty);
     assert!(!bad.load(Ordering::SeqCst), "clean while L1 was not synced");
+}
+
+#[test]
+fn a_fill_under_a_claim_stops_at_the_next_piece_once_cancelled() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 8);
+    punched_tiered_file(&e, &data);
+    let before = e.l2.read_bytes();
+    let (started, resume) = e.l2.arm_gate(E);
+    let filler = {
+        let tier = Arc::clone(&e.tier);
+        std::thread::spawn(move || tier.ensure_l1(E))
+    };
+    started.recv().expect("first read of the fill");
+    // A delete cancels the claim while the first piece is read.
+    lock(&e.tier.busy)
+        .get(&E)
+        .expect("the fill's claim")
+        .cancel
+        .store(true, Ordering::SeqCst);
+    resume.send(()).unwrap();
+    assert!(matches!(filler.join().unwrap(), Err(Error::NotFound)));
+    let read = e.l2.read_bytes() - before;
+    assert!(
+        read <= COPY_BUF as u64,
+        "read {read} bytes after the cancel"
+    );
+    assert_eq!(bits(&e.meta.map(E).l1), vec![false, false, false, true]);
 }
