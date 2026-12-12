@@ -248,10 +248,17 @@ pub(crate) struct ChunkCell {
     /// the cell table, which keeps such a cell, and by the passes that
     /// look for cells to sync.
     pub(crate) pending: AtomicBool,
-    /// An early upload (`upload_chunks` with `early`) ran for the blob:
-    /// its chunks count in `chunks_uploaded_early_total` when they become
-    /// clean.
+    /// The last chunk upload pass of the blob (`upload_chunks`) was one of
+    /// an `upload_early` rule: its chunks count in
+    /// `chunks_uploaded_early_total` when they become clean. Set on every
+    /// pass, so a blob that moved out of the rule stops counting.
     pub(crate) early: AtomicBool,
+    /// A sync point made the blob clean while a writer was registered,
+    /// and the blob was not counted in `upload_blobs_total` since: the
+    /// close of the last writer counts it if it is still clean, else the
+    /// next sync point without a writer does. One count per blob that
+    /// writers left clean.
+    pub(crate) uncounted: AtomicBool,
     /// The time the per-slot write times count from (`ChunkCell::ms`).
     pub(crate) epoch: Instant,
 }
@@ -799,6 +806,7 @@ impl Tier {
                 unsaved: AtomicBool::new(false),
                 pending: AtomicBool::new(false),
                 early: AtomicBool::new(false),
+                uncounted: AtomicBool::new(false),
                 epoch: Instant::now(),
             });
             if table.len() >= CELL_PRUNE_AT {
@@ -1520,9 +1528,9 @@ impl Tier {
             return Ok(0);
         };
         self.persist_unsaved(&cell)?;
-        if early {
-            cell.early.store(true, Ordering::SeqCst);
-        }
+        // The rule of this pass: a blob that moved out of its early rule
+        // no longer counts its chunks as uploaded early.
+        cell.early.store(early, Ordering::SeqCst);
         let pressed =
             self.space_waiters.load(Ordering::SeqCst) > 0 || self.low_space.load(Ordering::SeqCst);
         let quiet = if early && !pressed {
@@ -1840,9 +1848,16 @@ impl Tier {
         if let Some(m) = &self.metrics {
             m.sync_point(reason, started.elapsed());
             m.chunks_synced(id, early_n, again_n);
+            // The blob is uploaded once its writers are gone; a sync point
+            // with a writer open (`Bound`, `Fsync`) leaves the count to the
+            // close of the last writer, or to the next sync point.
             if clean {
-                // The blob is uploaded. Its bytes counted with its slots.
-                m.upload(id, 0, started.elapsed(), false);
+                if self.open_count(id).writers == 0 {
+                    cell.uncounted.store(false, Ordering::SeqCst);
+                    m.blob_synced(id);
+                } else {
+                    cell.uncounted.store(true, Ordering::SeqCst);
+                }
             }
         }
         debug!(

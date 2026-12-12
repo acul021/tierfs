@@ -724,7 +724,10 @@ label `cause`), slots that read as holes where data was uploaded
 (`tierfs_write_wait_seconds`, `tierfs_write_wait_timeouts_total`). The
 sync points have their own series without a rule:
 `tierfs_sync_points_total{reason}`, `tierfs_sync_point_seconds{reason}`
-and the gauge `tierfs_unsynced_bytes`.
+and the gauge `tierfs_unsynced_bytes`. `tierfs_upload_blobs_total`
+counts a blob that chunk uploads bring to L2 once, when a sync point made
+it clean and its last writer is gone, not at every sync point while it
+is written; `tierfs_upload_seconds` times whole-blob uploads only.
 Every tiering series has a `rule` label taken from the matching
 `[[rule]]`, so the answer can differ per directory. The number of series
 grows with the number of rules, not the number of files.

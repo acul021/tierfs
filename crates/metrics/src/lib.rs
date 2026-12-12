@@ -136,6 +136,14 @@
 //! - `slots_uploaded_total{rule}`: 64 KiB slots written to L2 by chunk
 //!   uploads (a slot of zeros is a hole in L2 and does not count). Their
 //!   bytes also count in `upload_bytes_total`.
+//! - `upload_blobs_total{rule}` counts whole-blob uploads, and blobs whose
+//!   chunk uploads are done: a sync point made the blob clean and no
+//!   writer is registered. A sync point with a writer open (`bound`,
+//!   `fsync`) that leaves the blob clean counts it when the last writer
+//!   closes, if it is still clean then; otherwise the next sync point
+//!   counts it. So a file written for hours with many sync points counts
+//!   once. `upload_seconds` times whole-blob uploads only; sync points
+//!   have `sync_point_seconds`.
 //! - `slots_reuploaded_total{rule}`: slot uploads of slots that L2 had
 //!   data for already (written again after their upload, or the second
 //!   half of a slot that a write boundary split). With
@@ -1061,12 +1069,12 @@ impl Metrics {
         );
         r.register(
             "upload_blobs",
-            "Blobs uploaded from L1 to L2, by rule",
+            "Blobs uploaded from L1 to L2 (whole, or by chunk uploads that a sync point made clean with no writer), by rule",
             self.upload_blobs.clone(),
         );
         r.register(
             "upload_seconds",
-            "Time to upload a blob from L1 to L2, by rule",
+            "Time to upload a whole blob from L1 to L2, by rule",
             self.upload_seconds.clone(),
         );
         r.register(
@@ -1473,6 +1481,15 @@ impl Metrics {
         if raced {
             self.upload_raced.get_or_create(&l).inc();
         }
+    }
+
+    /// The chunk uploads of blob `id` are done: a sync point made it clean
+    /// and no writer is registered (or the last one closed since). Counts in `upload_blobs` only; the bytes
+    /// counted with the slots (`slots_uploaded`), and the time of the sync
+    /// point goes to `sync_point_seconds`.
+    pub fn blob_synced(&self, id: BlobId) {
+        let l = self.rule_labels(self.coverage.rule_of(id).unwrap_or(RuleLabel::UNTRACKED));
+        self.upload_blobs.get_or_create(&l).inc();
     }
 
     /// A chunk upload of blob `id` wrote `n` slots with `bytes` bytes to

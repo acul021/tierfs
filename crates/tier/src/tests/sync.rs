@@ -472,3 +472,47 @@ fn a_delete_closes_the_l2_blob_of_pending_slot_uploads() {
     assert!(matches!(r, Err(Error::NotFound)), "{r:?}");
     assert!(!e.l2.has(E));
 }
+
+/// Sync points with a writer open do not count the blob as uploaded each
+/// time it is clean: it counts once, when the writer closes. Sync points
+/// take no upload time.
+#[test]
+fn a_blob_counts_as_uploaded_once_after_its_writer_closed() {
+    const BLOBS: &str = "tierfs_upload_blobs_total{rule=\"default\"}";
+    const SECONDS: &str = "tierfs_upload_seconds_count{rule=\"default\"}";
+    let mut c = cfg();
+    c.sync_max_bytes = C;
+    let (e, m) = sparse_env(c, 1 << 40);
+    let w = early_empty(&e, E, EINO);
+    for k in 0..3u64 {
+        w.write_at(&pattern(2 * CU, 20 + k as u8), 2 * k * C)
+            .expect("write");
+        e.tier.upload_pass().expect("upload");
+        assert!(dirty(&e, E).iter().all(|d| !d), "pass {k}");
+    }
+    assert_eq!(syncs(&m, SyncReason::Bound), 3);
+    assert_eq!(value(&m, BLOBS), 0, "a writer is open");
+    drop(w);
+    assert_eq!(value(&m, BLOBS), 1);
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(value(&m, BLOBS), 1);
+    assert_eq!(value(&m, SECONDS), 0);
+}
+
+/// Chunks of a file that moved out of its `upload_early` rule before the
+/// sync point do not count as uploaded early.
+#[test]
+fn chunks_of_a_file_moved_out_of_its_early_rule_do_not_count_as_early() {
+    const EARLY: &str = "tierfs_chunks_uploaded_early_total{rule=\"default\"}";
+    let (e, m) = sparse_env(cfg(), 1 << 40);
+    let w = early_empty(&e, E, EINO);
+    w.write_at(&pattern(2 * CU, 30), 0).expect("write");
+    e.tier.upload_pass().expect("upload");
+    e.meta.add_inode(EINO, E, Policy::Tiered);
+    e.meta.set_early(EINO, false);
+    w.write_at(b"later", 5).expect("write");
+    drop(w);
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(dirty(&e, E), vec![false, false]);
+    assert_eq!(value(&m, EARLY), 0);
+}

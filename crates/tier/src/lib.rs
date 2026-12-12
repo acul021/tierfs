@@ -2789,19 +2789,41 @@ impl Tier {
     /// `delete_now` without holding a state lock.
     #[must_use]
     fn unregister(&self, id: BlobId, handles: u32, writers: u32) -> bool {
-        let mut c = lock(&self.counts);
-        let gone = match c.open.get_mut(&id) {
-            Some(e) => {
-                e.handles = e.handles.saturating_sub(handles);
-                e.writers = e.writers.saturating_sub(writers);
-                e.handles == 0
+        let (delete, last_writer) = {
+            let mut c = lock(&self.counts);
+            let (gone, last_writer) = match c.open.get_mut(&id) {
+                Some(e) => {
+                    let had = e.writers;
+                    e.handles = e.handles.saturating_sub(handles);
+                    e.writers = e.writers.saturating_sub(writers);
+                    (e.handles == 0, had > 0 && e.writers == 0)
+                }
+                None => (false, false),
+            };
+            if gone {
+                c.open.remove(&id);
             }
-            None => false,
+            (gone && c.pending_delete.remove(&id), last_writer)
         };
-        if gone {
-            c.open.remove(&id);
+        if last_writer {
+            self.count_synced_on_close(id);
         }
-        gone && c.pending_delete.remove(&id)
+        delete
+    }
+
+    /// The last writer of `id` went. If a sync point made the blob clean
+    /// while a writer was registered and it is still clean, it counts as
+    /// uploaded now (see `ChunkCell::uncounted`).
+    fn count_synced_on_close(&self, id: BlobId) {
+        let Some(m) = &self.metrics else {
+            return;
+        };
+        let Some(cell) = lock(&self.chunks).get(&id).cloned() else {
+            return;
+        };
+        if cell.uncounted.swap(false, Ordering::SeqCst) && !cell.lock().map.is_dirty() {
+            m.blob_synced(id);
+        }
     }
 
     fn release_file(&self, ino: Ino) {
