@@ -701,6 +701,26 @@ fn a_blob_counts_as_uploaded_once_after_its_writer_closed() {
     assert_eq!(value(&m, SECONDS), 0);
 }
 
+/// A write that makes a chunk dirty again clears the mark of a blob that
+/// a sync point left clean with a writer open: a later whole-blob upload
+/// counts the blob itself, and the close of the writer must not count it
+/// a second time.
+#[test]
+fn a_write_after_a_sync_point_clears_the_uncounted_mark() {
+    let mut c = cfg();
+    c.sync_max_bytes = C;
+    let (e, _m) = sparse_env(c, 1 << 40);
+    let w = early_empty(&e, E, EINO);
+    w.write_at(&pattern(2 * CU, 40), 0).expect("write");
+    e.tier.upload_pass().expect("upload");
+    assert!(dirty(&e, E).iter().all(|d| !d));
+    let cell = e.tier.chunk_cell(E).expect("cell");
+    assert!(cell.uncounted.load(Ordering::SeqCst), "a writer is open");
+    w.write_at(&pattern(100, 41), 0).expect("write");
+    assert!(!cell.uncounted.load(Ordering::SeqCst));
+    drop(w);
+}
+
 /// Chunks of a file that moved out of its `upload_early` rule before the
 /// sync point do not count as uploaded early.
 #[test]

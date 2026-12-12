@@ -270,7 +270,10 @@ pub(crate) struct ChunkCell {
     /// and the blob was not counted in `upload_blobs_total` since: the
     /// close of the last writer counts it if it is still clean, else the
     /// next sync point without a writer does. One count per blob that
-    /// writers left clean.
+    /// writers left clean. A change that makes a chunk dirty again clears
+    /// it: the blob then counts only after it becomes clean again (a sync
+    /// point sets the flag anew, a whole-blob upload counts the blob
+    /// itself), and a stale flag cannot count it a second time.
     pub(crate) uncounted: AtomicBool,
     /// The time the per-slot write times count from (`ChunkCell::ms`).
     pub(crate) epoch: Instant,
@@ -621,6 +624,7 @@ impl WriteMark<'_> {
             // bits since `begin_write`.
             if i < count {
                 st.map.dirty.set(i, true);
+                self.cell.uncounted.store(false, Ordering::SeqCst);
             }
         }
         for i in bump {
@@ -990,6 +994,9 @@ impl Tier {
             return Err(e);
         }
         cell.unsaved.store(false, Ordering::SeqCst);
+        if map.is_dirty() {
+            cell.uncounted.store(false, Ordering::SeqCst);
+        }
         st.l2_blob |= map.l2.any();
         let old = std::mem::replace(&mut st.map, map);
         st.fit_mem();
@@ -1237,6 +1244,7 @@ impl Tier {
                 if i < count {
                     st.map.dirty.set(i, true);
                     st.mem[i as usize].writing += 1;
+                    cell.uncounted.store(false, Ordering::SeqCst);
                 }
             }
             let mark = WriteMark {
