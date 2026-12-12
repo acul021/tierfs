@@ -870,8 +870,11 @@ fn backup_v1(c: &Connection, db: &Path) -> R<()> {
         .create_new(true)
         .mode(mode)
         .open(&tmp)
-        .and_then(|_| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)))
         .map_err(|e| io("creating", &tmp, e))?;
+    if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)) {
+        let _ = std::fs::remove_file(&tmp);
+        return fail(io("setting the mode of", &tmp, e));
+    }
     let copied = (|| -> R<()> {
         // The name as bytes: SQLite takes file names as bytes, and the
         // path need not be UTF-8.
