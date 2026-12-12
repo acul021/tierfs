@@ -91,8 +91,10 @@ jobs:
           echo user_allow_other | sudo tee -a /etc/fuse.conf
           ls -l /dev/fuse "$(command -v fusermount3)"
 
+      # The ignored tests of the no-op suites (modules `noop`) are known
+      # bugs and design costs that fail by intent.
       - name: Ignored mount tests
-        run: cargo test --workspace --all-features --locked -- --ignored
+        run: cargo test --workspace --all-features --locked -- --ignored --skip noop
 
       - name: Build the tierfs binary
         run: cargo build --locked -p tierfs-bin --bin tierfs
@@ -106,3 +108,8 @@ jobs:
             exit 1
           fi
           bash tests/e2e.sh
+
+      - name: End-to-end test of operations that change no data
+        env:
+          TIERFS_BIN: ${{ github.workspace }}/target/debug/tierfs
+        run: bash tests/e2e_noop.sh

@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Public hooks that run one pass of the background workers, for tests of
+# other crates against the real engine.
+test-hooks = []
+
 [dependencies]
 tierfs-core.workspace = true
 tierfs-metrics.workspace = true

@@ -2215,6 +2215,8 @@ impl<E: Engine> Filesystem for TierFs<E> {
 #[cfg(test)]
 mod fakes;
 #[cfg(all(test, feature = "real-tier"))]
+mod noop_tests;
+#[cfg(all(test, feature = "real-tier"))]
 mod real_tests;
 #[cfg(test)]
 mod tests;
