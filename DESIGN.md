@@ -33,8 +33,9 @@ during operation gives I/O errors instead of local writes.
 
 Every path has one of two policies:
 
-- `pinned`: L1 is the storage. The file is never uploaded and never evicted.
-  This suits files that are still being written.
+- `pinned`: L1 is the storage. The file is never uploaded and never
+  evicted, unless its rule sets `upload_early` (below). This suits files
+  that are still being written.
 - `tiered`: L2 is the storage and L1 is a cache. A file is uploaded once it
   has not been written for `upload_delay`. Its L1 copy may be evicted after
   that.
@@ -44,8 +45,15 @@ Rules match whole path components (`/a` matches `/a/b`, not `/ab`), and the
 longest matching prefix wins. `default_policy` covers paths no rule matches.
 Without L2 every path is pinned.
 
-The metadata stores the effective policy on each inode. A rename, a link or
-a change of the rules retags the affected subtree. At startup tierfs retags
+A rule may set `upload_early = true`. Files under it are uploaded chunk by
+chunk while they are still written (see [Chunks](#chunks)), also under a
+pinned rule. Pinning then protects only the chunks that are dirty or not
+uploaded yet: uploaded chunks are cache and may leave L1 under space
+pressure.
+
+The metadata stores the effective policy on each inode, and whether the
+inode uploads early (any of its paths under an `upload_early` rule). A
+rename, a link or a change of the rules retags the affected subtree. At startup tierfs retags
 the whole tree, so a changed config takes effect on the next start. A file
 with several hard links is pinned if any of its paths is pinned.
 
@@ -65,9 +73,15 @@ This has three consequences:
   own backups.
 
 The database holds three tables: `inodes`, `dentries` (one row per name) and
-`blobs` (size, layer flags, timestamps, reservation). The reference counts of
-a blob are computed from `inodes` with an index, so no counter can drift.
-Deleting the last reference deletes the blob row in the same transaction.
+`blobs` (size, chunk state, layer flags, timestamps, reservation). The
+reference counts of a blob are computed from `inodes` with an index, so no
+counter can drift. Deleting the last reference deletes the blob row in the
+same transaction.
+
+The schema has a version (`PRAGMA user_version`). Version 2 added the chunk
+state and the early flag of inodes. Opening a version 1 database migrates
+it in one transaction: each blob gets chunk bits that repeat its old layer
+flags.
 
 ## Whole-file copies and copy on write
 
@@ -140,6 +154,72 @@ A fetch, an upload, an eviction and a delete of the same blob never run at
 the same time. A delete cancels an upload or fetch in progress, which then
 stops at its next 1 MiB chunk.
 
+## Chunks
+
+Every blob is split into chunks of 4 MiB, a multiple of the 64 KiB chunks
+of the encrypted format. The metadata stores per blob the chunk geometry
+(`chunk_size` and `chunk_offset`, so a later version can give a blob other
+chunks without a schema change) and three bitmaps:
+
+- `l1`: L1 holds the chunk's current bytes.
+- `l2`: L2 holds a synced copy of the chunk, current unless `dirty`.
+- `dirty`: L1 is newer than L2, or L2 has no copy yet.
+
+A blob of length 0 has one empty chunk. The blob-level flags follow from
+the bits: `in_l1` means every chunk is in L1, `in_l2` every chunk has a
+copy in L2, and `dirty` some chunk is dirty. Whole-blob operations (a
+fetch, an eviction, the upload of a blob that has no chunk in L2 yet) set
+the bit of every chunk, so the whole-blob behaviour of the earlier sections
+is the special case where all chunks have the same bits.
+
+The engine keeps the invariants: a dirty chunk is in L1, a chunk that is
+not dirty is in L2, and a chunk is read from L2 only if its `l2` bit is
+set. In memory, each chunk also has a write generation, a count of writes
+in progress, and its last write and upload time. The engine changes the
+bits under a lock per blob and persists them before it releases the lock,
+so the metadata never has less than memory.
+
+Writes. A write first brings the chunks it touches back from L2 if they
+are not in L1. Then it marks them dirty. If that changed a bit, the bits
+are persisted before the data reaches L1, so a crash cannot leave a clean
+chunk whose L1 copy differs from L2. After the data write the write bumps
+the generation of each chunk it touched and persists the new length. A
+length change also marks the chunk that holds the end of the shorter
+length, and new chunks are dirty holes in L1.
+
+Early uploads. An upload worker uploads the dirty chunks of `upload_early`
+files that were not written for `chunk_quiet`, while writers are still at
+work. It writes each chunk directly into the final L2 blob: the first chunk
+of a blob creates and commits an empty L2 blob, and every chunk upload sets
+the length of the L2 blob to the blob's length, writes the chunk in place
+and syncs. Only then does it mark the chunk clean and in L2, and only if
+the chunk's generation did not change and no write is in progress, so a
+write during or after the upload leaves the chunk dirty. A delete cancels
+the upload at its next 1 MiB piece. A tiered blob that has chunks in L2
+already uploads only its dirty chunks the same way (after `upload_delay`,
+without open writers). A blob with no chunk in L2 and no `upload_early`
+inode is uploaded whole, as before. A blob whose chunks are all uploaded is
+clean, so moving a finished early file to a tiered path uploads nothing.
+
+Writing an encrypted L2 blob chunk by chunk needs no format change. The
+blob keeps its salt from its creation on, and the associated data of every
+64 KiB chunk binds the chunk index, so chunks can be written in any order
+and at any time. Chunks never written are holes and read as zeros, which
+the engine never reads because their `l2` bit is not set. Every encrypted
+chunk except the physically last one is stored full. Growing the L2 blob
+re-encrypts only the partial chunk at its old length. That chunk lies in
+the 4 MiB chunk that held the old end, which every growth of the file marks
+dirty, so the rewrite never touches a chunk that is read from L2, and a
+crash in the middle of it leaves a chunk that is uploaded again. A chunk is
+marked uploaded only after `sync`, so a marked chunk is complete on disk and
+the header covers it.
+
+Reads. A read of a file whose chunks are all in L1 reads the L1 file. If
+some chunks were punched out of L1, the read is split by chunk: chunks in
+L1 come from the L1 file, the others from L2. Data read from L2 this way
+does not land in L1. Writes into a punched chunk copy it back from L2
+first.
+
 ## Eviction
 
 An eviction thread checks the free space of the L1 filesystem every
@@ -168,8 +248,36 @@ whichever layer has the blob. A handle that stays on L2 while the file is
 fetched back, rewritten and uploaded again opens the new L2 copy on its next
 read.
 
-Eviction works on whole blobs. A large file is evicted or fetched as a
-whole.
+If evicting whole blobs does not reach `target_free`, a second stage
+punches uploaded chunks out of the L1 files that stay: chunks that are in
+L1 and L2, not dirty, with no write in progress, and not the last chunk of
+the blob. It takes blobs by their last access, oldest first, and within a
+blob the chunk uploaded first. It skips blobs that a pinned inode without
+`upload_early` uses. For each chunk it clears the `l1` bit in the metadata
+first and then punches the range (`fallocate` with `FALLOC_FL_PUNCH_HOLE`),
+so after a crash in between the chunk is read from L2, which has it. The
+evictor holds the blob's claim and an exclusive lock that every read of the
+blob's L1 file holds shared, so no read sees a chunk vanish between its
+choice of L1 and its read. A blob that is being read is skipped for that
+pass. The punched bytes come off the blob's `fallocate` reservation, so they
+do not count as outstanding again. A fetch for a write or for a pinned
+inode (`ensure_l1`) of a blob with punched chunks copies those chunks back
+into the L1 file in place; a whole fetch would replace the dirty chunks.
+
+## Write backpressure
+
+A write needs L1 space. Before it takes any lock, it compares the effective
+free space (free space minus outstanding reservations) with its size. If the
+free space minus the write is below `min_free`, it wakes the evictor and the
+upload workers at once instead of leaving them to their next pass, so
+`min_free` can be small. A write inside the blob's reservation needs no
+check. A write that does not fit at all waits: while a write waits, the
+upload workers upload the dirty chunks of `upload_early` files without
+waiting for `chunk_quiet`, oldest write first, and the evictor counts the
+bytes the waiting writes need as used, so it punches the newly uploaded
+chunks. After `write_wait_timeout` the write fails with `ENOSPC`, or with
+`EIO` if the last chunk upload failed, which means L2 is erroring rather
+than slow.
 
 `fallocate` does not allocate on L1. It records a reservation in the
 metadata. The evictor counts the part of a reservation that the file has not
@@ -246,7 +354,9 @@ format that supports random reads and writes:
 With L2 encrypted, the remote side sees random blob names and ciphertext,
 and the sizes of the blobs. The format does not detect the rollback of a
 chunk or of a whole file to an older valid version, or a chunk zeroed into a
-hole.
+hole. A blob uploaded or re-uploaded chunk by chunk keeps its salt, so an
+older ciphertext of one of its chunks from the same L2 blob is accepted
+too.
 
 ## Metrics
 
@@ -261,7 +371,11 @@ of it was read while it was in L1, at 4 MiB granularity), refetches (blobs
 fetched back soon after they were evicted), and the idle time at eviction.
 The fetch admission reports its decisions by reason
 (`tierfs_fetch_admissions_total`), and evictions of open files have their
-own counter (`tierfs_evict_open_blobs_total`).
+own counter (`tierfs_evict_open_blobs_total`). The chunk series count dirty
+chunks (`tierfs_chunks_dirty`), early chunk uploads
+(`tierfs_chunks_uploaded_early_total`), punched chunks
+(`tierfs_chunks_punched_total`), and how long writes waited for space
+(`tierfs_write_wait_seconds`, `tierfs_write_wait_timeouts_total`).
 Every tiering series has a `rule` label taken from the matching
 `[[rule]]`, so the answer can differ per directory. The number of series
 grows with the number of rules, not the number of files.
@@ -320,4 +434,15 @@ The draft has these known gaps, collected from the crate docs:
 - SMB servers may refuse to replace or delete a file that is still open
   somewhere. tierfs closes its L2 handles on a blob before it re-uploads or
   deletes it, but other clients of the same share can still cause errors.
-- Eviction works on whole blobs.
+- A fetch brings a whole blob back into L1. The second eviction stage
+  keeps the last chunk of a blob in L1, so a blob that was punched keeps up
+  to 4 MiB in L1 until it is evicted whole or deleted.
+- Reads served partly from L2 by a blob with punched chunks count as L1
+  reads in the metrics.
+- The pin thread brings every punched chunk of a pinned blob back into L1
+  after a rename, link or copy in its subtree, also for `upload_early`
+  files.
+- A write that copies a punched chunk back from L2 holds the inode's state
+  lock while it reads L2, so other handles of that file wait for it.
+- The second eviction stage needs an L1 filesystem that can punch holes.
+  Without it, the stage turns itself off after the first attempt.

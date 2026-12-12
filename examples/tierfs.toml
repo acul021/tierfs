@@ -34,8 +34,11 @@ metrics_listen = "127.0.0.1:9477"
 path = "/srv/tierfs/l1"
 encrypt = false
 # Evict cached tiered files when free space (minus outstanding reservations)
-# drops below min_free, until target_free is free again. Sizes take K, M, G,
-# T (powers of 1024) or plain bytes.
+# drops below min_free, until target_free is free again. If that is not
+# enough, punch uploaded chunks out of files that stay in L1 (see
+# upload_early below). A write that brings free space below min_free wakes
+# the evictor at once, so min_free does not need to cover a whole upload
+# interval. Sizes take K, M, G, T (powers of 1024) or plain bytes.
 min_free = "10G"
 target_free = "20G"
 
@@ -69,12 +72,24 @@ admit_bytes = "64M"
 # are read from L2. Writes to an evicted file still fetch it, and fail with
 # ENOSPC if it does not fit.
 max_fetch_fraction = 0.25
+# Files under a rule with upload_early = true are uploaded in 4 MiB chunks
+# while they are still being written: a chunk once it was not written for
+# chunk_quiet. A write that finds no room in L1 waits until uploaded chunks
+# can be punched out of L1, at most write_wait_timeout, and then fails with
+# ENOSPC (or EIO if uploads to L2 fail).
+chunk_quiet = "45s"
+write_wait_timeout = "3m"
 
 # Prefix rules, matched by path components; the longest prefix wins.
 # `name` is optional: it is the value of the `rule` label of the metrics
 # (default: the path; "default" and "untracked" are reserved).
-# Files under /staging are still being written: keep them on L1.
+# Files under /staging are still being written: keep them on L1, but upload
+# their finished chunks already (upload_early). Moved to a tiered path once
+# complete, a file whose chunks are all uploaded needs no upload at all, and
+# its uploaded chunks may leave L1 under space pressure even while the file
+# is pinned. Without upload_early, a pinned file is never uploaded.
 [[rule]]
 path = "/staging"
 policy = "pinned"
 name = "staging"
+upload_early = true

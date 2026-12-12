@@ -14,11 +14,19 @@ cheap remote storage, and serve reads from a local cache where possible.
 
 Every path has a policy, set by prefix rules in the config:
 
-- `pinned`: L1 is the storage. The file is never uploaded and never evicted.
-  Use it for files that are still being written randomly.
+- `pinned`: L1 is the storage. The file is never uploaded and never
+  evicted, unless its rule sets `upload_early` (below). Use it for files
+  that are still being written randomly.
 - `tiered`: L2 is the storage and L1 is a cache. A file is uploaded once it
   has not been written for `upload_delay`, and its L1 copy is evicted (least
   recently used first) when L1 runs low on space.
+
+A rule can add `upload_early = true`. Files under it are uploaded in 4 MiB
+chunks while they are still being written, also under a pinned rule: each
+chunk once it was not written for `chunk_quiet`. A chunk written again
+after its upload is uploaded again. Uploaded chunks stay in L1 as cache and
+leave it only under space pressure. A finished file whose chunks are all
+uploaded is clean at once when it moves to a tiered path.
 
 File contents live in blobs with random ids, names live in a SQLite
 database. So:
@@ -40,6 +48,8 @@ database. So:
 - With `encrypt = true`, a layer stores each blob in a chunked
   XChaCha20-Poly1305 format (64 KiB chunks, random access). L2 then only sees
   random blob names and ciphertext.
+- A file that was uploaded once is uploaded again chunk by chunk: only the
+  4 MiB chunks written since go to L2, into the existing L2 blob.
 
 `statfs` (`df`) reports the size and free space of L2, so Used is what
 tierfs stores. Avail is what a write can use now: the free space of L2
@@ -79,8 +89,11 @@ The main keys:
 | `[l2] path`, `encrypt`, `key_file` | remote layer, optional |
 | `[tiering]` | `upload_delay`, `upload_workers`, `fetch_workers`, `evict_interval` |
 | `[tiering]` | `episode_gap`, `admit_window`, `admit_bytes`, `max_fetch_fraction`: when a read fetches a whole blob (defaults `60s`, `30m`, `64M`, `0.25`) |
+| `[tiering]` | `chunk_quiet`: a chunk of an `upload_early` file is uploaded once it was not written for this long (default `45s`) |
+| `[tiering]` | `write_wait_timeout`: how long a write waits for L1 space before it fails (default `3m`) |
 | `[[rule]] path`, `policy` | prefix rules; the longest matching prefix wins |
 | `[[rule]] name` | optional value of the `rule` metrics label (default: the path) |
+| `[[rule]] upload_early` | upload the chunks of files under the rule while they are written (default `false`, needs `[l2]`) |
 
 `episode_gap` must be greater than 0, `admit_window` at least
 `episode_gap`, and `max_fetch_fraction` greater than 0 and at most 1.
@@ -125,6 +138,21 @@ L2. The L1 copy is deleted at once; its space comes back when the last
 handle has let go of it, which idle handles do right away. A file open for
 writing, a dirty file and a pinned file are never evicted.
 
+If evicting whole files does not free enough, a second stage punches
+uploaded, unchanged 4 MiB chunks out of the L1 files that stay (with
+`fallocate` hole punching): files by their last access, oldest first, and
+within a file the chunk uploaded first. This also applies to pinned files
+under an `upload_early` rule, never to other pinned files. The last chunk
+of a file stays in L1. Reads of such a file take the punched chunks from L2
+without putting them back into L1. A write into a punched chunk first
+copies the chunk back from L2.
+
+Writes need L1 space. A write that brings the free space below `min_free`
+wakes the evictor and the uploads at once. A write that does not fit at all
+waits: uploads of `upload_early` files then skip `chunk_quiet`, and the
+evictor punches the uploaded chunks. After `write_wait_timeout` the write
+fails with `ENOSPC`, or with `EIO` if the uploads to L2 fail.
+
 ## Usage
 
 ```sh
@@ -146,8 +174,9 @@ On a fresh filesystem the root directory belongs to the user that runs
 tierfs.
 
 `tierfs fsck` lists blobs present in a store but unknown to the metadata,
-blobs the metadata places in a layer that does not have them, and blobs that
-are in neither layer. It also lists blobs a store holds that the metadata
+blobs the metadata places in a layer that does not have them (a blob counts
+as in a layer if any of its chunks is), and blobs with a chunk that is in
+neither layer. It also lists blobs a store holds that the metadata
 does not mark in that layer (wasted space, not lost data). It exits with 0
 if everything matches, 1 if it found problems, and 2 on errors (for example
 a missing database). It opens the database read-only and needs no key, so it
@@ -177,6 +206,15 @@ The fetch admission has its own series:
 - `tierfs_l1_available_bytes` is what a write can still put into L1 after
   evicting what is evictable, minus `min_free`, reservations and running
   copies. `statfs` reports at most this as available.
+
+Chunks and write waits, all with a `rule` label:
+
+- `tierfs_chunks_dirty`: chunks waiting for upload.
+- `tierfs_chunks_uploaded_early_total`: chunks of `upload_early` files
+  uploaded while the file could still be written.
+- `tierfs_chunks_punched_total`: uploaded chunks punched out of L1.
+- `tierfs_write_wait_seconds`: how long writes waited for L1 space, and
+  `tierfs_write_wait_timeouts_total` the writes that gave up.
 
 Every tiering series has a `rule` label: the `name` of the `[[rule]]` that
 matches the file (its path if it has no name), `default` for paths no rule
@@ -256,6 +294,10 @@ that tierfs has promised to a reservation. A write into a reserved range can
 then fail with `ENOSPC`, although `fallocate` succeeded. Eviction also
 reacts late, because space taken by others only shows up in the next check
 of the free space.
+
+**L1 punches holes.** The second eviction stage frees uploaded chunks with
+`fallocate(FALLOC_FL_PUNCH_HOLE)`. ext4, XFS and Btrfs support it. On an L1
+filesystem without it, tierfs logs a warning and evicts whole files only.
 
 **Mitigations when a dedicated filesystem isn't possible.** Set `min_free`
 large enough to absorb the other users' growth, and monitor
@@ -470,8 +512,8 @@ This is a draft. Among others:
   evicted file does not fit into L1, the truncation fails with `ENOSPC`.
 - `readdir` offsets are positions, so entries added or removed between two
   calls on one open directory can be skipped or repeated.
-- Eviction works on whole blobs; a large file is evicted or fetched as a
-  whole.
+- A fetch brings a whole file back into L1. Eviction punches chunks only
+  out of files that stay in L1; the last chunk of such a file stays.
 - Write metrics use the policy a file had when it was opened.
 - The crate docs (`cargo doc --open`) list the known gaps of each layer.
   [DESIGN.md](DESIGN.md) summarizes them.
