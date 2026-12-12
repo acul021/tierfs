@@ -2792,6 +2792,9 @@ impl Tier {
                 self.fetch_gen.fetch_add(1, Ordering::SeqCst);
                 // In L1 now, whoever started the fetch: forget its episodes.
                 lock(&self.episodes).admitted(id);
+                // The commit replaced an L1 file whose delete failed after
+                // an earlier eviction: nothing is left to delete.
+                lock(&self.evict_retry).remove(&id);
                 info!("tier: fetched blob {id} into L1 ({} bytes)", f.size);
             }
             Err(e) => {
@@ -3548,8 +3551,10 @@ impl Tier {
         }
     }
 
-    /// Retries L1 deletes that failed after eviction. Skips a blob that was
-    /// fetched back into L1 meanwhile.
+    /// Retries L1 deletes that failed after eviction. Skips a blob that has
+    /// any chunk in L1 again (fetched back, or brought back chunk by chunk
+    /// and then partly punched): its L1 file is in use then. A committed
+    /// fetch also drops the blob from the list, since it replaced the file.
     fn retry_evict_deletes(&self) {
         let ids: Vec<BlobId> = lock(&self.evict_retry).iter().copied().collect();
         for id in ids {
@@ -3560,8 +3565,10 @@ impl Tier {
                 // The flags are unknown: keep the L1 file.
                 continue;
             }
-            let stale = match self.meta.blob(id) {
-                Ok(st) => !st.in_l1,
+            // `in_l1` alone is not enough: a partly punched blob has it
+            // false too, and its L1 file may hold dirty chunks.
+            let stale = match self.meta.chunks(id) {
+                Ok(map) => !map.l1.any() && !map.dirty.any(),
                 Err(Error::NotFound) => true,
                 Err(e) => {
                     warn!("tier: blob state of {id}: {e}");

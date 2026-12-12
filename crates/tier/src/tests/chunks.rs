@@ -623,3 +623,56 @@ fn writes_and_truncations_beyond_the_largest_file_size_fail_with_efbig() {
     w.write_at(b"d", 3).expect("write");
     assert_eq!(read_range(&w, 0, 10), b"abcd");
 }
+
+/// A tiered file under an `upload_early` rule, opened for writing.
+fn tiered_early(e: &Env) -> Handle {
+    e.l1.put(E, b"");
+    e.meta.add_blob(E, 0, true, false, true, 0);
+    e.meta.add_inode(EINO, E, Policy::Tiered);
+    e.meta.set_early(EINO, true);
+    e.tier.open_ino(EINO, true).expect("open")
+}
+
+#[test]
+fn a_fetch_ends_the_retry_of_a_failed_eviction_delete() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 5);
+    let w = tiered_early(&e);
+    w.write_at(&data, 0).unwrap();
+    e.tier.upload_pass().unwrap();
+    drop(w);
+    // A whole eviction whose L1 delete fails is queued for a retry.
+    e.l1.s.fail_deletes.store(1, Ordering::SeqCst);
+    e.tier.evict_to(u64::MAX, u64::MAX, 0).unwrap();
+    assert!(!e.meta.state(E).in_l1);
+    assert!(lock(&e.tier.evict_retry).contains(&E));
+    // A writer fetches it back: the fetch replaced the file.
+    let w = e.tier.open_ino(EINO, true).expect("open");
+    assert!(!lock(&e.tier.evict_retry).contains(&E));
+    w.write_at(b"NEWDATA", 3 * C + 10).unwrap();
+    drop(w);
+    e.tier.retry_evict_deletes();
+    assert!(e.l1.has(E));
+}
+
+#[test]
+fn the_retry_of_an_eviction_delete_keeps_a_partly_punched_l1_file() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 5);
+    let w = tiered_early(&e);
+    w.write_at(&data, 0).unwrap();
+    e.tier.upload_pass().unwrap();
+    // Chunk 3 is dirty, chunks 0 to 2 are punched: `in_l1` is false.
+    w.write_at(b"NEWDATA", 3 * C + 10).unwrap();
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).unwrap(), 3);
+    assert!(!e.meta.state(E).in_l1);
+    // A stale retry entry (as left by an eviction delete that failed
+    // before the blob came back) must not delete the L1 file.
+    lock(&e.tier.evict_retry).insert(E);
+    e.tier.retry_evict_deletes();
+    assert!(e.l1.has(E), "L1 file with a dirty chunk deleted");
+    assert!(!lock(&e.tier.evict_retry).contains(&E));
+    let mut want = data.clone();
+    want[3 * CU + 10..3 * CU + 17].copy_from_slice(b"NEWDATA");
+    assert_eq!(read_range(&w, 0, want.len()), want);
+}
