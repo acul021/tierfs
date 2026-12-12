@@ -668,8 +668,35 @@ fn resize_blob(c: &Connection, id: BlobId, size: u64, dirty_all: bool) -> R<()> 
 }
 
 /// Fills in the chunk bits of the blobs of a version 1 database from their
-/// layer flags.
+/// layer flags. Refuses (and the caller's transaction leaves the database
+/// at version 1) if a blob is larger than `MAX_FILE_SIZE`: version 2 cannot
+/// hold its chunk bits. The error names the blobs.
 fn migrate_v1(c: &Connection) -> R<()> {
+    let big: Vec<([u8; 16], i64)> = c
+        .prepare("SELECT id, size FROM blobs WHERE size > ?1 ORDER BY id")?
+        .query_map([size_i64(MAX_FILE_SIZE)?], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !big.is_empty() {
+        let list: Vec<String> = big
+            .iter()
+            .take(20)
+            .map(|(id, size)| format!("{} ({size} bytes)", id_from(*id)))
+            .collect();
+        let more = big.len().saturating_sub(list.len());
+        let more = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        return fail(Error::Other(format!(
+            "cannot migrate the metadata to schema version {SCHEMA_VERSION}: {} blobs are \
+             larger than the largest file size of {MAX_FILE_SIZE} bytes: {}{more}. \
+             Remove or truncate these files with the previous version first; \
+             `tierfs fsck` lists them",
+            big.len(),
+            list.join(", ")
+        )));
+    }
     c.execute_batch(MIGRATE_V1)?;
     let rows: Vec<([u8; 16], i64, bool, bool, bool)> = c
         .prepare("SELECT id, size, in_l1, in_l2, dirty FROM blobs")?
@@ -1645,6 +1672,12 @@ impl MetaStore for SqliteMeta {
             // Not migrated yet (a read-only open for fsck): no chunk
             // columns, every chunk has the bits of the blob's flags.
             let b = self.blob(id)?;
+            if b.size > MAX_FILE_SIZE {
+                return Err(Error::Corrupt(format!(
+                    "blob {id} is larger than the largest file size ({} bytes)",
+                    b.size
+                )));
+            }
             return Ok(ChunkMap::uniform(
                 b.size,
                 Geometry::DEFAULT,

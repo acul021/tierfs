@@ -1522,3 +1522,51 @@ fn chunk_transitions_commit_durably_and_growth_does_not() {
         .unwrap();
     assert_eq!(sync, 1);
 }
+
+#[test]
+fn a_version_1_blob_above_the_size_limit_stops_the_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.sqlite");
+    let big = BlobId(200);
+    {
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(SCHEMA_V1).unwrap();
+        c.execute(
+            "INSERT INTO inodes (ino, kind, perm, uid, gid, size, atime, mtime, ctime, policy)
+             VALUES (1, 1, 493, 0, 0, 0, 0, 0, 0, 1)",
+            [],
+        )
+        .unwrap();
+        // An exabyte: its chunk bits alone would take 32 GiB per bitmap.
+        let size = 1i64 << 60;
+        c.execute(
+            "INSERT INTO blobs (id, size, in_l1, in_l2, dirty, last_access, last_write)
+             VALUES (?1, ?2, 0, 1, 0, 0, 0)",
+            params![&id_bytes(big)[..], size],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO inodes (kind, perm, uid, gid, size, atime, mtime, ctime, policy, blob)
+             VALUES (0, 420, 0, 0, ?1, 0, 0, 0, 1, ?2)",
+            params![size, &id_bytes(big)[..]],
+        )
+        .unwrap();
+        c.execute_batch("PRAGMA user_version = 1").unwrap();
+    }
+    let err = match SqliteMeta::open(&path, Policy::Tiered) {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("migrated a blob above the size limit"),
+    };
+    assert!(err.contains(&big.to_string()), "{err}");
+    assert!(err.contains("largest file size"), "{err}");
+    // Nothing changed: still version 1, and fsck can read it.
+    let ro = SqliteMeta::open_read_only(&path).unwrap();
+    {
+        let c = ro.conn().unwrap();
+        let v: i64 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 1);
+    }
+    assert!(matches!(ro.chunks(big), Err(Error::Corrupt(_))));
+}

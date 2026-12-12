@@ -81,7 +81,10 @@ same transaction.
 The schema has a version (`PRAGMA user_version`). Version 2 added the chunk
 state and the early flag of inodes. Opening a version 1 database migrates
 it in one transaction: each blob gets chunk bits that repeat its old layer
-flags.
+flags. A blob larger than the largest file size (16 TiB) stops the
+migration with an error that names it, and the database stays at version
+1; `tierfs fsck` reports such blobs as having a corrupt chunk state and
+goes on with the others.
 
 ## Whole-file copies and copy on write
 

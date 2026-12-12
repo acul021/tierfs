@@ -49,6 +49,10 @@ pub struct Report {
     /// In the L2 store and known, but not marked as in L2 (an upload whose
     /// flag update was lost). Wasted space, not lost data.
     pub l2_unmarked: Vec<BlobId>,
+    /// Known blobs whose chunk state the metadata reports as corrupt (for
+    /// example a blob larger than the largest file size, from a database
+    /// of version 1). Not compared with the stores.
+    pub corrupt: Vec<BlobId>,
 }
 
 impl Report {
@@ -62,6 +66,7 @@ impl Report {
             && self.dirty_lost.is_empty()
             && self.l1_unmarked.is_empty()
             && self.l2_unmarked.is_empty()
+            && self.corrupt.is_empty()
     }
 
     /// Writes the report as text, one problem per line.
@@ -82,6 +87,10 @@ impl Report {
                 "in L2 but not marked in L2 (wasted space)",
                 &self.l2_unmarked,
             ),
+            (
+                "with a corrupt chunk state (not compared with the stores)",
+                &self.corrupt,
+            ),
         ];
         for (what, ids) in sections {
             if ids.is_empty() {
@@ -99,11 +108,27 @@ impl Report {
     }
 }
 
+/// The blobs of the files reachable from the root.
+struct Known {
+    /// With their chunk state.
+    maps: BTreeMap<BlobId, ChunkMap>,
+    /// Those whose chunk state is corrupt.
+    corrupt: BTreeSet<BlobId>,
+}
+
+impl Known {
+    fn contains(&self, id: &BlobId) -> bool {
+        self.maps.contains_key(id) || self.corrupt.contains(id)
+    }
+}
+
 /// Collects the blob of every file reachable from the root, with its chunk
 /// state. A database of schema version 1 has no chunk state: the metadata
-/// derives the bits from the blob's flags then. Any error ends fsck.
-fn known_blobs(meta: &dyn MetaStore) -> Result<BTreeMap<BlobId, ChunkMap>> {
+/// derives the bits from the blob's flags then. A blob whose chunk state is
+/// corrupt is noted and fsck goes on; any other error ends it.
+fn known_blobs(meta: &dyn MetaStore) -> Result<Known> {
     let mut blobs = BTreeMap::new();
+    let mut corrupt = BTreeSet::new();
     let mut seen: HashSet<Ino> = HashSet::new();
     let mut stack = vec![ROOT_INO];
     while let Some(dir) = stack.pop() {
@@ -115,15 +140,27 @@ fn known_blobs(meta: &dyn MetaStore) -> Result<BTreeMap<BlobId, ChunkMap>> {
                 FileKind::Dir => stack.push(e.ino),
                 FileKind::File => {
                     let id = meta.blob_of(e.ino)?;
-                    if let std::collections::btree_map::Entry::Vacant(v) = blobs.entry(id) {
-                        v.insert(meta.chunks(id)?);
+                    if blobs.contains_key(&id) || corrupt.contains(&id) {
+                        continue;
+                    }
+                    match meta.chunks(id) {
+                        Ok(map) => {
+                            blobs.insert(id, map);
+                        }
+                        Err(Error::Corrupt(_)) => {
+                            corrupt.insert(id);
+                        }
+                        Err(e) => return Err(e),
                     }
                 }
                 FileKind::Symlink => {}
             }
         }
     }
-    Ok(blobs)
+    Ok(Known {
+        maps: blobs,
+        corrupt,
+    })
 }
 
 fn listed(store: &dyn BlobStore) -> Result<BTreeSet<BlobId>> {
@@ -143,20 +180,21 @@ pub fn fsck(
         None => BTreeSet::new(),
     };
     let mut r = Report {
-        known: known.len(),
+        known: known.maps.len() + known.corrupt.len(),
+        corrupt: known.corrupt.iter().copied().collect(),
         ..Report::default()
     };
     r.l1_unknown = in_l1
         .iter()
-        .filter(|id| !known.contains_key(id))
+        .filter(|id| !known.contains(id))
         .copied()
         .collect();
     r.l2_unknown = in_l2
         .iter()
-        .filter(|id| !known.contains_key(id))
+        .filter(|id| !known.contains(id))
         .copied()
         .collect();
-    for (id, map) in &known {
+    for (id, map) in &known.maps {
         let (l1_any, l2_any) = (map.l1.any(), map.l2.any());
         if l1_any && map.size > 0 && !in_l1.contains(id) {
             r.l1_missing.push(*id);
@@ -382,8 +420,9 @@ mod tests {
         assert!(!r.is_clean());
     }
 
-    /// Fails `chunks` of one blob, delegates the rest that fsck uses.
-    struct FailingChunks(SqliteMeta, BlobId);
+    /// Fails `chunks` of one blob with the error the function makes,
+    /// delegates the rest that fsck uses.
+    struct FailingChunks(SqliteMeta, BlobId, fn() -> Error);
 
     impl MetaStore for FailingChunks {
         fn readdir(&self, dir: Ino, offset: u64) -> Result<Vec<tierfs_core::DirEntry>> {
@@ -397,7 +436,7 @@ mod tests {
         }
         fn chunks(&self, id: BlobId) -> Result<ChunkMap> {
             if id == self.1 {
-                return Err(Error::Other("injected".into()));
+                return Err((self.2)());
             }
             self.0.chunks(id)
         }
@@ -483,8 +522,39 @@ mod tests {
         let m = SqliteMeta::open_in_memory(Policy::Tiered).unwrap();
         let f = file(&m, ROOT_INO, "f");
         let id = m.blob_of(f).unwrap();
-        let r = fsck(&FailingChunks(m, id), &l1, None);
+        let r = fsck(
+            &FailingChunks(m, id, || Error::Other("injected".into())),
+            &l1,
+            None,
+        );
         assert!(matches!(r, Err(Error::Other(_))), "{r:?}");
+    }
+
+    #[test]
+    fn a_corrupt_chunk_state_is_reported_and_fsck_goes_on() {
+        let d1 = tempfile::tempdir().unwrap();
+        let l1 = LocalDirStore::new(d1.path()).unwrap();
+        let m = SqliteMeta::open_in_memory(Policy::Tiered).unwrap();
+        let bad = m.blob_of(file(&m, ROOT_INO, "bad")).unwrap();
+        let ok = m.blob_of(file(&m, ROOT_INO, "ok")).unwrap();
+        put(&l1, bad, b"x");
+        put(&l1, ok, b"y");
+        m.record_write(ok, 1, std::time::SystemTime::now()).unwrap();
+        let r = fsck(
+            &FailingChunks(m, bad, || Error::Corrupt("too large".into())),
+            &l1,
+            None,
+        )
+        .unwrap();
+        assert_eq!(r.known, 2);
+        assert_eq!(r.corrupt, vec![bad]);
+        assert!(r.l1_unknown.is_empty(), "a corrupt blob is still known");
+        assert!(!r.is_clean());
+        let mut out = Vec::new();
+        r.print(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("corrupt chunk state"), "{text}");
+        assert!(text.contains(&bad.to_string()), "{text}");
     }
 
     #[test]
