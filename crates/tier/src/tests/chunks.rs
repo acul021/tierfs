@@ -2431,3 +2431,34 @@ fn a_fill_under_a_claim_stops_at_the_next_piece_once_cancelled() {
     );
     assert_eq!(bits(&e.meta.map(E).l1), vec![false, false, false, true]);
 }
+
+#[test]
+fn a_reader_on_l2_moves_to_a_partly_punched_blob_without_waiting_for_its_claim() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 9);
+    punched_tiered_file(&e, &data);
+    assert_eq!(e.tier.evict_to(u64::MAX, u64::MAX, 0).unwrap(), 1);
+    let r = Arc::new(e.tier.open_ino(EINO, false).expect("open"));
+    assert_eq!(read_range(&r, 0, 16), data[..16]);
+    assert_eq!(lock(&r.state.st).layer, Layer::L2);
+    // Back into L1, then punched again: some chunks are in L1.
+    e.tier.ensure_l1(E).expect("fetch");
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).unwrap(), 3);
+    assert!(!e.meta.state(E).in_l1);
+    // A chunk upload or a punch holds the claim for a while.
+    let claim = e.tier.try_claim(E).expect("claim");
+    let (tx, done) = mpsc::channel();
+    let reader = {
+        let r = Arc::clone(&r);
+        std::thread::spawn(move || {
+            let got = read_range(&r, 3 * C, 16);
+            tx.send(()).ok();
+            got
+        })
+    };
+    let quick = done.recv_timeout(Duration::from_secs(2)).is_ok();
+    drop(claim);
+    assert_eq!(reader.join().unwrap(), data[3 * CU..3 * CU + 16]);
+    assert!(quick, "the read waited for the claim");
+    assert_eq!(lock(&r.state.st).layer, Layer::L1);
+}

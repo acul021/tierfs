@@ -2324,9 +2324,10 @@ impl Tier {
     ///
     /// Returns false if the caller must wait for the blob's claim
     /// (`wait_claim_change`, without the state lock) and try again: the blob
-    /// was fetched back since the state last looked, and now `in_l1` is
-    /// false under a claim that is not a fetch, so an eviction may be in
-    /// its window and undo the flip for a write to the L1 copy. If the
+    /// was fetched back since the state last looked, and now no chunk is in
+    /// L1 under a claim that is not a fetch, so an eviction may be in its
+    /// window and undo the flip for a write to the L1 copy. A blob that has
+    /// some chunks in L1 is switched to without that wait. If the
     /// claim ends between the layer check and the claim check, either the
     /// eviction completed (then no write slipped in and L2 is current) or
     /// its undo bumped `fetch_gen`, which the next call sees.
@@ -2350,12 +2351,16 @@ impl Tier {
                 return Ok(true);
             }
         };
-        if !bs.in_l1 && self.non_fetch_claim_held(st.id) {
-            return Ok(false);
-        }
+        // A blob with chunks in L1 is not in an eviction's window (the flip
+        // takes every chunk out of L1 in its cell), so the state may move to
+        // it without waiting for the claim, which a chunk upload, a fill or
+        // a punch of the blob often holds for long.
         if !bs.in_l1 && self.switch_to_partial_l1(st, watch.clone())? {
             st.l2_seen_gen = gen;
             return Ok(true);
+        }
+        if !bs.in_l1 && self.non_fetch_claim_held(st.id) {
+            return Ok(false);
         }
         if !bs.in_l1 && st.l2_last_write != Some(bs.last_write) {
             // Written in L1 since this state opened its L2 file (the blob
