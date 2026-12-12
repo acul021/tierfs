@@ -15,11 +15,12 @@
 #   3. cp from pinned to tiered and check that no L1 bytes were written
 #   4. random writes into a pinned file, compared with a reference copy,
 #      and fallocate (mode 0 and keep-size) if fallocate(1) is installed
-#   4b. a file in a pinned dir with upload_early is uploaded chunk by chunk
-#      while it is still open for writing; the chunk that holds the end of
-#      the file waits while the file is open (it may still grow into it)
-#      and goes up once it is closed; a chunk with a hole in a file
-#      written out of order waits until it is filled
+#   4b. a file in a pinned dir with upload_early is uploaded slot by slot
+#      while it is still open for writing; its chunks become clean at a sync
+#      point once it is closed. A file written out of order uploads each
+#      piece once, and an fsync runs a sync point
+#   4c. throughput: the rate of early uploads of a file being written,
+#      against the rate of a whole-blob upload (reported, not checked)
 #   5. remount with a min_free larger than the disk to force eviction, read
 #      the tiered file back from L2 and compare checksums; the fetch is
 #      denied for lack of space, so nothing lands in L1. The uploaded
@@ -293,36 +294,70 @@ else
     echo "fallocate(1) not installed, skipped"
 fi
 
-say "4b. upload_early: chunks go to L2 while the file is open"
+say "4b. upload_early: slots go to L2 while the file is open"
 mkdir "$MNT/inbox"
 head -c $((9 << 20)) /dev/urandom >"$WORK/e.ref"
 SUM_E=$(sha256sum <"$WORK/e.ref" | cut -d' ' -f1)
 exec 5<>"$MNT/inbox/e"
 dd if="$WORK/e.ref" bs=1M status=none >&5
+slots_up() { metric tierfs_slots_uploaded_total 'rule="inbox"'; }
+slots_again() { metric tierfs_slots_reuploaded_total 'rule="inbox"'; }
 early_up() { metric tierfs_chunks_uploaded_early_total 'rule="inbox"'; }
-deferred() { metric tierfs_chunks_deferred_holes_total 'rule="inbox"'; }
-wait_for '[ "$(early_up)" -ge 2 ] && [ "$(deferred)" -ge 1 ] 2>/dev/null'
-echo "2 chunks uploaded while the file is open, the last one waits"
+syncs() { metric tierfs_sync_points_total "reason=\"$1\""; }
+wait_for '[ "$(slots_up)" -ge 144 ] 2>/dev/null'
+# Every slot is in L2, but a writer is open: no sync point yet.
+[ "$(early_up)" -eq 0 ] || fail "chunks clean while the writer is open"
+echo "144 slots uploaded while the file is open, none synced"
 exec 5>&-
 cmp -s "$MNT/inbox/e" "$WORK/e.ref" || fail "early file differs"
-# Closed: no writer may grow the file, the last chunk goes up.
+# Closed: a sync point makes the chunks clean.
 wait_for '[ "$(early_up)" -ge 3 ] 2>/dev/null'
-echo "the last chunk is uploaded once the file is closed"
-# Out of order: the second half of chunk 0 first. The chunk has a hole and
-# waits; once the first half arrives it is uploaded.
+[ "$(syncs complete)" -ge 1 ] || fail "no sync point with reason complete"
+echo "the chunks are clean after the sync point once the file is closed"
+# Out of order: the second half of chunk 0 first. Its slots go up at once;
+# the first half later uploads only its own slots.
 head -c $((4 << 20)) /dev/urandom >"$WORK/h.ref"
+up_before=$(slots_up)
+again_before=$(slots_again)
 exec 6<>"$MNT/inbox/h"
 dd if="$WORK/h.ref" bs=1M skip=2 seek=2 status=none conv=notrunc >&6
-up_before=$(early_up)
-wait_for '[ "$(deferred)" -ge 2 ] 2>/dev/null'
-sleep 2
-[ "$(early_up)" -eq "$up_before" ] || fail "a chunk with a hole was uploaded early"
-# A second writer: fd 6 stands at the end of the file now.
-dd if="$WORK/h.ref" of="$MNT/inbox/h" bs=1M count=2 status=none conv=notrunc
-wait_for '[ "$(early_up)" -gt "$up_before" ] 2>/dev/null'
+wait_for '[ "$(slots_up)" -ge $((up_before + 32)) ] 2>/dev/null'
+# A second writer, with an fsync at its end: a sync point.
+fsyncs_before=$(syncs fsync)
+dd if="$WORK/h.ref" of="$MNT/inbox/h" bs=1M count=2 status=none conv=notrunc,fsync
+wait_for '[ "$(slots_up)" -ge $((up_before + 64)) ] 2>/dev/null'
 exec 6>&-
 cmp -s "$MNT/inbox/h" "$WORK/h.ref" || fail "out-of-order file differs"
-echo "a chunk with a hole waited until it was filled"
+[ "$(slots_up)" -eq $((up_before + 64)) ] || fail "a slot of the out-of-order file went up twice"
+[ "$(slots_again)" -eq "$again_before" ] || fail "slots uploaded again"
+[ "$(syncs fsync)" -gt "$fsyncs_before" ] || fail "the fsync ran no sync point"
+echo "out of order: every slot uploaded once"
+
+say "4c. throughput of early uploads against a whole-blob upload"
+TP_MB=${E2E_THROUGHPUT_MB:-256}
+head -c $((TP_MB << 20)) /dev/urandom >"$WORK/t.ref"
+# Early: the upload runs while the file is written; the time ends when the
+# file is clean in L2 after its close.
+early_before=$(early_up)
+t0=$(date +%s%N)
+dd if="$WORK/t.ref" of="$MNT/inbox/t" bs=1M status=none
+want=$((early_before + TP_MB / 4))
+wait_for '[ "$(early_up)" -ge "$want" ] 2>/dev/null' 300
+early_ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+# Whole blob: written in a pinned dir, moved to a tiered dir, uploaded once
+# quiet for upload_delay.
+cp "$WORK/t.ref" "$MNT/staging/t"
+blobs_before=$(metric tierfs_upload_blobs_total 'rule="archive"')
+t0=$(date +%s%N)
+mv "$MNT/staging/t" "$MNT/archive/t"
+wait_for '[ "$(metric tierfs_upload_blobs_total "rule=\"archive\"")" -gt "${blobs_before:-0}" ] 2>/dev/null' 300
+whole_ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+rate() { awk -v mb="$1" -v ms="$2" 'BEGIN { printf "%.1f", mb * 1000 / (ms > 0 ? ms : 1) }'; }
+echo "early upload: $TP_MB MiB written and clean in L2 after ${early_ms} ms ($(rate "$TP_MB" "$early_ms") MiB/s, includes the write and chunk_quiet)"
+echo "whole upload: $TP_MB MiB clean in L2 ${whole_ms} ms after the mv ($(rate "$TP_MB" "$whole_ms") MiB/s, includes upload_delay)"
+echo "sync points: complete $(syncs complete), fsync $(syncs fsync), bound $(syncs bound)"
+cmp -s "$MNT/inbox/t" "$WORK/t.ref" || fail "early throughput file differs"
+rm "$MNT/inbox/t" "$MNT/archive/t" "$WORK/t.ref"
 
 stop
 

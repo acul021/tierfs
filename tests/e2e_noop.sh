@@ -125,8 +125,6 @@ episode_gap = "1s"
 admit_window = "1s"
 admit_bytes = "1000T"
 chunk_quiet = "1s"
-# The pu files must be clean, with the chunk that ends inside the file.
-chunk_hole_wait = "0s"
 
 [[rule]]
 path = "/pin"
