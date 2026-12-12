@@ -249,7 +249,11 @@ the header covers it.
 
 Reads. A read of a file whose chunks are all in L1 reads the L1 file. If
 some chunks were punched out of L1, the read is split by chunk: chunks in
-L1 come from the L1 file, the others from L2. Data read from L2 this way
+L1 come from the L1 file, the others from L2. While a read takes chunks
+from L2, no chunk upload of the same blob rewrites a chunk that L2 already
+holds or changes the L2 length (the upload waits for the read), so the read
+sees either the old or the new bytes of a chunk that a writer brought back
+and changed meanwhile, never a mix. Data read from L2 this way
 does not land in L1, but the reads count toward the admission of the file
 like reads of a file that is not in L1 at all (see "Reads, uploads and
 fetches"). An admitted file is not fetched whole: a fetch worker copies

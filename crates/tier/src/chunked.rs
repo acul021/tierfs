@@ -74,6 +74,12 @@ pub(crate) struct ChunkCell {
     /// exclusively, so a punch never lands between a read's choice of L1
     /// and its read.
     pub(crate) punch: RwLock<()>,
+    /// Reads that take chunks from L2 hold it shared; a chunk upload that
+    /// rewrites a chunk already in L2 in place, or changes the length of
+    /// the L2 blob, holds it exclusively while it writes, so no read sees a
+    /// mix of the old and the new bytes. Reads of L1 alone and uploads of
+    /// chunks new to L2 at an unchanged length do not take it.
+    pub(crate) rewrite: RwLock<()>,
     /// The blob's `last_write` when the cell was loaded, for chunks without
     /// a write since.
     pub(crate) loaded_last_write: SystemTime,
@@ -175,6 +181,11 @@ impl MixedFile {
             }
             runs
         };
+        // A chunk read from L2 must not be rewritten in place meanwhile.
+        let _rewrite = runs
+            .iter()
+            .any(|r| !r.2)
+            .then(|| self.cell.rewrite.read().unwrap_or_else(|e| e.into_inner()));
         let mut done = 0usize;
         let mut from_l2 = 0u64;
         for (s, e, from_l1) in runs {
@@ -402,6 +413,7 @@ impl Tier {
                 st: Mutex::new(st),
                 cv: Condvar::new(),
                 punch: RwLock::new(()),
+                rewrite: RwLock::new(()),
                 loaded_last_write,
                 uploading: AtomicBool::new(false),
                 unsaved: AtomicBool::new(false),
@@ -991,7 +1003,7 @@ impl Tier {
         k: u64,
     ) -> Result<ChunkUpload> {
         let id = cell.id;
-        let (gen, size, fresh, (a, b)) = {
+        let (gen, size, fresh, in_l2, (a, b)) = {
             let st = cell.lock();
             if k >= st.map.count() || !st.map.dirty.get(k) || !st.map.l1.get(k) {
                 return Ok(ChunkUpload::Skipped);
@@ -1000,6 +1012,7 @@ impl Tier {
                 st.mem[k as usize].gen,
                 st.map.size,
                 !st.l2_blob,
+                st.map.l2.get(k),
                 st.map.chunk_range(k),
             )
         };
@@ -1045,10 +1058,18 @@ impl Tier {
             cell.lock().l2_blob = true;
         }
         let dst = l2.open(id, true)?;
+        let old_len = dst.len()?;
+        // Readers may take this chunk from L2 (its `l2` bit is set), or
+        // the chunk that holds the old end, whose encrypted tail a length
+        // change rewrites: they must see the old bytes or the new ones,
+        // not a mix. Only one worker uploads the chunks of a blob, and
+        // whole-blob jobs need the claim, so neither the bit nor the
+        // length changes after the check.
+        let _rewrite = (!fresh && (in_l2 || old_len != size))
+            .then(|| cell.rewrite.write().unwrap_or_else(|e| e.into_inner()));
         // The length first: growing the L2 blob rewrites the encrypted
         // tail at its old length, which lies in a chunk that is dirty (see
         // the crate docs). The chunk write then never grows it.
-        let old_len = dst.len()?;
         if old_len != size {
             dst.set_len(size)?;
         }
@@ -1072,6 +1093,7 @@ impl Tier {
             off += n;
         }
         dst.sync()?;
+        drop(_rewrite);
         let mut st = cell.lock();
         let unchanged = k < st.map.count()
             && st.mem[k as usize].gen == gen

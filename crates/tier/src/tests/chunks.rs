@@ -1449,3 +1449,51 @@ fn a_hole_chunk_inside_the_l2_blob_is_punched_there() {
     assert_eq!(&l2[2 * CU - 4..], b"tail");
     assert!(!e.meta.map(E).dirty.any());
 }
+
+#[test]
+fn an_in_place_upload_waits_for_reads_of_the_chunk_from_l2() {
+    let e = env();
+    let data = pattern(3 * CU + 1000, 8);
+    let w = early_file(&e, &data);
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).expect("punch"), 3);
+    let r = Arc::new(e.tier.open_ino(EINO, false).expect("open"));
+    // L2 writes while the reader is still inside its read.
+    let resumed = Arc::new(AtomicBool::new(false));
+    let early_writes = Arc::new(AtomicUsize::new(0));
+    {
+        let (resumed, n) = (Arc::clone(&resumed), Arc::clone(&early_writes));
+        *lock(&e.l2.s.on_write) = Some(Box::new(move |_| {
+            if !resumed.load(Ordering::SeqCst) {
+                n.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+    }
+    // The reader stops inside its read of chunk 1 from L2.
+    let (started, resume) = e.l2.arm_gate(E);
+    let reader = {
+        let r = Arc::clone(&r);
+        std::thread::spawn(move || read_range(&r, C, CU))
+    };
+    started.recv().expect("reader started");
+    // A write brings chunk 1 back and changes it; an upload rewrites it in
+    // place in L2.
+    w.write_at(b"NEW", C).expect("write");
+    let uploader = {
+        let tier = Arc::clone(&e.tier);
+        std::thread::spawn(move || tier.upload_pass())
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    resumed.store(true, Ordering::SeqCst);
+    resume.send(()).expect("resume");
+    let got = reader.join().expect("reader");
+    uploader.join().expect("uploader").expect("upload");
+    assert!(got == data[CU..2 * CU], "the reader sees a changed chunk");
+    assert_eq!(
+        early_writes.load(Ordering::SeqCst),
+        0,
+        "the upload wrote L2 during the read"
+    );
+    assert_eq!(read_range(&r, C, 3), b"NEW".to_vec());
+    assert!(!e.meta.map(E).dirty.any());
+}
