@@ -77,6 +77,8 @@ struct Fx {
     data: Vec<u8>,
     l1_writes: Arc<AtomicUsize>,
     l2_writes: Arc<AtomicUsize>,
+    /// Handles an operation keeps open through the worker passes.
+    held: Mutex<Vec<Handle>>,
 }
 
 fn pattern(n: usize) -> Vec<u8> {
@@ -179,6 +181,7 @@ fn setup(state: State) -> Fx {
         data,
         l1_writes,
         l2_writes,
+        held: Mutex::new(Vec::new()),
     }
 }
 
@@ -422,6 +425,24 @@ fn read_through_rw_handle(fx: &Fx) -> u64 {
     h.read_at(&mut buf, 10).expect("read") as u64
 }
 
+/// Opens the file for writing and keeps the handle open through the
+/// worker passes without writing (some applications keep their files
+/// open read-write).
+fn open_rw_held(fx: &Fx) -> u64 {
+    let h = fx.e.tier.open_ino(INO, true).expect("open");
+    lock(&fx.held).push(h);
+    0
+}
+
+/// Reads through a handle opened for writing and keeps it open.
+fn read_rw_held(fx: &Fx) -> u64 {
+    let h = fx.e.tier.open_ino(INO, true).expect("open");
+    let mut buf = vec![0u8; 4096];
+    let n = h.read_at(&mut buf, 10).expect("read") as u64;
+    lock(&fx.held).push(h);
+    n
+}
+
 fn many_open_close(fx: &Fx) -> u64 {
     for i in 0..50 {
         drop(fx.e.tier.open_ino(INO, i % 2 == 0).expect("open"));
@@ -521,7 +542,8 @@ cases! {
     open_ro_fresh: Fresh, open_ro_close, NONE;
 
     // open O_RDWR or O_WRONLY (the same for the engine), close. The open
-    // is lazy: the blob comes into L1 on the first write.
+    // is lazy: the handle registers as a writer and the blob comes into
+    // L1 on the first write.
     open_rw_evicted: Evicted, open_rw_close, NONE;
     open_rw_clean: Clean, open_rw_close, NONE;
     open_rw_punched: Punched, open_rw_close, NONE;
@@ -571,6 +593,17 @@ cases! {
     read_all_fresh: Fresh, read_all, NONE;
     read_rw_handle_evicted: Evicted, read_through_rw_handle, NONE;
     read_rw_handle_punched: Punched, read_through_rw_handle, NONE;
+
+    // a handle opened for writing stays open, idle or reading, through the
+    // worker passes
+    open_rw_held_evicted: Evicted, open_rw_held, NONE;
+    open_rw_held_clean: Clean, open_rw_held, NONE;
+    open_rw_held_punched: Punched, open_rw_held, NONE;
+    open_rw_held_pinned_dirty: PinnedDirty, open_rw_held, NONE;
+    open_rw_held_fresh: Fresh, open_rw_held, NONE;
+    read_rw_held_evicted: Evicted, read_rw_held, NONE;
+    read_rw_held_clean: Clean, read_rw_held, NONE;
+    read_rw_held_punched: Punched, read_rw_held, NONE;
 
     // repeated open and close
     many_open_close_ro_evicted: Evicted, many_open_close_ro, NONE;
@@ -655,4 +688,36 @@ fn a_write_of_identical_bytes_into_a_punched_chunk_refills_it() {
     assert_eq!(after.refilled - before.refilled, 1);
     assert!(after.map.l1.get(0));
     assert!(after.reuploaded > before.reuploaded || after.upload_bytes > before.upload_bytes);
+}
+
+// ---------------------------------------------------------------------------
+// Handles opened for writing that do not write
+// ---------------------------------------------------------------------------
+
+/// A handle opened for writing that stays open and only reads is no
+/// writer: the blob stays a candidate of the evictor, and a fetch that
+/// its reads start does not keep the blob in L1 until the close.
+#[test]
+fn an_idle_rw_handle_held_open_keeps_nothing_in_l1() {
+    let fx = setup(State::Clean);
+    read_rw_held(&fx);
+    assert_eq!(fx.e.tier.open_count(ID).writers, 0);
+    assert_eq!(fx.e.tier.test_evict_all().expect("evict"), 1);
+    assert!(!fx.e.meta.state(ID).in_l1);
+    assert_eq!(content(&fx), fx.data);
+}
+
+/// A handle opened for writing that stays open does not hold back the
+/// upload of what another handle wrote.
+#[test]
+fn an_idle_rw_handle_held_open_holds_back_no_upload() {
+    let fx = setup(State::Clean);
+    open_rw_held(&fx);
+    let w = fx.e.tier.open_ino(INO, true).expect("open");
+    w.write_at(b"new", 0).expect("write");
+    drop(w);
+    assert!(fx.e.meta.state(ID).dirty);
+    fx.e.tier.upload_pass().expect("upload pass");
+    let st = fx.e.meta.state(ID);
+    assert!(!st.dirty && st.in_l2, "not uploaded: {st:?}");
 }

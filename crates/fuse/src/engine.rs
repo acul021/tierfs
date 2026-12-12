@@ -13,9 +13,10 @@ pub trait Engine: Send + Sync + 'static {
     type Handle: EngineHandle;
 
     /// Opens the blob of file `ino`. With `write = true` the handle may
-    /// write; the open itself fetches nothing (lazy), and the first write
-    /// brings the whole blob into L1 (failing with `NoSpace` if it does not
-    /// fit) and copies it on write if it is shared. The engine also creates
+    /// write; the open itself fetches nothing (lazy), and the handle keeps
+    /// the blob neither in L1 nor from upload until its first write. That
+    /// write brings the whole blob into L1 (failing with `NoSpace` if it
+    /// does not fit) and copies it on write if it is shared. The engine also creates
     /// the empty L1 blob of a file that `MetaStore::create` just made.
     fn open_ino(&self, ino: Ino, write: bool) -> Result<Self::Handle>;
 
@@ -60,7 +61,9 @@ pub trait EngineHandle: Send + Sync + 'static {
     fn blob_id(&self) -> BlobId;
     /// Makes the file private (copy on write if the blob is shared) without
     /// writing. Returns the blob backing the file afterwards. Needs a
-    /// writable handle. Only a copy brings the blob into L1.
+    /// writable handle, which counts as a writer from here on (the blob
+    /// stays in L1 while it is open). Only a copy brings the blob into
+    /// L1.
     fn make_private(&self) -> Result<BlobId>;
     fn read_at(&self, buf: &mut [u8], off: u64) -> Result<usize>;
     fn write_at(&self, buf: &[u8], off: u64) -> Result<()>;

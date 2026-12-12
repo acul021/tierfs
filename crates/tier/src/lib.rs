@@ -54,9 +54,10 @@
 //!
 //! Writes (`ensure_l1`) skip the admission rule but not the space check: a
 //! blob that does not fit fails with `Error::NoSpace` instead of filling
-//! L1. An open for writing is lazy: it opens the blob like a reader, and
-//! the first write (or truncation to another length, or copy on write)
-//! brings it into L1 (`Handle::ready_to_write`, see DESIGN.md, "Opening a
+//! L1. An open for writing is lazy: it opens the blob like a reader and
+//! does not count as a writer, and the first write (or truncation to
+//! another length, or copy on write) registers it as a writer and brings
+//! the blob into L1 (`Handle::ready_to_write`, see DESIGN.md, "Opening a
 //! file for writing"). Copy on write checks the space of its copy the same
 //! way. An admission whose fetch cannot start (the claim is busy, or the
 //! check failed) holds the blob back for `episode_gap` like a denial. Only an
@@ -115,8 +116,10 @@
 //! lock is held while reading through a fetch.
 //!
 //! Open handles are counted per blob id. Eviction and upload skip blobs with
-//! an open write handle; read handles stop neither (see "Eviction of open
-//! blobs" below). Both work optimistically: they change the layer flags,
+//! a writer: a handle opened for writing that started its first operation
+//! needing write access (`Handle::register_writer`). Read handles, and
+//! handles opened for writing that have not, stop neither (see "Eviction
+//! of open blobs" below). Both work optimistically: they change the layer flags,
 //! then check the counts again and undo the change if a writer registered
 //! in between (both also undo on any doubt, such as a failing check, and
 //! eviction also when the blob was written meanwhile). An undo is retried
@@ -152,7 +155,7 @@
 //! # Eviction of open blobs
 //!
 //! A clean, uploaded, unpinned blob is evicted even while read handles are
-//! open; an open writer keeps it in L1. The steps of `evict_one`:
+//! open; a writer keeps it in L1. The steps of `evict_one`:
 //!
 //! 1. Flip `in_l1` to false in the metadata.
 //! 2. Bump the blob's eviction counter (`OpenCount::evicted`, shared with
@@ -2306,28 +2309,28 @@ impl Tier {
                 }
             }
             st.handles += 1;
-            if write {
-                st.writers += 1;
-            }
-            self.register(st.id, 1, u32::from(write));
+            self.register(st.id, 1, 0);
             st.id
         };
         // From here on, dropping the handle undoes the registration. The
-        // registration comes before any layer check: eviction never drops
-        // the L1 copy under a writer, and a reader takes its eviction watch
-        // after registering, so it notices an eviction of its L1 copy.
+        // registration comes before any layer check: a reader takes its
+        // eviction watch after registering, so it notices an eviction of
+        // its L1 copy.
         //
-        // A writer attaches like a reader (lazy open): the state gets the
-        // file a read would use, L1 if it has the blob, else L2, and the
-        // blob comes into L1 only on the first operation that changes data
-        // (`Handle::ready_to_write`). So an open for writing that writes
-        // nothing (touch, fsync, a truncation to the current size)
-        // fetches nothing.
+        // A writer attaches like a reader (lazy open): it counts as a
+        // handle, not yet as a writer, and the state gets the file a read
+        // would use, L1 if it has the blob, else L2. It registers as a
+        // writer, and the blob comes into L1, only on the first operation
+        // that needs write access (`Handle::ready_to_write`). So an open
+        // for writing that writes nothing (touch, fsync, a truncation to
+        // the current size) fetches nothing, and keeps the blob from
+        // neither eviction nor upload.
         let handle = Handle {
             tier,
             state,
             ino,
             write,
+            writer: AtomicBool::new(false),
             last_access: Mutex::new(Instant::now()),
         };
         drop(handle.ready(false)?);
@@ -4072,7 +4075,7 @@ impl Tier {
 
     /// Drops the L1 copy of one blob. The caller holds its claim.
     ///
-    /// Read handles do not stop it, an open writer does. Order: flip
+    /// Read handles do not stop it, a writer does. Order: flip
     /// `in_l1` to false, bump the blob's eviction counter (handles that
     /// read its L1 file drop that file before their next read), check
     /// again for writers and writes, and undo the flip if there was one.
@@ -4307,6 +4310,11 @@ pub struct Handle {
     state: SharedState,
     ino: Option<Ino>,
     write: bool,
+    /// The handle counts as a writer of its blob (`FileState::writers`
+    /// and the open counts). Set once, under the state lock, by the first
+    /// operation that needs write access (`Handle::register_writer`), and
+    /// never cleared: the release reads it to undo the registration.
+    writer: AtomicBool,
     /// Last `record_access` by this handle.
     last_access: Mutex<Instant>,
 }
@@ -4549,12 +4557,36 @@ impl Handle {
     /// L1 file, and the write brings back the chunks it touches. Once the
     /// state has a writable L1 file, this is one lock and two checks.
     ///
-    /// The blob stays in L1 while the handle is open: an open writer keeps
-    /// it from eviction. `share` and `refresh_ino` may repoint the state
-    /// afterwards; the next attempt of `modify` brings the new blob in.
+    /// It registers the handle as a writer first (`register_writer`),
+    /// before the layer check, as the open of a writer did. From then on
+    /// the blob stays in L1 until the handle is closed. `share` and
+    /// `refresh_ino` may repoint the state afterwards; the next attempt of
+    /// `modify` brings the new blob in.
     fn ready_to_write(&self) -> Result<()> {
+        self.register_writer();
         drop(self.ready(true)?);
         Ok(())
+    }
+
+    /// Counts the handle as a writer of its blob, once. Until then a
+    /// handle opened for writing is a reader for the evictor and the
+    /// uploads. Runs before every layer check of the write path, in the
+    /// order the open of a writer had: registered first, then `ready`
+    /// compares the eviction watch and reads `in_l1`. An eviction whose
+    /// re-check comes after the registration undoes itself; one whose
+    /// re-check came before it bumped the counter or cleared `in_l1`
+    /// already, and `ready` sees that (see the crate docs on eviction of
+    /// open blobs). The registration moves with the state's blob
+    /// (`repoint`, copy on write), like the open counts.
+    fn register_writer(&self) {
+        if self.writer.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut st = lock(&self.state.st);
+        if !self.writer.swap(true, Ordering::SeqCst) {
+            st.writers += 1;
+            self.tier.register(st.id, 0, 1);
+        }
     }
 
     /// Locks the state with a writable L1 file whose blob no other inode
@@ -4616,10 +4648,16 @@ impl Handle {
     /// A blob that no other inode uses is already private: then this reads
     /// the metadata only and leaves the blob where it is, also in L2. Only
     /// a copy on write brings the blob into L1 first.
+    ///
+    /// The handle counts as a writer from here on (`register_writer`):
+    /// `fallocate` calls this before it reserves, and a blob in L1 with a
+    /// reservation stays there while the handle is open, as it did when
+    /// every handle opened for writing registered at its open.
     pub fn make_private(&self) -> Result<BlobId> {
         if !self.write {
             return Err(Error::Invalid("handle not opened for writing".into()));
         }
+        self.register_writer();
         {
             let st = lock(&self.state.st);
             if !st.cow_running && self.tier.meta.blob(st.id)?.refs <= 1 {
@@ -4769,13 +4807,14 @@ impl Handle {
     fn release_state(&self) -> Option<BlobId> {
         let mut st = lock(&self.state.st);
         st.handles = st.handles.saturating_sub(1);
-        if self.write {
+        // A handle that never needed write access never counted as a
+        // writer.
+        let writer = self.writer.load(Ordering::SeqCst);
+        if writer {
             st.writers = st.writers.saturating_sub(1);
         }
         let id = st.id;
-        self.tier
-            .unregister(id, 1, u32::from(self.write))
-            .then_some(id)
+        self.tier.unregister(id, 1, u32::from(writer)).then_some(id)
     }
 }
 

@@ -1148,20 +1148,117 @@ fn a_writer_follows_its_blob_into_l1_before_its_first_write() {
     assert_eq!(e.l2.get(A).as_deref(), Some(&b"0123456789"[..]));
 }
 
-/// A writer that has not written keeps its blob in L1 like any writer.
+/// A handle opened for writing counts as a writer only from its first
+/// operation that needs write access. Until then it does not keep its
+/// blob in L1: the evictor takes the blob, and the handle reads on from
+/// L2 like a reader.
 #[test]
-fn an_idle_writer_keeps_its_blob_in_l1() {
+fn an_idle_writer_does_not_keep_its_blob_in_l1() {
     let e = no_admit_env();
     e.l1.put(A, b"0123456789");
     e.l2.put(A, b"0123456789");
     e.meta.add_blob(A, 10, true, true, false, 0);
     e.meta.add_inode(2, A, Policy::Tiered);
     let w = e.tier.open_ino(2, true).expect("open");
-    assert_eq!(e.tier.test_evict_all().expect("evict"), 0);
-    assert!(e.meta.state(A).in_l1);
-    drop(w);
+    assert_eq!(read_all(&w, 64), b"0123456789");
+    assert_eq!(e.tier.open_count(A).handles, 1);
+    assert_eq!(e.tier.open_count(A).writers, 0);
     assert_eq!(e.tier.test_evict_all().expect("evict"), 1);
     assert!(!e.meta.state(A).in_l1);
+    assert!(!e.l1.has(A));
+    assert_eq!(read_all(&w, 64), b"0123456789");
+    assert!(!e.meta.state(A).in_l1, "the read fetched");
+    drop(w);
+    assert_eq!(e.tier.open_count(A).handles, 0);
+}
+
+/// The first write of a lazy writer whose blob was evicted after the open
+/// fetches the blob, writes into the L1 copy, and keeps the blob in L1
+/// from then on. Its writes reach L2 after the close.
+#[test]
+fn a_lazy_writer_fetches_its_evicted_blob_on_its_first_write() {
+    let e = no_admit_env();
+    e.l1.put(A, b"0123456789");
+    e.l2.put(A, b"0123456789");
+    e.meta.add_blob(A, 10, true, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    let w = e.tier.open_ino(2, true).expect("open");
+    // The state has the L1 file open (read-only) when the eviction comes.
+    assert_eq!(read_all(&w, 4), b"0123");
+    assert_eq!(e.tier.test_evict_all().expect("evict"), 1);
+    assert!(!e.l1.has(A));
+    w.write_at(b"XY", 4).expect("write");
+    assert_eq!(e.tier.open_count(A).writers, 1);
+    assert!(e.meta.state(A).in_l1);
+    assert_eq!(e.l1.get(A).as_deref(), Some(&b"0123XY6789"[..]));
+    assert_eq!(read_all(&w, 64), b"0123XY6789");
+    // A writer now: neither evicted nor uploaded while open.
+    assert_eq!(e.tier.test_evict_all().expect("evict"), 0);
+    assert_eq!(e.tier.upload_pass().expect("upload"), 0);
+    drop(w);
+    assert_eq!(e.tier.open_count(A).writers, 0);
+    assert_eq!(e.tier.upload_pass().expect("upload"), 1);
+    assert_eq!(e.l2.get(A).as_deref(), Some(&b"0123XY6789"[..]));
+}
+
+/// An idle handle opened for writing does not hold back the upload of a
+/// blob that another handle wrote and closed.
+#[test]
+fn an_idle_writer_does_not_hold_back_the_upload() {
+    let e = env();
+    e.l1.put(A, b"0123456789");
+    e.meta.add_blob(A, 10, true, false, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    let idle = e.tier.open_ino(2, true).expect("open");
+    let w = e.tier.open_ino(2, true).expect("open");
+    w.write_at(b"XY", 4).expect("write");
+    drop(w);
+    assert!(e.meta.state(A).dirty);
+    assert_eq!(e.tier.upload_pass().expect("upload"), 1);
+    let st = e.meta.state(A);
+    assert!(st.in_l2 && !st.dirty);
+    assert_eq!(e.l2.get(A).as_deref(), Some(&b"0123XY6789"[..]));
+    assert_eq!(read_all(&idle, 64), b"0123XY6789");
+    drop(idle);
+}
+
+/// A read through a handle opened for writing that admits a fetch does not
+/// keep the fetched blob in L1 until the close: the handle is no writer.
+#[test]
+fn a_read_through_an_idle_writer_does_not_pin_the_fetched_blob() {
+    let e = env();
+    e.l2.put(A, b"0123456789");
+    e.meta.add_blob(A, 10, false, true, false, 0);
+    e.meta.add_inode(2, A, Policy::Tiered);
+    let w = e.tier.open_ino(2, true).expect("open");
+    assert_eq!(read_all(&w, 64), b"0123456789");
+    e.tier.test_fetch_pass().expect("fetch pass");
+    wait_until("fetch into L1", || e.meta.state(A).in_l1);
+    assert_eq!(e.tier.open_count(A).writers, 0);
+    assert_eq!(e.tier.test_evict_all().expect("evict"), 1);
+    assert!(!e.meta.state(A).in_l1);
+    assert_eq!(read_all(&w, 64), b"0123456789");
+}
+
+/// A blob deleted while only never-registered write handles have it open
+/// is deleted at their release.
+#[test]
+fn an_idle_writer_releases_a_blob_waiting_for_deletion() {
+    let e = env();
+    e.l1.put(A, b"0123456789");
+    e.l2.put(A, b"0123456789");
+    e.meta.add_blob(A, 10, true, true, false, 0);
+    let w = e.tier.open(A, true).expect("open");
+    let w2 = e.tier.open(A, true).expect("open");
+    w2.make_private().expect("make_private");
+    assert_eq!(e.tier.open_count(A).writers, 1);
+    e.tier.delete_blobs(&[A]);
+    assert!(e.l1.has(A), "deleted under an open handle");
+    drop(w2);
+    assert!(e.l1.has(A), "deleted under an open handle");
+    assert_eq!(e.tier.open_count(A).writers, 0);
+    drop(w);
+    assert!(!e.l1.has(A) && !e.l2.has(A));
 }
 
 /// A writer opened on an evicted blob follows a `share` that repoints its
@@ -1360,6 +1457,8 @@ fn upload_skips_open_writers() {
     e.meta.add_inode(2, A, Policy::Tiered);
 
     let w = e.tier.open_ino(2, true).expect("open");
+    // An idle handle opened for writing does not count as a writer yet.
+    w.write_at(b"p", 0).expect("write");
     assert_eq!(e.tier.upload_pass().expect("upload"), 0);
     assert!(!e.l2.has(A));
     assert!(e.meta.state(A).dirty);
@@ -1481,6 +1580,9 @@ fn make_oldest(e: &Env, id: BlobId) {
 fn eviction_skips_blobs_open_for_writing() {
     let (e, ids) = eviction_env(600, 700);
     let w = e.tier.open_ino(2, true).expect("open");
+    // A writer from its first operation that needs write access, here the
+    // one `fallocate` starts with; a write would make the blob dirty.
+    w.make_private().expect("make_private");
     make_oldest(&e, ids[0]);
     assert_eq!(e.tier.evict_pass().expect("evict"), 3);
     assert!(e.l1.has(ids[0]), "blob with a writer stays");
@@ -1887,6 +1989,7 @@ fn upload_with_writer_opened_during_upload_stays_dirty() {
     let uploader = std::thread::spawn(move || tier.upload_pass().expect("upload"));
     started.recv().expect("upload started");
     let w = e.tier.open_ino(2, true).expect("open");
+    w.make_private().expect("make_private");
     resume.send(()).expect("resume");
     assert_eq!(uploader.join().expect("join"), 0);
     let st = e.meta.state(A);
@@ -2449,17 +2552,17 @@ fn fake_writer(tier: &Tier) {
 #[test]
 fn evict_undo_with_writer_inside_the_window() {
     let e = evict_env();
+    // Opened before the eviction, idle: not a writer yet, so the evictor
+    // takes the blob. Its first write comes inside the window.
+    let handle = Arc::new(e.tier.open_ino(2, true).expect("open"));
     let writer = Arc::new(Mutex::new(None));
     let wslot = Arc::clone(&writer);
     set_layers_hook(&e, move |tier, _, u, phase| {
         if phase == Phase::After && u == L1_OFF {
             // The writer runs on its own thread: its fetch waits for the
             // eviction's claim. Return once it has registered.
-            let t = Arc::clone(tier);
-            let j = std::thread::spawn(move || {
-                let w = t.open_ino(2, true)?;
-                w.write_at(b"C", 0)
-            });
+            let w = Arc::clone(&handle);
+            let j = std::thread::spawn(move || w.write_at(b"C", 0));
             wait_until("writer registered", || tier.open_count(A).writers > 0);
             *lock(&wslot) = Some(j);
         }
@@ -2865,6 +2968,7 @@ fn layer_spaces_with_l2() {
     // A writer keeps its blob in L1. `layer_spaces` reads the cache; the
     // next refresh sees the writer.
     let h = e.tier.open(ids[0], true).expect("open");
+    h.make_private().expect("make_private");
     assert_eq!(e.tier.layer_spaces().unwrap()[0].evictable, 500);
     e.tier.refresh_spaces();
     assert_eq!(e.tier.layer_spaces().unwrap()[0].evictable, 400);

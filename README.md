@@ -134,16 +134,24 @@ whole blob first, without the episode rule. If it does not fit into L1, the
 write fails with `ENOSPC` instead of filling the disk. The same holds for
 the copy that the first write to a shared file makes (copy on write).
 Opening a file for writing fetches nothing by itself: until the first
-write, the open file reads like one opened for reading. So `touch`,
-`fsync`, `fallocate` inside the size and a truncation to the current size
-leave an evicted file in L2. A truncation to another size and `fallocate`
-past the end count as writes.
+write, the open file reads like one opened for reading, and it keeps the
+file neither in L1 nor from being uploaded. So `touch`, `fsync`,
+`fallocate` inside the size and a truncation to the current size leave an
+evicted file in L2, and a file that an application keeps open read-write
+without writing is evicted and uploaded like any other. A truncation to
+another size and `fallocate` past the end count as writes. A shared
+writable `mmap` of an evicted file fetches it when the kernel writes the
+first changed page back (at `msync`, `fsync` or later), not at the open,
+so an `ENOSPC` shows up there, as an error of `msync` or `fsync` or of
+the mapping.
 
 The evictor evicts clean, uploaded, tiered files also while they are open
 for reading. Their handles notice it on their next read and continue from
 L2. The L1 copy is deleted at once; its space comes back when the last
-handle has let go of it, which idle handles do right away. A file open for
-writing, a dirty file and a pinned file are never evicted.
+handle has let go of it, which idle handles do right away. A file with
+a writer, a dirty file and a pinned file are never evicted. A handle
+opened for writing becomes a writer with its first write, truncation to
+another size or `fallocate`, and stays one until it is closed.
 
 If evicting whole files does not free enough, a second stage punches
 uploaded, unchanged 4 MiB chunks out of the L1 copies of `upload_early`

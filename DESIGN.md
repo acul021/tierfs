@@ -175,11 +175,23 @@ eviction pass, the write fails with `ENOSPC`.
 
 ## Opening a file for writing
 
-An open for writing is lazy. It registers the handle as a writer at once,
-which keeps a blob that is in L1 from eviction and a dirty blob from
-upload, but it opens the blob like a read would: the L1 file if L1 has the
-blob (or some of its chunks), else the L2 copy. The blob comes into L1 on
-the first operation that changes data or needs the L1 file:
+An open for writing is lazy. It opens the blob like a read would: the L1
+file if L1 has the blob (or some of its chunks), else the L2 copy. Until
+its first operation that needs write access, the handle is not a writer
+either: it counts as an open handle like a reader's, so it keeps neither
+a blob in L1 from eviction nor a dirty blob from upload, and its state
+follows an eviction like a reader's (see "Eviction"). Some applications
+keep their files open read-write for a long time without writing; such a
+handle used to keep its blob in L1, and a fetch that its reads started,
+until the close.
+
+The handle registers as a writer (`Handle::register_writer`) at its
+first write of at least one byte, truncation to another size, or
+`make_private` (which `fallocate` calls before it reserves, so a
+reservation of a blob in L1 keeps the blob there while the handle is
+open), and stays a writer until it is closed. The release undoes only a
+registration that happened. The blob comes into L1 on the first
+operation that changes data or needs the L1 file:
 
 - a write of at least one byte, and a truncation to another size (both
   through `Handle::modify`);
@@ -201,8 +213,13 @@ writes.
 
 The state transition of the handle is the one a reader's state already
 had when a writer of the same inode came along: `Handle::ready_to_write`
-runs `ready(true)` before the write path starts (before the space wait,
-and again before each attempt of `modify`, before the resize hold). It
+registers the writer and then runs `ready(true)` before the write path
+starts (before the space wait, and again before each attempt of
+`modify`, before the resize hold). The registration comes before the
+layer check of `ready`, in the order the open of a writer had: an
+eviction whose re-check for writers comes after the registration undoes
+itself, and one whose re-check came before it has already bumped the
+eviction counter or cleared `in_l1`, which `ready` sees. It
 brings an evicted blob into L1 with `ensure_l1` without the state lock,
 or opens the L1 file of a blob with punched chunks for writing (the write
 brings back the chunks it touches), and gives the state a writable L1
@@ -210,9 +227,13 @@ file. Until then the state is a reader's: it follows the blob when
 something else fetches it (`maybe_switch_to_l1`, also to a partial L1
 file), drops an evicted L1 file at its next access, and starts over from
 metadata when `share` or `refresh_ino` repoints it. The old open did the
-same `ready(true)` in `attach`, so a write starts from the same state as
-before; only the point in time moved. An open for writing of an evicted
-file therefore no longer fails with `ENOSPC`; the first write does.
+same registration and `ready(true)` in `attach`, so a write starts from
+the same state as before; only the point in time moved. An open for
+writing of an evicted file therefore no longer fails with `ENOSPC`; the
+first write does. For a shared writable `mmap` that is the writeback of
+the first changed page: the kernel sends the write at `msync`, `fsync`
+or on its own later, and an `ENOSPC` of the fetch shows up as an error
+of `msync` or `fsync` or of the mapping, not of the open.
 
 A fetch, an upload, an eviction and a delete of the same blob never run at
 the same time. A delete cancels an upload or fetch in progress, which then
@@ -320,7 +341,7 @@ from one counter per blob and never repeat, so a chunk that a truncation
 removed and a growth created again during the upload does not match. A delete cancels
 the upload at its next 1 MiB piece. A tiered blob that has chunks in L2
 already uploads only its dirty chunks the same way (after `upload_delay`,
-without open writers). A blob with no chunk in L2 and no `upload_early`
+without writers). A blob with no chunk in L2 and no `upload_early`
 inode is uploaded whole, as before. It is marked clean only if the
 blob's generation counter did not move since the copy started, no write is
 in progress and no change of the bits is unsaved: a write whose record
@@ -386,10 +407,13 @@ An eviction thread checks the free space of the L1 filesystem every
 `evict_interval`. When free space drops below `min_free`, it evicts the L1
 copies of clean tiered blobs, least recently used first, until `target_free`
 is free again. "Used" means opened or read. Writes and closes do not count.
-A blob is never evicted while it has an open writer, while it is dirty, or
-while any inode that uses it is pinned.
+A blob is never evicted while it has a writer (a handle opened for
+writing counts from its first operation that needs write access, see
+"Opening a file for writing"), while it is dirty, or while any inode
+that uses it is pinned.
 
-Open read handles do not keep a blob in L1. The evictor marks the blob as
+Open read handles, and handles opened for writing that are no writer
+yet, do not keep a blob in L1. The evictor marks the blob as
 not in L1, bumps an eviction counter of the blob, checks once more that no
 writer appeared and nothing was written (and undoes the eviction if one
 did), and deletes the L1 copy. The undo marks in L1 the chunks that were
@@ -402,9 +426,9 @@ or from a new L1 copy if the blob was fetched back meanwhile. Idle handles
 drop the file at once, so the space comes back without waiting for them.
 A clean blob without a writer has the same bytes in both layers, and a read
 still in flight on the deleted file reads the old file, which stays intact
-until it is closed. The exception is a writer that opens the file inside the
-eviction window and writes to the L1 copy before the evictor marks it out of
-L1: the evictor then undoes the eviction, but until it does, L2 holds older
+until it is closed. The exception is a writer that registers inside the
+eviction window (with its first write) and writes to the L1 copy before the
+evictor marks it out of L1: the evictor then undoes the eviction, but until it does, L2 holds older
 bytes. So while the evictor holds the blob, a reader that finds it out of L1
 waits for the evictor to finish instead of reading L2, and then reads from
 whichever layer has the blob. A handle that stays on L2 while the file is
@@ -706,7 +730,13 @@ The waits, with what the waiting thread holds:
   writer waits like a reader's open, since it opens the blob the same way.
   A write runs `ready(true)` (`ready_to_write`) before its space wait and
   again at the start of each attempt, before the resize hold, so a
-  truncation brings its blob into L1 without holding its hold. Only if
+  truncation brings its blob into L1 without holding its hold. The first
+  run holds nothing. The run at the start of each attempt holds the
+  write's space grant (1), which is not a lock: a fetch there (the
+  state was repointed since the first run) waits for the claim and for
+  the space check of `ensure_l1` while other writes count that grant as
+  taken. The registration as a writer before the first run takes the
+  state lock and then `counts`, both for a moment. Only if
   `share` or `refresh_ino` repoints the state between that and the state
   lock does the truncating thread do it while it holds its resize hold;
   it then waits for the claim (`fill_l1`, or `start_for_write` for a

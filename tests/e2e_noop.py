@@ -266,6 +266,19 @@ def op_fallocate_punch(p):
     return p, 0
 
 
+# Descriptors that operations keep open until `run` has checked the files.
+HELD = []
+
+
+def op_rw_held(p):
+    # Some applications keep their files open read-write without writing.
+    # The descriptor stays open through the worker passes.
+    fd = os.open(p, os.O_RDWR)
+    b = os.pread(fd, 4096, 100_000)
+    HELD.append(fd)
+    return p, len(b)
+
+
 def op_many_open_close(p):
     for i in range(100):
         os.close(os.open(p, (os.O_RDONLY, os.O_RDWR, os.O_WRONLY)[i % 3]))
@@ -339,6 +352,9 @@ OPS = [
     ("fallocate_keep_size", op_fallocate_keep_size, set(), {}, None),
     ("fallocate_punch", op_fallocate_punch, set(), {}, None),
     ("many_open_close", op_many_open_close, set(), {}, None),
+    # A descriptor opened read-write is no writer until it writes: it holds
+    # nothing back while it stays open.
+    ("rw_held", op_rw_held, set(), {}, None),
     # Real writes, for the record.
     ("write_same", op_write_same, REAL, {}, None),
     ("append_truncate_back", op_append_truncate_back, REAL, {}, None),
@@ -572,6 +588,9 @@ def cmd_run(db, url, states, l2_root):
                 failures.append((state, name))
             else:
                 rows.append((state, name, "ok" + (" (" + ", ".join(notes) + ")" if notes else "")))
+    for fd in HELD:
+        os.close(fd)
+    HELD.clear()
     for state, name, result in rows:
         print(f"  {state:3} {name:22} {result}")
     if failures:
