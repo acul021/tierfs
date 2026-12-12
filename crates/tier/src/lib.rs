@@ -299,6 +299,11 @@
 //! same size and space checks (the space of the missing chunks); an
 //! admission queues a fill of the missing chunks (`fill_l1`) for a fetch
 //! worker instead of a whole fetch, which would replace dirty chunks.
+//! The L2 file of a state that reads the blob from L2 is an `L2File`: each
+//! read holds the cell's `rewrite` lock shared, as a `MixedFile` does for
+//! its reads from L2. When `fetch_gen` moves, such a state moves to the L1
+//! file, through a `MixedFile` also if the blob is only partly in L1
+//! (`switch_to_partial_l1`): its dirty chunks are newer than L2.
 //!
 //! Uploads of single chunks (`upload_chunks`). Files under an
 //! `upload_early` rule are uploaded chunk by chunk, each chunk once it was
@@ -2299,16 +2304,19 @@ impl Tier {
         if !bs.in_l1 && self.non_fetch_claim_held(st.id) {
             return Ok(false);
         }
+        if !bs.in_l1 && self.switch_to_partial_l1(st, watch.clone())? {
+            st.l2_seen_gen = gen;
+            return Ok(true);
+        }
         if !bs.in_l1 && st.l2_last_write != Some(bs.last_write) {
             // Written in L1 since this state opened its L2 file (the blob
             // was fetched back, which bumped `fetch_gen`), uploaded and
             // evicted again: the upload replaced the L2 object, and the
             // open file may still be the old one. Open the current one.
-            let l2 = self.l2.as_ref().ok_or(Error::NotFound)?;
-            match l2.open(st.id, false) {
+            match self.open_l2_for_handle(st.id) {
                 Ok(f) => {
                     debug!("tier: handle of {} reopened its L2 copy", st.id);
-                    st.file = Some(Arc::from(f));
+                    st.file = Some(f);
                     st.l2_last_write = Some(bs.last_write);
                 }
                 Err(e) => {
@@ -2338,6 +2346,37 @@ impl Tier {
             Err(e) => warn!("tier: cannot open L1 copy of {}: {e}", st.id),
         }
         Ok(true)
+    }
+
+    /// Moves a state that reads L2 to the blob's L1 file if the blob came
+    /// back into L1 and then lost some chunks to the second eviction stage
+    /// (`in_l1` is false again): the L1 file may have dirty chunks that L2
+    /// lacks, so the state reads through a `MixedFile` like a fresh open
+    /// does. True if it switched.
+    fn switch_to_partial_l1(&self, st: &mut FileState, watch: EvictWatch) -> Result<bool> {
+        let cell = match self.partial_cell(st.id) {
+            Ok(Some(c)) => c,
+            Ok(None) => return Ok(false),
+            Err(e) => {
+                warn!("tier: chunk state of {}: {e}", st.id);
+                return Ok(false);
+            }
+        };
+        match self.l1.open(st.id, false) {
+            Ok(f) => {
+                let wrapped = self.wrap_l1(st.id, Arc::from(f))?;
+                debug_assert!(Arc::ptr_eq(&wrapped.1, &cell));
+                debug!("tier: handle of {} switched to its partial L1 copy", st.id);
+                st.set_l1_file(wrapped, false, watch);
+                Ok(true)
+            }
+            // Evicted whole meanwhile: stay on L2.
+            Err(Error::NotFound) => Ok(false),
+            Err(e) => {
+                warn!("tier: cannot open L1 copy of {}: {e}", st.id);
+                Ok(false)
+            }
+        }
     }
 
     /// Copy on write of the blob `old` of `ino`, seen by `handle` at
@@ -4104,8 +4143,7 @@ impl Handle {
                     Err(e) => return Err(e),
                 }
             } else {
-                let l2 = tier.l2.as_ref().ok_or(Error::NotFound)?;
-                st.file = Some(Arc::from(l2.open(id, false)?));
+                st.file = Some(tier.open_l2_for_handle(id)?);
                 st.layer = Layer::L2;
                 st.writable = false;
                 st.evict_watch = None;

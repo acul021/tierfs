@@ -1828,3 +1828,63 @@ fn a_chunk_upload_does_not_trust_a_hole_report_over_data() {
     assert!(!e.meta.map(E).is_dirty());
     assert_eq!(e.l2.get(E).as_deref(), Some(&data[..]));
 }
+
+/// A tiered early file with `data`, uploaded and evicted whole, and a
+/// reader opened by blob id (a state of its own) that reads it from L2
+/// (reads are never admitted).
+fn evicted_with_l2_reader(data: &[u8]) -> (Env, Handle) {
+    let mut c = cfg();
+    c.admit_bytes = 1 << 40;
+    let e = env_with(c, true, 1 << 40);
+    punched_tiered_file(&e, data);
+    assert_eq!(e.tier.evict_to(u64::MAX, u64::MAX, 0).unwrap(), 1);
+    let r = e.tier.open(E, false).expect("open");
+    assert_eq!(read_range(&r, 0, 10), data[..10]);
+    assert_eq!(lock(&r.state.st).layer, Layer::L2);
+    (e, r)
+}
+
+#[test]
+fn a_reader_on_l2_switches_to_the_l1_file_of_a_partly_punched_blob() {
+    let data = pattern(3 * CU + 1000, 13);
+    let (e, r) = evicted_with_l2_reader(&data);
+    // A writer brings the blob back and writes; the chunks are uploaded
+    // and punched, and a second write makes chunk 0 dirty in L1 only.
+    let w = e.tier.open_ino(EINO, true).expect("open writer");
+    w.write_at(b"NEW", 5).expect("write");
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).expect("punch"), 3);
+    w.write_at(b"XYZ", 5).expect("write");
+    assert!(!e.meta.state(E).in_l1);
+    assert_eq!(read_range(&r, 5, 3), b"XYZ".to_vec());
+}
+
+#[test]
+fn an_in_place_chunk_upload_waits_for_a_read_of_the_l2_file() {
+    let data = pattern(3 * CU + 1000, 14);
+    let (e, r) = evicted_with_l2_reader(&data);
+    let r = Arc::new(r);
+    let (started, resume) = e.l2.arm_gate(E);
+    let r2 = Arc::clone(&r);
+    let reader = std::thread::spawn(move || {
+        let mut buf = vec![0u8; 10];
+        r2.read_at(&mut buf, 0).map(|n| buf[..n].to_vec())
+    });
+    started.recv().unwrap();
+    // The blob comes back into L1, chunk 0 is written and uploaded in
+    // place while the read is inside the L2 file.
+    let w = e.tier.open_ino(EINO, true).expect("open writer");
+    w.write_at(b"NEW", 0).expect("write");
+    let tier = Arc::clone(&e.tier);
+    let up = std::thread::spawn(move || tier.upload_pass());
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !up.is_finished(),
+        "the upload rewrote the chunk during the read"
+    );
+    resume.send(()).unwrap();
+    assert_eq!(reader.join().unwrap().expect("read"), data[..10].to_vec());
+    up.join().unwrap().expect("upload");
+    assert!(!e.meta.map(E).dirty.get(0));
+    assert_eq!(&e.l2.get(E).expect("l2")[..3], b"NEW");
+}

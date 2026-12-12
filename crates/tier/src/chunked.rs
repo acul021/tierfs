@@ -89,7 +89,8 @@ pub(crate) struct ChunkCell {
     /// exclusively, so a punch never lands between a read's choice of L1
     /// and its read.
     pub(crate) punch: RwLock<()>,
-    /// Reads that take chunks from L2 hold it shared; a chunk upload that
+    /// Reads that take chunks from L2 (a `MixedFile`, or the `L2File` of a
+    /// handle that reads the blob from L2) hold it shared; a chunk upload that
     /// rewrites a chunk already in L2 in place, or changes the length of
     /// the L2 blob, holds it exclusively while it writes, so no read sees a
     /// mix of the old and the new bytes. Reads of L1 alone and uploads of
@@ -284,6 +285,42 @@ impl BlobFile for MixedFile {
     }
     fn has_data(&self, offset: u64, len: u64) -> Result<bool> {
         self.l1.has_data(offset, len)
+    }
+}
+
+/// The L2 file of a blob that a handle reads directly (the blob was not in
+/// L1 when the handle opened it). Each read holds the cell's `rewrite` lock
+/// shared, like the reads of a `MixedFile` from L2: a chunk upload that
+/// rewrites a chunk of this L2 blob in place (after the blob came back into
+/// L1 and was written) then waits for the read, which sees the old bytes
+/// or the new ones, never a mix.
+pub(crate) struct L2File {
+    pub(crate) cell: Arc<ChunkCell>,
+    pub(crate) file: Arc<dyn BlobFile>,
+}
+
+impl BlobFile for L2File {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
+        let _rewrite = self.cell.rewrite.read().unwrap_or_else(|e| e.into_inner());
+        self.file.read_at(buf, offset)
+    }
+    fn write_at(&self, buf: &[u8], offset: u64) -> Result<()> {
+        self.file.write_at(buf, offset)
+    }
+    fn set_len(&self, len: u64) -> Result<()> {
+        self.file.set_len(len)
+    }
+    fn len(&self) -> Result<u64> {
+        self.file.len()
+    }
+    fn sync(&self) -> Result<()> {
+        self.file.sync()
+    }
+    fn punch_hole(&self, offset: u64, len: u64) -> Result<()> {
+        self.file.punch_hole(offset, len)
+    }
+    fn has_data(&self, offset: u64, len: u64) -> Result<bool> {
+        self.file.has_data(offset, len)
     }
 }
 
@@ -613,6 +650,15 @@ impl Tier {
             l2: Mutex::new(None),
         };
         Ok((Arc::new(mixed), cell))
+    }
+
+    /// The L2 file of blob `id` for a handle that reads it directly
+    /// (`L2File`).
+    pub(crate) fn open_l2_for_handle(&self, id: BlobId) -> Result<Arc<dyn BlobFile>> {
+        let l2 = self.l2.as_ref().ok_or(Error::NotFound)?;
+        let cell = self.chunk_cell(id)?;
+        let file: Arc<dyn BlobFile> = Arc::from(l2.open(id, false)?);
+        Ok(Arc::new(L2File { cell, file }))
     }
 
     /// The cell of `id` if some but not all of its chunks are in L1 (after

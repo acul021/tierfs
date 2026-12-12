@@ -282,7 +282,10 @@ L1 come from the L1 file, the others from L2. While a read takes chunks
 from L2, no chunk upload of the same blob rewrites a chunk that L2 already
 holds or changes the L2 length (the upload waits for the read), so the read
 sees either the old or the new bytes of a chunk that a writer brought back
-and changed meanwhile, never a mix. Data read from L2 this way
+and changed meanwhile, never a mix. A handle that reads the file from L2
+(it was not in L1 when the handle opened it) holds the same lock for each
+read, and moves to the L1 file once the file is back in L1, also when the
+second eviction stage has punched some of its chunks again by then. Data read from L2 this way
 does not land in L1, but the reads count toward the admission of the file
 like reads of a file that is not in L1 at all (see "Reads, uploads and
 fetches"). An admitted file is not fetched whole: a fetch worker copies
