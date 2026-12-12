@@ -165,7 +165,9 @@ chunks without a schema change) and three bitmaps:
 - `l2`: L2 holds a synced copy of the chunk, current unless `dirty`.
 - `dirty`: L1 is newer than L2, or L2 has no copy yet.
 
-A blob of length 0 has one empty chunk. The blob-level flags follow from
+A blob of length 0 has one empty chunk. The bitmaps grow with the file,
+so a file may be at most 16 TiB (`MAX_FILE_SIZE`, 4 Mi chunks); a write or
+truncation beyond that fails with `EFBIG`. The blob-level flags follow from
 the bits: `in_l1` means every chunk is in L1, `in_l2` every chunk has a
 copy in L2, and `dirty` some chunk is dirty. Whole-blob operations (a
 fetch, an eviction, the upload of a blob that has no chunk in L2 yet) set

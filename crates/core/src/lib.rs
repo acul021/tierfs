@@ -26,7 +26,7 @@ use std::time::SystemTime;
 
 mod chunks;
 mod space;
-pub use chunks::{Bits, ChunkMap, Geometry, CHUNK_SIZE};
+pub use chunks::{Bits, ChunkMap, Geometry, CHUNK_SIZE, MAX_FILE_SIZE};
 pub use space::{fs_space, FsSpace, LayerRole, LayerSpace};
 
 // ---------------------------------------------------------------------------
@@ -48,6 +48,8 @@ pub enum Error {
     Corrupt(String),
     /// Not enough space in a layer.
     NoSpace,
+    /// A file would grow beyond [`MAX_FILE_SIZE`].
+    FileTooBig,
     Io(std::io::Error),
     Other(String),
 }
@@ -65,6 +67,7 @@ impl Error {
             Error::Invalid(_) => libc::EINVAL,
             Error::Corrupt(_) => libc::EIO,
             Error::NoSpace => libc::ENOSPC,
+            Error::FileTooBig => libc::EFBIG,
             Error::Io(e) => e.raw_os_error().unwrap_or(libc::EIO),
             Error::Other(_) => libc::EIO,
         }
@@ -83,6 +86,7 @@ impl fmt::Display for Error {
             Error::Invalid(m) => write!(f, "invalid argument: {m}"),
             Error::Corrupt(m) => write!(f, "corrupt data: {m}"),
             Error::NoSpace => write!(f, "no space left"),
+            Error::FileTooBig => write!(f, "file too large"),
             Error::Io(e) => write!(f, "io: {e}"),
             Error::Other(m) => write!(f, "{m}"),
         }

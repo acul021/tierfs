@@ -347,7 +347,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use log::{debug, error, info, warn};
 use tierfs_core::{
     BlobFile, BlobId, BlobState, BlobStore, Error, Ino, Layer, LayerRole, LayerSpace, LayerUpdate,
-    MetaStore, Released, Result, Space,
+    MetaStore, Released, Result, Space, MAX_FILE_SIZE,
 };
 use tierfs_metrics::{Admission, Metrics, RuleLabel};
 
@@ -1563,7 +1563,12 @@ impl Tier {
     /// eviction pass (to `target_free`) and checks again, failing with
     /// `Error::NoSpace` if it still does not fit (a candidate can turn
     /// unevictable meanwhile, e.g. by being opened).
+    ///
+    /// `Error::FileTooBig` if `bytes` exceeds `MAX_FILE_SIZE`.
     pub fn reserve(&self, id: BlobId, bytes: u64) -> Result<u64> {
+        if bytes > MAX_FILE_SIZE {
+            return Err(Error::FileTooBig);
+        }
         let _serial = self.lock_reserving();
         let old = self.reservation_of(id)?;
         if bytes <= old {
@@ -3934,9 +3939,10 @@ impl Handle {
                 Err(Error::Invalid("handle not opened for writing".into()))
             };
         }
-        let end = off
-            .checked_add(buf.len() as u64)
-            .ok_or_else(|| Error::Invalid("write offset overflow".into()))?;
+        let end = off.checked_add(buf.len() as u64).ok_or(Error::FileTooBig)?;
+        if end > MAX_FILE_SIZE {
+            return Err(Error::FileTooBig);
+        }
         self.modify(off, end, None, |f| {
             f.write_at(buf, off)?;
             // The file length, not a cached size: other states (a handle
@@ -3946,8 +3952,12 @@ impl Handle {
     }
 
     /// Truncates or extends the file to `len`. A reservation of the blob
-    /// beyond `len` is cut down to `len`.
+    /// beyond `len` is cut down to `len`. `Error::FileTooBig` beyond
+    /// `MAX_FILE_SIZE`.
     pub fn set_len(&self, len: u64) -> Result<()> {
+        if len > MAX_FILE_SIZE {
+            return Err(Error::FileTooBig);
+        }
         self.modify(len, len, Some(len), |f| {
             f.set_len(len)?;
             Ok(len)

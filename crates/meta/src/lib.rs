@@ -53,7 +53,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior};
 use tierfs_core::{
     Attr, Bits, BlobId, BlobState, ChunkMap, DirEntry, Error, FileKind, Geometry, Ino, LayerUpdate,
-    MetaStore, NewNode, Policy, PolicyResolver, Released, Result, SetAttr, ROOT_INO,
+    MetaStore, NewNode, Policy, PolicyResolver, Released, Result, SetAttr, MAX_FILE_SIZE, ROOT_INO,
 };
 
 #[cfg(test)]
@@ -485,6 +485,9 @@ fn blob_exists(c: &Connection, id: BlobId) -> R<bool> {
 
 /// Inserts a new blob: every chunk in L1 and dirty, nothing in L2.
 fn insert_blob(c: &Connection, id: BlobId, size: u64, now: i64) -> R<()> {
+    if size > MAX_FILE_SIZE {
+        return fail(Error::FileTooBig);
+    }
     c.prepare_cached(
         "INSERT INTO blobs (id, size, in_l1, in_l2, dirty, last_access, last_write)
          VALUES (?1, ?2, 1, 0, 1, ?3, ?3)",
@@ -527,6 +530,11 @@ fn load_map(c: &Connection, id: BlobId) -> R<ChunkMap> {
         )));
     }
     let size = i64_u64(size);
+    if size > MAX_FILE_SIZE {
+        return fail(Error::Corrupt(format!(
+            "blob {id} is larger than the largest file size ({size} bytes)"
+        )));
+    }
     let n = geometry.count(size);
     Ok(ChunkMap {
         geometry,
@@ -567,6 +575,9 @@ fn store_map(c: &Connection, id: BlobId, map: &ChunkMap) -> R<usize> {
 /// Sets the size of a blob as a write or truncation does: resizes the
 /// chunk bits, and with `dirty_all` marks every chunk in L1 dirty.
 fn resize_blob(c: &Connection, id: BlobId, size: u64, dirty_all: bool) -> R<()> {
+    if size > MAX_FILE_SIZE {
+        return fail(Error::FileTooBig);
+    }
     let mut map = load_map(c, id)?;
     map.resize(size);
     if dirty_all {
@@ -1495,7 +1506,15 @@ impl MetaStore for SqliteMeta {
     }
 
     fn write_chunks(&self, id: BlobId, map: &ChunkMap, write: Option<SystemTime>) -> Result<()> {
-        if !map.geometry.is_valid() || map.l1.len() != map.count() {
+        if map.size > MAX_FILE_SIZE {
+            return Err(Error::FileTooBig);
+        }
+        let n = map.count();
+        if !map.geometry.is_valid()
+            || map.l1.len() != n
+            || map.l2.len() != n
+            || map.dirty.len() != n
+        {
             return Err(Error::Invalid(format!(
                 "chunk map of blob {id} does not match its size"
             )));

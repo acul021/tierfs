@@ -30,6 +30,14 @@ use crate::LayerUpdate;
 /// encrypted store, so a chunk never splits an encrypted chunk.
 pub const CHUNK_SIZE: u64 = 4 << 20;
 
+/// Largest file size tierfs accepts: 16 TiB. A write or truncation beyond
+/// it fails with `EFBIG` ([`crate::Error::FileTooBig`]). The chunk bits
+/// grow with the size (3 bits per chunk in the metadata, and about 50 bytes
+/// per chunk in the memory of the tier engine while the file is in use), so
+/// without a limit a `truncate` to an exabyte would exhaust the memory.
+/// At this limit a blob has 4 Mi chunks.
+pub const MAX_FILE_SIZE: u64 = 1 << 44;
+
 /// How a blob is split into chunks. Stored per blob, so that a later
 /// version can give blobs different geometries without a schema change.
 ///

@@ -598,3 +598,28 @@ fn a_dirty_chunk_without_its_l1_bit_stays_on_l1() {
     assert_eq!(&e.l1.get(E).expect("l1")[..8], &want[..8]);
     assert_eq!(read_range(&w, 0, 8), want[..8]);
 }
+
+#[test]
+fn writes_and_truncations_beyond_the_largest_file_size_fail_with_efbig() {
+    let e = env();
+    let w = early_file(&e, b"abc");
+    let before = e.meta.map(E);
+    for r in [
+        w.set_len(4 << 60),
+        w.set_len(MAX_FILE_SIZE + 1),
+        w.write_at(b"x", MAX_FILE_SIZE),
+        w.write_at(b"x", u64::MAX),
+    ] {
+        let err = r.expect_err("must fail");
+        assert!(matches!(err, Error::FileTooBig), "{err:?}");
+        assert_eq!(err.errno(), libc::EFBIG);
+    }
+    assert!(matches!(
+        e.tier.reserve(E, MAX_FILE_SIZE + 1),
+        Err(Error::FileTooBig)
+    ));
+    // Nothing changed, and the file still works.
+    assert_eq!(e.meta.map(E), before);
+    w.write_at(b"d", 3).expect("write");
+    assert_eq!(read_range(&w, 0, 10), b"abcd");
+}

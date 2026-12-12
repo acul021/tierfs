@@ -1237,3 +1237,46 @@ fn touch_write_sets_only_the_times() {
         Err(Error::NotFound)
     ));
 }
+
+#[test]
+fn sizes_beyond_the_largest_file_size_are_refused() {
+    let m = meta();
+    let f = mkfile(&m, ROOT_INO, "f", Policy::Tiered);
+    let id = m.blob_of(f).unwrap();
+    let huge = SetAttr {
+        size: Some(MAX_FILE_SIZE + 1),
+        ..Default::default()
+    };
+    assert!(matches!(m.setattr(f, &huge), Err(Error::FileTooBig)));
+    assert!(matches!(
+        m.record_write(id, u64::MAX / 2, t(1)),
+        Err(Error::FileTooBig)
+    ));
+    assert_eq!(m.blob(id).unwrap().size, 0);
+    // The largest size itself is fine.
+    m.record_write(id, MAX_FILE_SIZE, t(2)).unwrap();
+    assert_eq!(m.chunks(id).unwrap().count(), MAX_FILE_SIZE / MB4);
+}
+
+#[test]
+fn write_chunks_checks_the_length_of_every_bitmap() {
+    let m = meta();
+    let f = mkfile(&m, ROOT_INO, "f", Policy::Tiered);
+    let id = m.blob_of(f).unwrap();
+    m.record_write(id, 2 * MB4, t(1)).unwrap();
+    let good = m.chunks(id).unwrap();
+    for which in 0..3 {
+        let mut bad = good.clone();
+        let b = match which {
+            0 => &mut bad.l1,
+            1 => &mut bad.l2,
+            _ => &mut bad.dirty,
+        };
+        b.resize(1, false);
+        assert!(
+            matches!(m.write_chunks(id, &bad, None), Err(Error::Invalid(_))),
+            "bitmap {which}"
+        );
+    }
+    assert_eq!(m.chunks(id).unwrap(), good);
+}
