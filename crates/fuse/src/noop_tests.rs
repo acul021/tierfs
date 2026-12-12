@@ -151,9 +151,8 @@ fn setup(state: State) -> Fx {
         admit_bytes: u64::MAX,
         max_fetch_fraction: 1.0,
         chunk_quiet: Duration::ZERO,
-        // Chunks with holes are uploaded early at once, as before
-        // `chunk_hole_wait` (the tier tests cover it).
-        chunk_hole_wait: Duration::ZERO,
+        sync_max_bytes: 1 << 30,
+        sync_max_age: Duration::from_secs(600),
         write_wait_timeout: Duration::from_secs(5),
     };
     let metrics = Arc::new(Metrics::new());

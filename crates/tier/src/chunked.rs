@@ -1,8 +1,9 @@
 //! The chunk state of blobs in memory, and the parts of the engine that
 //! work on single chunks: the write path's marking and refilling, reads
-//! that span L1 and L2, the uploads of single chunks, and the second
-//! eviction stage that punches uploaded chunks out of L1. See the crate
-//! docs ("Chunks") for the model and the lock order.
+//! that span L1 and L2, the uploads of the slots of single chunks, the
+//! sync points, and the second eviction stage that punches uploaded chunks
+//! out of L1. See the crate docs ("Chunks") for the model and the lock
+//! order.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,15 +12,13 @@ use std::thread::ThreadId;
 use std::time::{Duration, Instant, SystemTime};
 
 use log::{debug, error, info, warn};
-use sha2::{Digest, Sha256};
 use tierfs_core::{
-    BlobFile, BlobId, BlobStore, ChunkHash, ChunkMap, Error, Geometry, LayerUpdate, Result,
-    CHUNK_ALIGN,
+    slot_count, Bits, BlobFile, BlobId, BlobStore, ChunkMap, Error, LayerUpdate, Result,
+    CHUNK_ALIGN, SLOT_SIZE,
 };
 
-use crate::{lock, read_full, Claim, Tier, COPY_BUF};
-use tierfs_metrics::HoleForce;
-use tierfs_metrics::Refill;
+use crate::{lock, Claim, Tier, COPY_BUF};
+use tierfs_metrics::{Metrics, Refill, SyncReason};
 
 /// Most chunk cells kept without a user before the table is pruned.
 const CELL_PRUNE_AT: usize = 1024;
@@ -44,12 +43,19 @@ pub(crate) struct ChunkMem {
     /// Upload sequence number, for the order of the second eviction stage
     /// (oldest upload first). 0: uploaded before the cell was loaded.
     pub(crate) uploaded: u64,
-    /// An early upload skipped the chunk because it had holes in L1, and
-    /// the chunk was dirty ever since. Counts the chunk in
-    /// `chunks_deferred_holes_total` once per such episode. Cleared on
-    /// every change to clean (`upload_chunk`, `Tier::change_cell_if`);
-    /// a new cell starts without it.
-    pub(crate) hole_deferred: bool,
+}
+
+/// What a cell knows about the uploads since its last sync point.
+pub(crate) struct Unsynced {
+    /// The L2 file the uploads wrote into. The sync point syncs it. Kept
+    /// while slots wait for a sync: no whole-blob upload replaces an L2
+    /// blob that chunk uploads write into (`ChunkState::l2_blob`), and a
+    /// delete drops the cell.
+    pub(crate) l2: Option<Arc<dyn BlobFile>>,
+    /// Bytes written since the last sync point.
+    pub(crate) bytes: u64,
+    /// The first upload since the last sync point.
+    pub(crate) since: Option<Instant>,
 }
 
 pub(crate) struct ChunkState {
@@ -82,17 +88,96 @@ pub(crate) struct ChunkState {
     /// inode state) do not wait for its hold: they run before its length
     /// change, never under it.
     pub(crate) resize_owner: Option<ThreadId>,
+    /// One bit per slot: the slots of dirty chunks that an upload still
+    /// has to take (written since their last upload). Every slot of a
+    /// chunk that was dirty or unchecked when the cell was loaded, or that
+    /// a whole-blob change made dirty: nothing says which of its slots
+    /// differ from L2. A write marks the slots it touched when it ends;
+    /// an upload clears them when it takes them, before it reads L1. The
+    /// bits of clean chunks are clear, except for unchecked chunks.
+    pub(crate) dirty_slots: Bits,
+    /// One bit per slot: uploaded since the last sync point that made its
+    /// chunk clean (written to L2, or found to be zeros), with the `data`
+    /// bit it gets then in `pend`.
+    pub(crate) touched: Bits,
+    pub(crate) pend: Bits,
+    /// The last write of each slot of a chunk written since the cell was
+    /// loaded, in milliseconds since `ChunkCell::epoch` (`ChunkCell::ms`;
+    /// 0: not written since the load). Only for chunks that are dirty.
+    pub(crate) slot_ms: HashMap<u64, Box<[u32]>>,
+    /// Uploads since the last sync point.
+    pub(crate) unsynced: Unsynced,
+    /// The length the engine last gave the L2 blob (`None`: unknown). A
+    /// sync point sets it to the blob's length first if it differs.
+    pub(crate) l2_len: Option<u64>,
+    /// Bytes `start..end` that a shrink took off the blob while L2 may
+    /// still hold data there (the L2 blob was not cut to the shorter length
+    /// yet). Slots of zeros there after a regrowth are punched in L2 when
+    /// they are uploaded, so L2 does not keep the old bytes. Cut down when
+    /// the L2 blob gets a shorter length.
+    pub(crate) stale: Option<(u64, u64)>,
 }
 
 impl ChunkState {
-    /// Fits `mem` to the chunks of `map`. New chunks get a fresh
-    /// generation.
+    /// Fits `mem` and the slot bits to the chunks of `map`. New chunks get
+    /// a fresh generation, new slots are dirty (an upload takes them,
+    /// which for holes writes nothing), and the times of chunks that are
+    /// gone go.
     fn fit_mem(&mut self) {
         let n = self.map.count() as usize;
         let old = self.mem.len();
         self.mem.resize(n, ChunkMem::default());
         for i in old..n {
             self.bump_gen(i as u64);
+        }
+        let slots = slot_count(self.map.size);
+        self.dirty_slots.resize(slots, true);
+        self.touched.resize(slots, false);
+        self.pend.resize(slots, false);
+        self.slot_ms.retain(|&k, _| k < n as u64);
+    }
+
+    /// Chunk `k` may become clean at a sync point: it is dirty and in L1,
+    /// no write is in progress, no slot of it waits for an upload, and an
+    /// unchecked chunk had every slot uploaded.
+    pub(crate) fn cleanable(&self, k: u64) -> bool {
+        let (a, b) = self.map.chunk_slots(k);
+        k < self.map.count()
+            && self.map.dirty.get(k)
+            && self.map.l1.get(k)
+            && self.mem[k as usize].writing == 0
+            && !self.dirty_slots.any_in(a, b)
+            && (!self.map.unchecked.get(k) || self.touched.all_in(a, b))
+    }
+
+    /// Every dirty chunk may become clean: nothing waits for an upload.
+    fn complete(&self) -> bool {
+        (0..self.map.count()).all(|k| !self.map.dirty.get(k) || self.cleanable(k))
+    }
+
+    /// Marks every slot of chunk `k` dirty (nothing says which of them
+    /// differ from L2).
+    fn dirty_all_slots(&mut self, k: u64) {
+        let (a, b) = self.map.chunk_slots(k);
+        self.dirty_slots.set_range(a, b, true);
+    }
+
+    /// Marks the slots of the bytes `start..end` dirty, written at `ms`.
+    fn mark_written(&mut self, start: u64, end: u64, ms: u32) {
+        let slots = slot_count(self.map.size);
+        let end_slot = end.div_ceil(SLOT_SIZE).min(slots);
+        let g = self.map.geometry;
+        for s in start / SLOT_SIZE..end_slot {
+            self.dirty_slots.set(s, true);
+            let k = g.index(s * SLOT_SIZE);
+            let (a, b) = g.slots(k);
+            let t = self
+                .slot_ms
+                .entry(k)
+                .or_insert_with(|| vec![0; (b - a) as usize].into_boxed_slice());
+            if let Some(x) = t.get_mut((s - a) as usize) {
+                *x = ms;
+            }
         }
     }
 
@@ -150,11 +235,31 @@ pub(crate) struct ChunkCell {
     /// uploaded, eviction skips the blob, and the cell is not pruned.
     /// Memory is never more dirty than the metadata without this flag.
     pub(crate) unsaved: AtomicBool,
+    /// Slots were uploaded and wait for a sync point (`ChunkState::touched`
+    /// has bits). Changed under `st`; read without it by the pruning of
+    /// the cell table, which keeps such a cell, and by the passes that
+    /// look for cells to sync.
+    pub(crate) pending: AtomicBool,
+    /// An early upload (`upload_chunks` with `early`) ran for the blob:
+    /// its chunks count in `chunks_uploaded_early_total` when they become
+    /// clean.
+    pub(crate) early: AtomicBool,
+    /// The time the per-slot write times count from (`ChunkCell::ms`).
+    pub(crate) epoch: Instant,
 }
 
 impl ChunkCell {
     pub(crate) fn lock(&self) -> MutexGuard<'_, ChunkState> {
         lock(&self.st)
+    }
+
+    /// `t` in milliseconds since `epoch`, wrapping after about 49 days,
+    /// never 0 (which means "not written since the load"). A wrapped time
+    /// makes an old write look new: its slot waits for `chunk_quiet` once
+    /// more, which is harmless.
+    pub(crate) fn ms(&self, t: Instant) -> u32 {
+        let ms = t.saturating_duration_since(self.epoch).as_millis() as u32;
+        ms.max(1)
     }
 
     fn set_holes(&self, st: &ChunkState) {
@@ -324,12 +429,16 @@ impl MixedFile {
         for (s, e, from_l1) in runs {
             let a = (s - off) as usize;
             let b = (e - off) as usize;
-            let f = if from_l1 {
-                Arc::clone(&self.l1)
+            let n = if from_l1 {
+                self.l1.read_at(&mut buf[a..b], s)?
             } else {
-                self.l2_file()?
+                // Planned under the `rewrite` lock: no upload changes the
+                // slots of a chunk read from L2 (or their bits) meanwhile.
+                let plan = SlotPlan::new(&self.cell.lock().map, s, e - s);
+                let f = self.l2_file()?;
+                read_planned(&*f, &plan, &mut buf[a..b], s)
+                    .map_err(|e| e.into_error(self.tier.upgrade().as_deref(), self.cell.id))?
             };
-            let n = f.read_at(&mut buf[a..b], s)?;
             done = a + n;
             if !from_l1 {
                 from_l2 += n as u64;
@@ -391,14 +500,20 @@ impl BlobFile for MixedFile {
 /// L1 and was written) then waits for the read, which sees the old bytes
 /// or the new ones, never a mix.
 pub(crate) struct L2File {
+    pub(crate) tier: std::sync::Weak<Tier>,
     pub(crate) cell: Arc<ChunkCell>,
     pub(crate) file: Arc<dyn BlobFile>,
 }
 
 impl BlobFile for L2File {
+    /// Reads slot by slot as the chunk bits say (`SlotPlan`): zeros for a
+    /// slot without data, and an error for a slot with data that reads as
+    /// a hole.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
         let _rewrite = self.cell.rewrite.read();
-        self.file.read_at(buf, offset)
+        let plan = SlotPlan::new(&self.cell.lock().map, offset, buf.len() as u64);
+        read_planned(&*self.file, &plan, buf, offset)
+            .map_err(|e| e.into_error(self.tier.upgrade().as_deref(), self.cell.id))
     }
     fn write_at(&self, buf: &[u8], offset: u64) -> Result<()> {
         self.file.write_at(buf, offset)
@@ -430,6 +545,10 @@ pub(crate) struct WriteMark<'a> {
     tier: &'a Tier,
     cell: Arc<ChunkCell>,
     touched: Vec<u64>,
+    /// The bytes the write touches: their slots wait for an upload once
+    /// the data is in L1.
+    start: u64,
+    end: u64,
     done: bool,
     /// A length change keeps fills away until it is recorded. Declared
     /// last: dropped after everything else, never under the cell lock.
@@ -482,6 +601,20 @@ impl WriteMark<'_> {
                 m.last_write = Some(now);
             }
         }
+        // The slots it wrote wait for an upload, and so does the slot that
+        // holds the new end of a shrink inside a slot: its `data` bit
+        // describes bytes that are gone now.
+        let ms = self.cell.ms(now);
+        st.mark_written(self.start, self.end, ms);
+        if size < old_size {
+            if !size.is_multiple_of(SLOT_SIZE) {
+                st.mark_written(size - 1, size, ms);
+            }
+            st.stale = Some(match st.stale {
+                Some((a, b)) => (a.min(size), b.max(old_size)),
+                None => (size, old_size),
+            });
+        }
         self.cell.set_holes(&st);
         // Most writes land in chunks that are dirty already: then only the
         // times change, which is a much smaller update than the bitmaps.
@@ -525,6 +658,9 @@ impl Drop for WriteMark<'_> {
                 m.writing = m.writing.saturating_sub(1);
             }
         }
+        // The write may have reached L1 partly.
+        let ms = self.cell.ms(Instant::now());
+        st.mark_written(self.start, self.end, ms);
     }
 }
 
@@ -558,12 +694,26 @@ enum Filled {
     Yielded(usize),
 }
 
-/// What one chunk upload did.
-enum ChunkUpload {
-    /// The chunk is clean now.
-    Clean(u64),
-    /// Written during the upload, or not dirty any more: stays as it is.
-    Skipped,
+/// A step of a sync point, for the test hook (`Tier::sync_hook`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SyncStep {
+    /// Before the sync of the L2 blob.
+    L2,
+    /// Before the sync of the L1 file.
+    L1,
+    /// Before the durable commit.
+    Commit,
+}
+
+/// What the upload of the slots of one chunk wrote.
+#[derive(Default)]
+struct Written {
+    /// Per slot taken: it has data (else it is zeros).
+    data: Vec<bool>,
+    /// Bytes written to L2.
+    bytes: u64,
+    /// Slots written that L2 had data for already.
+    again: u64,
 }
 
 impl Tier {
@@ -597,6 +747,17 @@ impl Tier {
             if self.cells_gen.load(Ordering::SeqCst) != gen {
                 continue;
             }
+            // The slots of dirty and unchecked chunks all wait for an
+            // upload: nothing says which of them L2 lacks (a crash may have
+            // ended the process between their upload and a sync point).
+            let slots = slot_count(map.size);
+            let mut dirty_slots = Bits::new(slots, false);
+            for k in 0..map.count() {
+                if map.dirty.get(k) || map.unchecked.get(k) {
+                    let (a, b) = map.chunk_slots(k);
+                    dirty_slots.set_range(a, b, true);
+                }
+            }
             let st = ChunkState {
                 mem: vec![ChunkMem::default(); map.count() as usize],
                 next_gen: 0,
@@ -606,6 +767,17 @@ impl Tier {
                 resizing: false,
                 resize_waiting: 0,
                 resize_owner: None,
+                dirty_slots,
+                touched: Bits::new(slots, false),
+                pend: Bits::new(slots, false),
+                slot_ms: HashMap::new(),
+                unsynced: Unsynced {
+                    l2: None,
+                    bytes: 0,
+                    since: None,
+                },
+                l2_len: None,
+                stale: None,
             };
             let cell = Arc::new(ChunkCell {
                 id,
@@ -617,11 +789,20 @@ impl Tier {
                 loaded_last_write,
                 uploading: AtomicBool::new(false),
                 unsaved: AtomicBool::new(false),
+                pending: AtomicBool::new(false),
+                early: AtomicBool::new(false),
+                epoch: Instant::now(),
             });
             if table.len() >= CELL_PRUNE_AT {
-                // A cell with unsaved bits stays until they are written.
+                // A cell with unsaved bits stays until they are written,
+                // and one with uploads that wait for a sync point until
+                // that ran.
                 let before = table.len();
-                table.retain(|_, c| Arc::strong_count(c) > 1 || c.unsaved.load(Ordering::SeqCst));
+                table.retain(|_, c| {
+                    Arc::strong_count(c) > 1
+                        || c.unsaved.load(Ordering::SeqCst)
+                        || c.pending.load(Ordering::SeqCst)
+                });
                 if table.len() != before {
                     self.cells_gen.fetch_add(1, Ordering::SeqCst);
                 }
@@ -697,8 +878,11 @@ impl Tier {
 
     /// Forgets the cell of a deleted blob.
     pub(crate) fn drop_cell(&self, id: BlobId) {
-        if lock(&self.chunks).remove(&id).is_some() {
+        let cell = lock(&self.chunks).remove(&id);
+        if let Some(c) = cell {
             self.cells_gen.fetch_add(1, Ordering::SeqCst);
+            let bytes = std::mem::take(&mut c.lock().unsynced.bytes);
+            self.unsynced_sub(bytes);
         }
     }
 
@@ -728,6 +912,24 @@ impl Tier {
         check: impl FnOnce(&ChunkCell, &ChunkState) -> bool,
         change: impl FnOnce(&mut ChunkMap),
     ) -> Result<bool> {
+        self.change_cell_slots(id, check, change, false)
+    }
+
+    /// `change_cell_if`, and with `slots` the `data` bits of every chunk
+    /// are stored too, durably (`MetaStore::write_chunks_slots`): the flip
+    /// of a whole-blob upload to clean.
+    ///
+    /// A chunk that becomes dirty gets all its slots marked for upload
+    /// (nothing says which of them differ from L2); one that becomes clean
+    /// (a whole-blob upload) has none, and nothing that waits for a sync
+    /// point.
+    pub(crate) fn change_cell_slots(
+        &self,
+        id: BlobId,
+        check: impl FnOnce(&ChunkCell, &ChunkState) -> bool,
+        change: impl FnOnce(&mut ChunkMap),
+        slots: bool,
+    ) -> Result<bool> {
         let cell = self.chunk_cell(id)?;
         let mut st = cell.lock();
         if !check(&cell, &st) {
@@ -741,21 +943,35 @@ impl Tier {
                 map.dirty.set(i, true);
             }
         }
-        if let Err(e) = self.meta.write_chunks(id, &map, None) {
+        let r = if slots {
+            let all: Vec<u64> = (0..map.count()).collect();
+            self.meta.write_chunks_slots(id, &map, &all)
+        } else {
+            self.meta.write_chunks(id, &map, None)
+        };
+        if let Err(e) = r {
             cell.unsaved.store(true, Ordering::SeqCst);
             return Err(e);
         }
         cell.unsaved.store(false, Ordering::SeqCst);
         st.l2_blob |= map.l2.any();
-        st.map = map;
+        let old = std::mem::replace(&mut st.map, map);
         st.fit_mem();
-        // A chunk that is not dirty any more (a whole-blob upload made it
-        // clean, say) is no longer held back for its holes.
-        let ChunkState { map, mem, .. } = &mut *st;
-        for (i, m) in mem.iter_mut().enumerate() {
-            if m.hole_deferred && !map.dirty.get(i as u64) {
-                m.hole_deferred = false;
+        let n = st.map.count().min(old.count());
+        for k in 0..n {
+            match (old.dirty.get(k), st.map.dirty.get(k)) {
+                (false, true) => st.dirty_all_slots(k),
+                (true, false) => {
+                    let (a, b) = st.map.chunk_slots(k);
+                    st.dirty_slots.set_range(a, b, false);
+                    st.touched.set_range(a, b, false);
+                    st.slot_ms.remove(&k);
+                }
+                _ => {}
             }
+        }
+        if !st.touched.any() {
+            self.forget_unsynced(&cell, &mut st);
         }
         cell.set_holes(&st);
         Ok(true)
@@ -777,6 +993,33 @@ impl Tier {
     ) -> Result<bool> {
         self.layers_hook(id, update, crate::Phase::Before)?;
         let r = self.change_cell_if(id, check, |m| m.apply(update));
+        self.layers_hook(id, update, crate::Phase::After).ok();
+        r
+    }
+
+    /// `apply_layers_if` for the flip of a whole-blob upload to clean
+    /// (`update`): every chunk gets its `data` bits from `data` (one per
+    /// slot of the uploaded copy) and is checked, stored durably with the
+    /// bits (`change_cell_slots`).
+    pub(crate) fn apply_clean_if(
+        &self,
+        id: BlobId,
+        update: LayerUpdate,
+        data: &Bits,
+        check: impl FnOnce(&ChunkCell, &ChunkState) -> bool,
+    ) -> Result<bool> {
+        self.layers_hook(id, update, crate::Phase::Before)?;
+        let r = self.change_cell_slots(
+            id,
+            check,
+            |m| {
+                m.apply(update);
+                m.data = data.clone();
+                m.data.resize(slot_count(m.size), false);
+                m.unchecked.fill(false);
+            },
+            true,
+        );
         self.layers_hook(id, update, crate::Phase::After).ok();
         r
     }
@@ -838,7 +1081,11 @@ impl Tier {
         let l2 = self.l2.as_ref().ok_or(Error::NotFound)?;
         let cell = self.chunk_cell(id)?;
         let file: Arc<dyn BlobFile> = Arc::from(l2.open(id, false)?);
-        Ok(Arc::new(L2File { cell, file }))
+        Ok(Arc::new(L2File {
+            tier: self.this.clone(),
+            cell,
+            file,
+        }))
     }
 
     /// The cell of `id` if some of its chunks are in L1. The caller saw the
@@ -960,6 +1207,8 @@ impl Tier {
                 tier: self,
                 cell: Arc::clone(cell),
                 touched: touched.into_iter().filter(|&i| i < count).collect(),
+                start,
+                end,
                 done: false,
                 _resize: resize.take(),
             };
@@ -1005,30 +1254,36 @@ impl Tier {
     ) -> Result<()> {
         let l2 = self.l2.as_ref().ok_or(Error::NotFound)?;
         let src = l2.open(cell.id, false)?;
-        let ranges: Vec<(u64, u64, u64)> = {
+        // The chunks are clean and being brought back (`filling`): their
+        // bits do not change meanwhile.
+        let (ranges, map): (Vec<(u64, u64)>, ChunkMap) = {
             let st = cell.lock();
-            chunks
-                .iter()
-                .map(|&i| {
-                    let (a, b) = st.map.chunk_range(i);
-                    (i, a, b)
-                })
-                .collect()
+            let r = chunks.iter().map(|&i| st.map.chunk_range(i)).collect();
+            (r, st.map.clone())
         };
-        let hashes = self.meta.chunk_hashes(cell.id)?;
         let mut buf = Vec::new();
-        for (i, a, b) in ranges {
-            // The whole chunk first: it reaches L1 only if it matches the
-            // digest of its upload.
+        for (a, b) in ranges {
+            // The whole chunk first: it reaches L1 only if no slot of it
+            // with data reads as a hole.
             buf.resize((b - a) as usize, 0);
             let mut off = 0usize;
             while off < buf.len() {
                 check()?;
                 let n = (buf.len() - off).min(COPY_BUF);
-                read_full(&*src, &mut buf[off..off + n], a + off as u64)?;
+                let at = a + off as u64;
+                let plan = SlotPlan::new(&map, at, n as u64);
+                let got = read_planned(&*src, &plan, &mut buf[off..off + n], at)
+                    .map_err(|e| e.into_error(Some(self), cell.id))?;
+                if got < n {
+                    return Err(Error::Corrupt(format!(
+                        "blob {} in L2 ended at {}, expected {} more bytes",
+                        cell.id,
+                        at + got as u64,
+                        n - got
+                    )));
+                }
                 off += n;
             }
-            self.check_chunk(cell.id, i, &buf, hashes.get(&i))?;
             l1.write_at(&buf, a)?;
         }
         l1.sync()?;
@@ -1044,57 +1299,6 @@ impl Tier {
         if let (Some(m), true) = (&self.metrics, n > 0) {
             m.chunks_refilled(id, cause, n as u64);
         }
-    }
-
-    /// Checks the bytes of chunk `i` of blob `id`, read from L2, against
-    /// the digest stored at its upload (if there is one). A mismatch means
-    /// L2 returned an older or foreign copy of the chunk (for example an
-    /// encrypted chunk of an earlier upload, which still decrypts): an
-    /// error, logged and counted, and the caller must not use the bytes.
-    pub(crate) fn check_chunk(
-        &self,
-        id: BlobId,
-        i: u64,
-        data: &[u8],
-        want: Option<&ChunkHash>,
-    ) -> Result<()> {
-        let Some(want) = want else {
-            return Ok(());
-        };
-        if chunk_digest(data) == *want {
-            return Ok(());
-        }
-        error!("tier: chunk {i} of blob {id} read from L2 does not match the digest of its upload");
-        if let Some(m) = &self.metrics {
-            m.chunk_hash_mismatch(id);
-        }
-        Err(Error::Corrupt(format!(
-            "chunk {i} of blob {id} in L2 does not match its digest"
-        )))
-    }
-
-    /// Checks a whole copy of blob `id` of `size` bytes (a fetch's
-    /// temporary blob) against the digests of its chunks.
-    pub(crate) fn check_copy(&self, id: BlobId, copy: &dyn BlobFile, size: u64) -> Result<()> {
-        let hashes = self.meta.chunk_hashes(id)?;
-        if hashes.is_empty() {
-            return Ok(());
-        }
-        let map = self.meta.chunks(id)?;
-        let mut buf = Vec::new();
-        let mut idx: Vec<u64> = hashes.keys().copied().collect();
-        idx.sort_unstable();
-        for i in idx {
-            if i >= map.count() || map.dirty.get(i) {
-                continue;
-            }
-            let (a, b) = map.geometry.range(i);
-            let (a, b) = (a.min(size), b.min(size));
-            buf.resize((b - a) as usize, 0);
-            read_full(copy, &mut buf, a)?;
-            self.check_chunk(id, i, &buf, hashes.get(&i))?;
-        }
-        Ok(())
     }
 
     /// Brings the chunks that a write of `start..end` (with the length
@@ -1289,20 +1493,21 @@ impl Tier {
 
     // -- chunk uploads -------------------------------------------------------
 
-    /// Uploads the dirty chunks of blob `id` into its L2 blob in place, one
-    /// claim per chunk. With `early`, only chunks not written for
-    /// `chunk_quiet` (all of them while a write waits for space, or while
-    /// L1 is below `min_free`), and of those only the ones without holes
-    /// in L1 until they were not written for `chunk_hole_wait` (see
-    /// `skip_holes`). Returns the number of chunks it made clean.
+    /// Uploads the dirty slots of blob `id` into its L2 blob in place, one
+    /// claim per chunk, then runs a sync point if one is due (`maybe_sync`).
+    /// With `early`, only slots not written for `chunk_quiet` (all of them
+    /// while a write waits for space, or while L1 is below `min_free`).
+    /// Returns the number of chunks the sync point made clean.
     pub(crate) fn upload_chunks(&self, l2: &dyn BlobStore, id: BlobId, early: bool) -> Result<u64> {
-        let started = Instant::now();
         let cell = self.chunk_cell(id)?;
         let Some(_uploading) = Uploading::try_new(&cell) else {
             debug!("tier: chunks of {id} are uploaded by another worker");
             return Ok(0);
         };
         self.persist_unsaved(&cell)?;
+        if early {
+            cell.early.store(true, Ordering::SeqCst);
+        }
         let pressed =
             self.space_waiters.load(Ordering::SeqCst) > 0 || self.low_space.load(Ordering::SeqCst);
         let quiet = if early && !pressed {
@@ -1313,38 +1518,51 @@ impl Tier {
         let since_load = SystemTime::now()
             .duration_since(cell.loaded_last_write)
             .unwrap_or_default();
-        let now = Instant::now();
-        let todo: Vec<(u64, Duration)> = {
+        let now_ms = cell.ms(Instant::now());
+        let todo: Vec<(u64, Vec<u64>)> = {
             let st = cell.lock();
-            let mut v: Vec<(Instant, u64, Duration)> = (0..st.map.count())
-                .filter(|&i| st.map.dirty.get(i) && st.map.l1.get(i))
-                .filter_map(|i| {
-                    let m = st.mem[i as usize];
-                    let age = match m.last_write {
-                        Some(t) => now.duration_since(t),
+            let g = st.map.geometry;
+            let mut v: Vec<(Duration, u64, Vec<u64>)> = Vec::new();
+            for k in 0..st.map.count() {
+                if !st.map.dirty.get(k) || !st.map.l1.get(k) || st.mem[k as usize].writing > 0 {
+                    continue;
+                }
+                let (a, b) = st.map.chunk_slots(k);
+                let first = g.slots(k).0;
+                let times = st.slot_ms.get(&k);
+                let mut oldest = Duration::ZERO;
+                let mut slots = Vec::new();
+                for s in a..b {
+                    if !st.dirty_slots.get(s) {
+                        continue;
+                    }
+                    let t = times
+                        .and_then(|t| t.get((s - first) as usize).copied())
+                        .filter(|&t| t != 0);
+                    let age = match t {
+                        Some(t) => Duration::from_millis(u64::from(now_ms.wrapping_sub(t))),
                         None => since_load,
                     };
-                    (age >= quiet && m.writing == 0).then(|| (m.last_write.unwrap_or(now), i, age))
-                })
-                .collect();
+                    if age >= quiet {
+                        oldest = oldest.max(age);
+                        slots.push(s);
+                    }
+                }
+                if !slots.is_empty() {
+                    v.push((oldest, k, slots));
+                }
+            }
             // Oldest write first, so a waiting writer gets space soonest.
-            v.sort();
-            v.into_iter().map(|(_, i, age)| (i, age)).collect()
+            v.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
+            v.into_iter().map(|(_, k, s)| (k, s)).collect()
         };
-        let todo: Vec<(u64, Option<HoleForce>)> =
-            if early && !todo.is_empty() && !self.cfg.chunk_hole_wait.is_zero() {
-                self.skip_holes(&cell, todo, pressed)
-            } else {
-                todo.into_iter().map(|(i, _)| (i, None)).collect()
-            };
-        if todo.is_empty() {
-            return Ok(0);
+        if !todo.is_empty() {
+            if let Some(m) = &self.metrics {
+                m.relabel(id, || self.rule_of(m, id));
+            }
         }
-        if let Some(m) = &self.metrics {
-            m.relabel(id, || self.rule_of(m, id));
-        }
-        let mut cleaned = 0u64;
-        for (k, forced) in todo {
+        let mut uploaded = 0u64;
+        for (k, slots) in todo {
             if self.stopping() {
                 break;
             }
@@ -1354,267 +1572,329 @@ impl Tier {
             };
             // Deleted between two chunks: nothing to upload any more.
             self.meta.blob(id)?;
-            let r = self.upload_chunk(&claim, &cell, l2, k);
+            let r = self.upload_slots(&claim, &cell, l2, k, &slots);
             drop(claim);
             match r {
-                Ok(ChunkUpload::Clean(bytes)) => {
-                    cleaned += 1;
-                    self.upload_failing
-                        .store(false, std::sync::atomic::Ordering::SeqCst);
-                    if let Some(m) = &self.metrics {
-                        m.chunk_uploaded(id, bytes, early);
-                        if let Some(why) = forced {
-                            m.chunk_holes_forced(id, why);
-                        }
-                    }
-                    // Uploaded chunks may be punched now.
-                    if self.space_waiters.load(Ordering::SeqCst) > 0 {
-                        self.kick();
-                    }
+                Ok(n) => {
+                    uploaded += n;
+                    self.upload_failing.store(false, Ordering::SeqCst);
                 }
-                Ok(ChunkUpload::Skipped) => {}
                 Err(e) => {
                     if !matches!(e, Error::NotFound) && !self.stopping() {
-                        self.upload_failing
-                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        self.upload_failing.store(true, Ordering::SeqCst);
                     }
                     return Err(e);
                 }
             }
         }
-        if cleaned > 0 {
-            let dirty = cell.lock().map.is_dirty();
-            if !dirty && !early {
-                if let Some(m) = &self.metrics {
-                    // The blob is uploaded. Its bytes counted with each
-                    // chunk (`chunk_uploaded`), so none here.
-                    m.upload(id, 0, started.elapsed(), false);
-                }
-            }
-            debug!("tier: uploaded {cleaned} chunks of blob {id}");
+        if uploaded > 0 {
+            debug!("tier: uploaded {uploaded} slots of blob {id}");
+        }
+        let cleaned = self.maybe_sync(&cell)?;
+        // Uploaded chunks may be punched once a sync point made them
+        // clean: the evictor runs one.
+        if uploaded > 0 && self.space_waiters.load(Ordering::SeqCst) > 0 {
+            self.kick();
         }
         Ok(cleaned)
     }
 
-    /// The chunks of `todo` (index, time since its last write) that an
-    /// early upload takes now. A chunk that still has holes in L1 (a
-    /// writer fills the file out of order, and one piece of the chunk has
-    /// not arrived yet) is skipped: uploaded now, it would be dirty again
-    /// when the rest arrives, and uploaded twice. So is a chunk that holds
-    /// the end of the blob before the end of the chunk while the blob has
-    /// a registered writer (one that wrote through its handle, see
-    /// `FileState::writers`), since a writer that grows the file fills the
-    /// rest; without a writer the file is taken as finished, and its last
-    /// chunk goes up once quiet. A skipped chunk is taken once it was not
-    /// written for `chunk_hole_wait`, marked with the reason for the
-    /// metrics. A chunk that is a hole as a whole is taken as before
-    /// (`upload_chunk` uploads it as a hole).
-    ///
-    /// Under pressure (`pressed`: a write waits for space, or L1 is below
-    /// `min_free`) every chunk is taken without a look at its holes: the
-    /// look costs a `SEEK_HOLE` per chunk, and the answer would change
-    /// nothing. Only the chunks that an earlier pass skipped for their
-    /// holes (`ChunkMem::hole_deferred`) count as forced by the pressure
-    /// then.
-    ///
-    /// `BlobFile::has_hole` is only a hint: a hole it misses uploads the
-    /// chunk early as before, a hole it reports wrongly delays the upload
-    /// until `chunk_hole_wait`, the pressure or the end of the early rule.
-    /// Skipping an upload is always safe, and so is taking every chunk:
-    /// without the claim, or if the L1 file cannot be opened, every chunk
-    /// is taken. The L1 file is opened under the blob's claim, which is
-    /// given back before the uploads.
-    fn skip_holes(
-        &self,
-        cell: &ChunkCell,
-        todo: Vec<(u64, Duration)>,
-        pressed: bool,
-    ) -> Vec<(u64, Option<HoleForce>)> {
+    /// Runs a sync point of `cell`'s blob if one is due: every dirty
+    /// chunk waits only for it and no writer is registered (`Complete`),
+    /// or the uploads since the last one reached `sync_max_bytes` or
+    /// `sync_max_age` (`Bound`). Skips a blob whose claim is held. Returns
+    /// the number of chunks it made clean.
+    pub(crate) fn maybe_sync(&self, cell: &ChunkCell) -> Result<u64> {
         let id = cell.id;
-        let take_all =
-            |todo: Vec<(u64, Duration)>| todo.into_iter().map(|(i, _)| (i, None)).collect();
-        if pressed {
+        let writers = self.open_count(id).writers;
+        let reason = {
             let st = cell.lock();
-            return todo
-                .into_iter()
-                .map(|(i, _)| {
-                    let deferred = st.mem.get(i as usize).is_some_and(|m| m.hole_deferred);
-                    (i, deferred.then_some(HoleForce::Pressure))
-                })
-                .collect();
-        }
-        let Some(claim) = self.try_claim(id) else {
-            return take_all(todo);
-        };
-        let l1 = match self.l1.open(id, false) {
-            Ok(f) => f,
-            Err(e) => {
-                debug!("tier: holes of blob {id} unknown, L1 file not opened: {e}");
-                return take_all(todo);
-            }
-        };
-        // While a writer is registered, the part of a chunk past the end
-        // of the blob counts as a hole: the writer may grow the file.
-        let writer = self.open_count(id).writers > 0;
-        let ranges: Vec<(u64, u64, bool)> = {
-            let st = cell.lock();
-            todo.iter()
-                .map(|&(i, _)| {
-                    let (a, b) = st.map.chunk_range(i);
-                    (a, b, writer && b < st.map.geometry.range(i).1)
-                })
-                .collect()
-        };
-        let mut take = Vec::with_capacity(todo.len());
-        let mut deferred = Vec::new();
-        for (&(i, age), &(a, b, short)) in todo.iter().zip(&ranges) {
-            let holey = b > a
-                && l1.has_data(a, b - a).unwrap_or(true)
-                && (short
-                    || l1.has_hole(a, b - a).unwrap_or_else(|e| {
-                        debug!("tier: holes of chunk {i} of blob {id} unknown: {e}");
-                        false
-                    }));
-            if !holey {
-                take.push((i, None));
-            } else if age >= self.cfg.chunk_hole_wait {
-                take.push((i, Some(HoleForce::HoleWait)));
+            let dirty = st.map.is_dirty();
+            if cell.unsaved.load(Ordering::SeqCst) {
+                None
+            } else if dirty && writers == 0 && st.complete() {
+                Some(SyncReason::Complete)
+            } else if st.unsynced.bytes > 0
+                && (st.unsynced.bytes >= self.cfg.sync_max_bytes
+                    || st
+                        .unsynced
+                        .since
+                        .is_some_and(|t| t.elapsed() >= self.cfg.sync_max_age))
+            {
+                Some(SyncReason::Bound)
             } else {
-                deferred.push(i);
+                None
             }
-        }
-        drop(l1);
-        drop(claim);
-        if !deferred.is_empty() {
-            debug!(
-                "tier: {} chunks of blob {id} wait for their holes to be filled",
-                deferred.len()
-            );
-            let mut st = cell.lock();
-            let mut new = 0;
-            for i in deferred {
-                // A chunk made clean meanwhile is no deferral.
-                if !st.map.dirty.get(i) {
-                    continue;
-                }
-                if let Some(m) = st.mem.get_mut(i as usize) {
-                    if !m.hole_deferred {
-                        m.hole_deferred = true;
-                        new += 1;
-                    }
-                }
-            }
-            drop(st);
-            if new > 0 {
-                if let Some(m) = &self.metrics {
-                    m.relabel(id, || self.rule_of(m, id));
-                    m.chunks_deferred_holes(id, new);
-                }
-            }
-        }
-        take
+        };
+        let Some(reason) = reason else {
+            return Ok(0);
+        };
+        let Some(claim) = self.try_claim(id) else {
+            return Ok(0);
+        };
+        self.sync_blob(&claim, cell, reason)
     }
 
-    /// The `rewrite` lock of `cell`, exclusively. Waits for the reads from
-    /// L2 in progress in steps of `FETCH_WAIT`, and gives up when the claim
-    /// is cancelled or the engine stops, so a slow read does not keep the
-    /// claim from a delete. While it waits, new reads wait behind it (the
-    /// lock prefers a waiting writer), so a stream of reads cannot starve
-    /// the upload.
-    fn lock_rewrite<'c>(
+    /// Runs `maybe_sync` for every cell with uploads that wait for a sync
+    /// point: also blobs that no upload pass visits now (a tiered blob
+    /// with a writer, say). Runs with every upload pass.
+    pub(crate) fn sync_due(&self) {
+        for cell in self.pending_cells() {
+            match self.maybe_sync(&cell) {
+                Ok(_) | Err(Error::NotFound) => {}
+                Err(e) => warn!("tier: sync point of {} failed: {e}", cell.id),
+            }
+        }
+    }
+
+    /// Runs a sync point for every cell with uploads that wait for one.
+    /// With `wait`, waits for each blob's claim (shutdown); without, skips
+    /// a blob whose claim is held (the evictor). Returns the number of
+    /// blobs that are clean after it.
+    pub(crate) fn sync_pending(&self, reason: SyncReason, wait: bool) -> usize {
+        let mut clean = 0;
+        for cell in self.pending_cells() {
+            let claim = if wait {
+                Some(self.claim_wait(cell.id))
+            } else {
+                self.try_claim(cell.id)
+            };
+            let Some(claim) = claim else {
+                continue;
+            };
+            match self.sync_blob(&claim, &cell, reason) {
+                Ok(n) => clean += usize::from(n > 0 && !cell.lock().map.is_dirty()),
+                Err(Error::NotFound) => {}
+                Err(e) => warn!("tier: sync point of {} failed: {e}", cell.id),
+            }
+        }
+        clean
+    }
+
+    /// A sync point of blob `id` for an application's `fsync`, if uploads
+    /// of it wait for one. Waits for the blob's claim.
+    pub(crate) fn sync_point(&self, id: BlobId, reason: SyncReason) -> Result<u64> {
+        let Some(cell) = lock(&self.chunks).get(&id).cloned() else {
+            return Ok(0);
+        };
+        if !cell.pending.load(Ordering::SeqCst) {
+            return Ok(0);
+        }
+        let claim = self.claim_wait(id);
+        self.sync_blob(&claim, &cell, reason)
+    }
+
+    /// The cells with uploads that wait for a sync point.
+    fn pending_cells(&self) -> Vec<Arc<ChunkCell>> {
+        lock(&self.chunks)
+            .values()
+            .filter(|c| c.pending.load(Ordering::SeqCst))
+            .cloned()
+            .collect()
+    }
+
+    /// The sync point of the claimed blob of `cell` (see the crate docs,
+    /// "Sync points"): sets the L2 blob to the blob's length if needed,
+    /// syncs the L2 blob that the uploads since the last sync point wrote
+    /// into, then the L1 file they read from, then marks every chunk
+    /// whose slots are all uploaded clean, with its `data` bits, in one
+    /// durable commit. Nothing relies on L2 alone before that commit. A
+    /// failed sync of L2 or L1 sends the uploaded slots back to their
+    /// upload. Returns the number of chunks made clean.
+    pub(crate) fn sync_blob(
         &self,
         claim: &Claim<'_>,
-        cell: &'c ChunkCell,
-    ) -> Result<parking_lot::RwLockWriteGuard<'c, ()>> {
-        loop {
-            if let Some(g) = cell.rewrite.try_write_for(crate::FETCH_WAIT) {
-                return Ok(g);
+        cell: &ChunkCell,
+        reason: SyncReason,
+    ) -> Result<u64> {
+        let id = cell.id;
+        let started = Instant::now();
+        // The L2 length below is the one of memory: it must be in the
+        // metadata first (see `upload_slots`).
+        self.persist_unsaved(cell)?;
+        {
+            let st = cell.lock();
+            if !st.touched.any() && !(0..st.map.count()).any(|k| st.cleanable(k)) {
+                return Ok(0);
             }
-            claim.check()?;
+        }
+        let l2 = self.l2.as_ref().ok_or(Error::NotFound)?;
+        let dst = self.l2_target(claim, cell, &**l2)?;
+        self.set_l2_len(claim, cell, &*dst)?;
+        if let Err(e) = self.sync_hook(id, SyncStep::L2).and_then(|()| dst.sync()) {
+            self.requeue(cell);
+            return Err(e);
+        }
+        let l1 = self
+            .sync_hook(id, SyncStep::L1)
+            .and_then(|()| match self.l1.open(id, false) {
+                Ok(f) => f.sync(),
+                // An empty blob that nobody opened has no L1 file.
+                Err(Error::NotFound) if cell.lock().map.size == 0 => Ok(()),
+                Err(e) => Err(e),
+            });
+        if let Err(e) = l1 {
+            self.requeue(cell);
+            return Err(e);
+        }
+        self.sync_hook(id, SyncStep::Commit)?;
+        if claim.cancel.load(Ordering::SeqCst) {
+            return Err(Error::NotFound);
+        }
+        let mut st = cell.lock();
+        // Everything uploaded so far is on disk in L2 now.
+        let synced = std::mem::take(&mut st.unsynced.bytes);
+        st.unsynced.since = None;
+        self.unsynced_sub(synced);
+        let chunks: Vec<u64> = if cell.unsaved.load(Ordering::SeqCst) {
+            Vec::new()
+        } else {
+            (0..st.map.count()).filter(|&k| st.cleanable(k)).collect()
+        };
+        if chunks.is_empty() {
+            // Synced, but every chunk still waits for an upload.
+            drop(st);
+            if let Some(m) = &self.metrics {
+                m.sync_point(reason, started.elapsed());
+            }
+            return Ok(0);
+        }
+        let mut map = st.map.clone();
+        let early = cell.early.load(Ordering::SeqCst);
+        let (mut early_n, mut again_n) = (0u64, 0u64);
+        for &k in &chunks {
+            let (a, b) = map.chunk_slots(k);
+            let mut wrote = false;
+            for s in a..b {
+                if st.touched.get(s) {
+                    map.data.set(s, st.pend.get(s));
+                    wrote |= st.pend.get(s);
+                }
+            }
+            if wrote {
+                early_n += u64::from(early);
+                again_n += u64::from(map.l2.get(k));
+            }
+            map.dirty.set(k, false);
+            map.l2.set(k, true);
+            map.unchecked.set(k, false);
+        }
+        if let Err(e) = self.meta.write_chunks_slots(id, &map, &chunks) {
+            // Unknown whether it was written: memory keeps the chunks
+            // dirty, and the next persist writes them dirty again.
+            cell.unsaved.store(true, Ordering::SeqCst);
+            return Err(e);
+        }
+        st.map = map;
+        st.l2_blob = true;
+        for &k in &chunks {
+            let (a, b) = st.map.chunk_slots(k);
+            st.touched.set_range(a, b, false);
+            st.slot_ms.remove(&k);
+            st.mem[k as usize].uploaded = self.upload_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        }
+        if !st.touched.any() {
+            self.forget_unsynced(cell, &mut st);
+        }
+        cell.set_holes(&st);
+        let clean = !st.map.is_dirty();
+        drop(st);
+        if let Some(m) = &self.metrics {
+            m.sync_point(reason, started.elapsed());
+            m.chunks_synced(id, early_n, again_n);
+            if clean {
+                // The blob is uploaded. Its bytes counted with its slots.
+                m.upload(id, 0, started.elapsed(), false);
+            }
+        }
+        debug!(
+            "tier: sync point of blob {id} ({}) made {} chunks clean",
+            reason.as_str(),
+            chunks.len()
+        );
+        Ok(chunks.len() as u64)
+    }
+
+    /// Sends the slots uploaded since the last sync point back to their
+    /// upload after a failed sync: L2 or L1 may not have them on disk.
+    fn requeue(&self, cell: &ChunkCell) {
+        let mut st = cell.lock();
+        let st = &mut *st;
+        for s in 0..st.touched.len() {
+            if st.touched.get(s) {
+                st.dirty_slots.set(s, true);
+            }
+        }
+        st.touched.fill(false);
+        self.forget_unsynced(cell, st);
+    }
+
+    /// Drops what a cell knows about uploads since its last sync point.
+    /// The caller holds the cell lock; `touched` is empty.
+    pub(crate) fn forget_unsynced(&self, cell: &ChunkCell, st: &mut ChunkState) {
+        let bytes = std::mem::take(&mut st.unsynced.bytes);
+        self.unsynced_sub(bytes);
+        st.unsynced.since = None;
+        st.unsynced.l2 = None;
+        cell.pending.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn unsynced_sub(&self, n: u64) {
+        if n == 0 {
+            return;
+        }
+        let mut v = self.unsynced_total.load(Ordering::SeqCst);
+        loop {
+            match self.unsynced_total.compare_exchange_weak(
+                v,
+                v.saturating_sub(n),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return,
+                Err(now) => v = now,
+            }
         }
     }
 
-    /// Uploads chunk `k` under the blob's claim. See the crate docs
-    /// ("Uploads of single chunks").
-    ///
-    /// Both files are opened here, under the claim, and not kept for the
-    /// next chunk: between two chunks the claim is free, and a whole-blob
-    /// upload (or a fetch) may replace the blob in a layer. A kept L2 handle
-    /// would then write into the replaced blob, and the chunk would be
-    /// marked uploaded while the current L2 blob has a hole there.
-    fn upload_chunk(
+    /// Runs the test hook of a sync point step, outside every lock. An
+    /// error stands for a failure of the step.
+    #[cfg(test)]
+    fn sync_hook(&self, id: BlobId, step: SyncStep) -> Result<()> {
+        let hook = lock(&self.sync_hook).clone();
+        match hook {
+            Some(h) => h(id, step),
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(not(test))]
+    fn sync_hook(&self, _: BlobId, _: SyncStep) -> Result<()> {
+        Ok(())
+    }
+
+    /// The L2 blob that the uploads of `cell`'s blob write into, under its
+    /// claim: the one the uploads since the last sync point used, or the
+    /// committed one. The first upload of a blob without one creates and
+    /// commits an empty L2 blob (`ChunkState::l2_blob`); an old one, if
+    /// any, holds nothing the metadata refers to. The file is kept in the
+    /// cell for the sync point.
+    fn l2_target(
         &self,
         claim: &Claim<'_>,
         cell: &ChunkCell,
         l2: &dyn BlobStore,
-        k: u64,
-    ) -> Result<ChunkUpload> {
+    ) -> Result<Arc<dyn BlobFile>> {
         let id = cell.id;
-        let started = Instant::now();
-        let (gen, size, fresh, in_l2, (a, b)) = {
+        let (have, fresh) = {
             let st = cell.lock();
-            if k >= st.map.count() || !st.map.dirty.get(k) || !st.map.l1.get(k) {
-                return Ok(ChunkUpload::Skipped);
-            }
-            // The upload sets the L2 length to the size in memory. Only
-            // while memory has nothing unsaved is that size in the
-            // metadata, durably if it was a shrink (see `durable_change`
-            // in the metadata): a crash after a cut of the L2 blob then
-            // leaves no clean chunk past its end.
-            if cell.unsaved.load(Ordering::SeqCst) {
-                debug!("tier: chunk {k} of blob {id} not uploaded, its chunk state is unsaved");
-                return Ok(ChunkUpload::Skipped);
-            }
-            (
-                st.mem[k as usize].gen,
-                st.map.size,
-                !st.l2_blob,
-                st.map.l2.get(k),
-                st.map.chunk_range(k),
-            )
+            (st.unsynced.l2.clone(), !st.l2_blob)
         };
-        claim.check()?;
-        let src: Box<dyn BlobFile> = match self.l1.open(id, false) {
-            Err(Error::NotFound) if size == 0 => {
-                self.create_empty_l1(id)?;
-                self.l1.open(id, false)?
-            }
-            r => r?,
-        };
-        let mut buf = vec![0u8; (b - a) as usize];
-        // A chunk that is a hole in L1 (never written since the file grew
-        // over it, or a reservation) holds only zeros: it needs no data in
-        // L2, only a hole there too. `SEEK_DATA` is only a hint: some
-        // filesystems had bugs that reported fresh data as a hole. The
-        // chunk is read anyway (a hole costs no device I/O) and counts as a
-        // hole only if it is all zeros.
-        let hole_hint = !src.has_data(a, b - a)?;
-        let mut got = 0;
-        while got < buf.len() {
-            let n = src.read_at(&mut buf[got..], a + got as u64)?;
-            if n == 0 {
-                // L1 is shorter than the metadata says (a write in
-                // progress): the rest reads as zeros, and the write keeps
-                // the chunk dirty.
-                break;
-            }
-            got += n;
+        if let Some(f) = have {
+            return Ok(f);
         }
-        // The chunk becomes clean below, and may be punched or evicted
-        // then: the bytes read here must be on the L1 disk, not only in the
-        // page cache, or a power failure could leave a clean chunk whose
-        // L1 copy differs from L2.
-        src.sync()?;
-        drop(src);
-        let hole = hole_hint && buf.iter().all(|&x| x == 0);
-        if hole_hint && !hole {
-            warn!("tier: L1 reports chunk {k} of blob {id} as a hole, but it has data");
-        }
-        claim.check()?;
-        let digest = chunk_digest(&buf);
+        claim.check_cancel()?;
         if fresh {
-            // No L2 blob for chunk uploads yet: start a new one. An old
-            // one, if any, holds nothing the metadata refers to.
             let f = l2.create(id)?;
             let r = f.sync();
             drop(f);
@@ -1626,97 +1906,247 @@ impl Tier {
             }
             cell.lock().l2_blob = true;
         }
-        let dst = l2.open(id, true)?;
-        let old_len = dst.len()?;
-        // Readers take from L2 only chunks with the `l2` bit. They must see
-        // the old bytes or the new ones of such a chunk, not a mix: this
-        // chunk if it has the bit, and the chunk that holds the shorter of
-        // the two lengths if it has the bit and a length change rewrites
-        // its encrypted tail (the 64 KiB piece that holds that end, unless
-        // the end is on a piece boundary). Only one worker uploads the
-        // chunks of a blob, and whole-blob jobs need the claim, so neither
-        // the bits nor the length change after the check.
-        let tail_read = {
-            let short = old_len.min(size);
-            old_len != size && short % CHUNK_ALIGN != 0 && {
-                let st = cell.lock();
-                let t = st.map.geometry.index(short - 1);
-                t < st.map.count() && st.map.l2.get(t)
+        let f: Arc<dyn BlobFile> = Arc::from(l2.open(id, true)?);
+        cell.lock().unsynced.l2 = Some(Arc::clone(&f));
+        Ok(f)
+    }
+
+    /// Gives the L2 blob `dst` the blob's length in memory, if the engine
+    /// did not give it that one last (`ChunkState::l2_len`). Readers take
+    /// from L2 only chunks with the `l2` bit, and must see the old bytes
+    /// or the new ones of such a chunk, not a mix: a length change
+    /// rewrites the encrypted tail (the 64 KiB slot that holds the shorter
+    /// of the two lengths, unless it ends on a slot boundary), so it holds
+    /// the `rewrite` lock if that chunk has the bit. Only the claim holder
+    /// changes the length or the bits that this looks at.
+    fn set_l2_len(&self, claim: &Claim<'_>, cell: &ChunkCell, dst: &dyn BlobFile) -> Result<()> {
+        let size = {
+            let st = cell.lock();
+            if st.l2_len == Some(st.map.size) {
+                return Ok(());
+            }
+            st.map.size
+        };
+        let old = dst.len()?;
+        if old != size {
+            let tail_read = {
+                let short = old.min(size);
+                short % CHUNK_ALIGN != 0 && {
+                    let st = cell.lock();
+                    let t = st.map.geometry.index(short - 1);
+                    t < st.map.count() && st.map.l2.get(t)
+                }
+            };
+            let _rewrite = if tail_read {
+                Some(self.lock_rewrite(claim, cell)?)
+            } else {
+                None
+            };
+            dst.set_len(size)?;
+        }
+        let mut st = cell.lock();
+        st.l2_len = Some(size);
+        // L2 holds nothing past `size` now.
+        st.stale = st
+            .stale
+            .map(|(a, b)| (a, b.min(size)))
+            .filter(|(a, b)| a < b);
+        Ok(())
+    }
+
+    /// The `rewrite` lock of `cell`, exclusively. Waits for the reads from
+    /// L2 in progress in steps of `FETCH_WAIT`, and gives up when the claim
+    /// is cancelled, so a slow read does not keep the claim from a delete.
+    /// While it waits, new reads wait behind it (the lock prefers a
+    /// waiting writer), so a stream of reads cannot starve the upload.
+    fn lock_rewrite<'c>(
+        &self,
+        claim: &Claim<'_>,
+        cell: &'c ChunkCell,
+    ) -> Result<parking_lot::RwLockWriteGuard<'c, ()>> {
+        loop {
+            if let Some(g) = cell.rewrite.try_write_for(crate::FETCH_WAIT) {
+                return Ok(g);
+            }
+            claim.check_cancel()?;
+        }
+    }
+
+    /// Uploads the slots `want` of chunk `k` under the blob's claim, those
+    /// of them that are still dirty: takes them (clears their dirty bits),
+    /// reads them from L1, and writes those with data into the L2 blob in
+    /// place; a slot of zeros is not written, and punched in L2 if L2 may
+    /// have data there. Nothing is synced: the slots wait for a sync point
+    /// (`ChunkState::touched`). A write that lands in a slot after it was
+    /// taken marks it dirty again when it ends, so it is uploaded again. On
+    /// an error the slots are dirty again. Returns the number of slots
+    /// written.
+    ///
+    /// The L2 length is set to the length in memory, which is in the
+    /// metadata (the upload skips a cell with unsaved bits), durably if it
+    /// was a shrink (see `durable_change` in the metadata): a crash after a
+    /// cut of the L2 blob then leaves no clean chunk past its end.
+    fn upload_slots(
+        &self,
+        claim: &Claim<'_>,
+        cell: &ChunkCell,
+        l2: &dyn BlobStore,
+        k: u64,
+        want: &[u64],
+    ) -> Result<u64> {
+        let id = cell.id;
+        let (size, in_l2, slots, maybe) = {
+            let mut st = cell.lock();
+            if k >= st.map.count()
+                || !st.map.dirty.get(k)
+                || !st.map.l1.get(k)
+                || st.mem[k as usize].writing > 0
+            {
+                return Ok(0);
+            }
+            if cell.unsaved.load(Ordering::SeqCst) {
+                debug!("tier: chunk {k} of blob {id} not uploaded, its chunk state is unsaved");
+                return Ok(0);
+            }
+            let (a, b) = st.map.chunk_slots(k);
+            let slots: Vec<u64> = want
+                .iter()
+                .copied()
+                .filter(|&s| s >= a && s < b && st.dirty_slots.get(s))
+                .collect();
+            if slots.is_empty() {
+                return Ok(0);
+            }
+            // L2 may have data in these slots: what an earlier upload put
+            // there, or anything if the chunk's bits are unknown.
+            let unknown = st.map.unchecked.get(k) && st.map.l2.get(k);
+            let stale = |s: u64| {
+                st.stale
+                    .is_some_and(|(a, b)| s * SLOT_SIZE < b && (s + 1) * SLOT_SIZE > a)
+            };
+            let maybe: Vec<bool> = slots
+                .iter()
+                .map(|&s| {
+                    unknown
+                        || st.map.data.get(s)
+                        || (st.touched.get(s) && st.pend.get(s))
+                        || stale(s)
+                })
+                .collect();
+            for &s in &slots {
+                st.dirty_slots.set(s, false);
+            }
+            (st.map.size, st.map.l2.get(k), slots, maybe)
+        };
+        let r = self.write_slots(claim, cell, l2, size, in_l2, &slots, &maybe);
+        let mut st = cell.lock();
+        let w = match r {
+            Ok(w) => w,
+            Err(e) => {
+                for &s in &slots {
+                    st.dirty_slots.set(s, true);
+                }
+                return Err(e);
             }
         };
-        let mut rewrite = if !fresh && (in_l2 || tail_read) {
+        for (i, &s) in slots.iter().enumerate() {
+            st.touched.set(s, true);
+            st.pend.set(s, w.data[i]);
+        }
+        st.unsynced.bytes += w.bytes;
+        st.unsynced.since.get_or_insert_with(Instant::now);
+        cell.pending.store(true, Ordering::SeqCst);
+        drop(st);
+        self.unsynced_total.fetch_add(w.bytes, Ordering::SeqCst);
+        let n = w.data.iter().filter(|d| **d).count() as u64;
+        if let Some(m) = &self.metrics {
+            m.slots_uploaded(id, n, w.bytes, w.again);
+        }
+        Ok(n)
+    }
+
+    /// The I/O of `upload_slots`: reads `slots` from L1 and writes them into
+    /// the L2 blob (`maybe`: L2 may have data in the slot).
+    #[allow(clippy::too_many_arguments)]
+    fn write_slots(
+        &self,
+        claim: &Claim<'_>,
+        cell: &ChunkCell,
+        l2: &dyn BlobStore,
+        size: u64,
+        in_l2: bool,
+        slots: &[u64],
+        maybe: &[bool],
+    ) -> Result<Written> {
+        let id = cell.id;
+        claim.check()?;
+        let src: Box<dyn BlobFile> = match self.l1.open(id, false) {
+            Err(Error::NotFound) if size == 0 => {
+                self.create_empty_l1(id)?;
+                self.l1.open(id, false)?
+            }
+            r => r?,
+        };
+        // The slots are read whole, also where L1 reports a hole: a hole
+        // costs no device I/O, and some filesystems had bugs that reported
+        // fresh data as a hole. A slot holds data if a byte is not zero.
+        let range = |s: u64| (s * SLOT_SIZE, ((s + 1) * SLOT_SIZE).min(size));
+        let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(slots.len());
+        let mut w = Written::default();
+        for &s in slots {
+            let (a, b) = range(s);
+            let mut buf = vec![0u8; b.saturating_sub(a) as usize];
+            let mut got = 0;
+            while got < buf.len() {
+                let n = src.read_at(&mut buf[got..], a + got as u64)?;
+                if n == 0 {
+                    // L1 is shorter than the metadata says (a write in
+                    // progress): the rest reads as zeros, and the write
+                    // marks the slot dirty again.
+                    break;
+                }
+                got += n;
+            }
+            w.data.push(buf.iter().any(|&x| x != 0));
+            bufs.push(buf);
+        }
+        drop(src);
+        let io = w.data.iter().zip(maybe).any(|(d, m)| *d || *m);
+        if !io && cell.lock().l2_len == Some(size) {
+            // Zeros where L2 has none: nothing to write.
+            return Ok(w);
+        }
+        claim.check()?;
+        let dst = self.l2_target(claim, cell, l2)?;
+        // The length first: growing the L2 blob rewrites the encrypted
+        // tail at its old length, which lies in a chunk that is dirty (see
+        // the crate docs). The slot writes then never grow it.
+        self.set_l2_len(claim, cell, &*dst)?;
+        // Readers take from L2 only chunks with the `l2` bit: they must see
+        // the old bytes or the new ones of a slot, not a mix.
+        let _rewrite = if in_l2 && io {
             Some(self.lock_rewrite(claim, cell)?)
         } else {
             None
         };
-        // The length first: growing the L2 blob rewrites the encrypted
-        // tail at its old length, which lies in a chunk that is dirty (see
-        // the crate docs). The chunk write then never grows it.
-        if old_len != size {
-            dst.set_len(size)?;
-        }
-        // A hole chunk past the old L2 length is a hole of the L2 blob now
-        // (both stores leave growth sparse). Inside it, L2 may hold bytes
-        // of an earlier upload: punch them, or write the zeros where L2
-        // cannot punch.
-        let mut write = !hole;
-        if hole && a < old_len {
-            match dst.punch_hole(a, b - a) {
-                Ok(()) => {}
-                Err(Error::Unsupported) => write = true,
-                Err(e) => return Err(e),
-            }
-        }
-        let mut off = 0usize;
-        while write && off < buf.len() {
+        for (i, &s) in slots.iter().enumerate() {
             claim.check()?;
-            let n = (buf.len() - off).min(COPY_BUF);
-            dst.write_at(&buf[off..off + n], a + off as u64)?;
-            off += n;
-        }
-        // The bytes are in place: readers may go on while they are synced.
-        drop(rewrite.take());
-        dst.sync()?;
-        let mut st = cell.lock();
-        let unchanged = k < st.map.count()
-            && st.mem[k as usize].gen == gen
-            && st.mem[k as usize].writing == 0
-            && st.map.dirty.get(k);
-        if !unchanged {
-            debug!("tier: chunk {k} of blob {id} was written during its upload, stays dirty");
-            if let Some(m) = &self.metrics {
-                // Like a whole-blob upload that raced a write: the bytes
-                // reached L2 and count, and the chunk stays dirty.
-                m.upload(id, if write { b - a } else { 0 }, started.elapsed(), true);
-            }
-            return Ok(ChunkUpload::Skipped);
-        }
-        // The chunk was in this L2 blob already: written again after its
-        // upload. A fresh L2 blob has no chunk yet.
-        let again = !fresh && st.map.l2.get(k);
-        st.map.l2.set(k, true);
-        st.map.dirty.set(k, false);
-        let seq = self.upload_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        st.mem[k as usize].uploaded = seq;
-        st.mem[k as usize].hole_deferred = false;
-        if let Err(e) = self.meta.write_chunks_hashed(id, &st.map, &[(k, digest)]) {
-            // Unknown whether it was written. L2 has the data, so a clean
-            // chunk in the metadata is right for now; but a later write
-            // must mark it dirty there again, which it only does for a
-            // chunk that is clean in memory, or for a cell with unsaved
-            // bits. Dirty again in memory, so nothing punches it on this
-            // run, and unsaved, so the metadata gets the dirty bit back.
-            st.map.dirty.set(k, true);
-            cell.unsaved.store(true, Ordering::SeqCst);
-            return Err(e);
-        }
-        drop(st);
-        if again {
-            if let Some(m) = &self.metrics {
-                m.chunk_reuploaded(id);
+            let (a, b) = range(s);
+            if w.data[i] {
+                dst.write_at(&bufs[i], a)?;
+                w.bytes += b - a;
+                w.again += u64::from(maybe[i]);
+            } else if maybe[i] && b > a {
+                // Zeros now where L2 had data: a hole there too. Where L2
+                // cannot punch, the old bytes stay; the `data` bit, clear
+                // once the chunk is clean, makes reads return zeros.
+                match dst.punch_hole(a, b - a) {
+                    Ok(()) | Err(Error::Unsupported) => {}
+                    Err(e) => return Err(e),
+                }
             }
         }
-        Ok(ChunkUpload::Clean(if write { b - a } else { 0 }))
+        Ok(w)
     }
 
     // -- second eviction stage -------------------------------------------------
@@ -1734,6 +2164,8 @@ impl Tier {
         if free >= target {
             return Ok(0);
         }
+        // Uploaded chunks that wait for a sync point: punchable after it.
+        let _ = self.sync_pending(SyncReason::Evict, false);
         let mut punched = 0u64;
         for (c, _) in self.meta.punch_candidates(crate::EVICT_BATCH)? {
             if free >= target || self.stopping() {
@@ -2082,69 +2514,206 @@ impl Tier {
     }
 }
 
-/// The digest of the plaintext of a chunk ([`ChunkHash`]): the first 16
-/// bytes of its SHA-256.
-pub(crate) fn chunk_digest(data: &[u8]) -> ChunkHash {
-    let full = Sha256::digest(data);
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&full[..16]);
-    out
+/// How a read from L2 treats one slot (see the crate docs, "Slots").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlotRead {
+    /// Read L2 as it is: the chunk is dirty or unchecked, so its bits say
+    /// nothing.
+    AsIs,
+    /// Zeros, without a read of L2 (`ChunkMap::known_zero`).
+    Zero,
+    /// Read L2; the slot must not read as a hole
+    /// (`ChunkMap::expects_data`).
+    Data,
 }
 
-/// Computes the digests of the chunks of a blob from its bytes in order,
-/// for a whole-blob upload.
-pub(crate) struct ChunkHasher {
-    geometry: Geometry,
-    /// Chunk being hashed, and where it ends.
-    idx: u64,
-    end: u64,
+/// The reads from L2 of a byte range, slot by slot, up to the length of
+/// the blob. Made from the chunk bits under the cell lock, used after.
+pub(crate) struct SlotPlan {
+    first: u64,
+    kinds: Vec<SlotRead>,
+    size: u64,
+}
+
+impl SlotPlan {
+    pub(crate) fn new(map: &ChunkMap, off: u64, len: u64) -> Self {
+        let end = off.saturating_add(len).min(map.size);
+        let first = off / SLOT_SIZE;
+        let mut kinds = Vec::new();
+        if off < end {
+            for s in first..=(end - 1) / SLOT_SIZE {
+                kinds.push(if map.expects_data(s) {
+                    SlotRead::Data
+                } else if map.known_zero(s) {
+                    SlotRead::Zero
+                } else {
+                    SlotRead::AsIs
+                });
+            }
+        }
+        SlotPlan {
+            first,
+            kinds,
+            size: map.size,
+        }
+    }
+
+    fn kind(&self, s: u64) -> SlotRead {
+        s.checked_sub(self.first)
+            .and_then(|i| self.kinds.get(i as usize).copied())
+            .unwrap_or(SlotRead::AsIs)
+    }
+}
+
+/// Why `read_planned` failed.
+pub(crate) enum PlanErr {
+    Io(Error),
+    /// The slot has data, and L2 returned a hole for it.
+    Hole(u64),
+}
+
+impl PlanErr {
+    /// The error for the caller. A hole is logged and counted
+    /// (`slot_hole_errors_total`) and fails as `Error::Corrupt` (`EIO`).
+    pub(crate) fn into_error(self, tier: Option<&Tier>, id: BlobId) -> Error {
+        match self {
+            PlanErr::Io(e) => e,
+            PlanErr::Hole(s) => hole_error(tier.and_then(|t| t.metrics.as_deref()), id, s),
+        }
+    }
+}
+
+impl From<Error> for PlanErr {
+    fn from(e: Error) -> Self {
+        PlanErr::Io(e)
+    }
+}
+
+/// The error of a slot `s` of blob `id` that has data and reads as a hole
+/// from L2: logged and counted.
+pub(crate) fn hole_error(m: Option<&Metrics>, id: BlobId, s: u64) -> Error {
+    error!("tier: slot {s} of blob {id} reads as a hole from L2, but it was uploaded with data");
+    if let Some(m) = m {
+        m.slot_hole_error(id);
+    }
+    Error::Corrupt(format!(
+        "slot {s} of blob {id} in L2 is a hole, but it was uploaded with data"
+    ))
+}
+
+/// Reads `buf` at `off` from the L2 file `f` as `plan` says: zeros for
+/// `Zero` slots without a read, the bytes of L2 for the others. A `Data`
+/// slot whose bytes read as zeros, or that the file ends in, is read again
+/// whole: if all of it is zeros, or the file ends in it, it is a hole and
+/// the read fails with `PlanErr::Hole`. Returns the bytes read, fewer only
+/// at the end of the blob or of `f`.
+pub(crate) fn read_planned(
+    f: &dyn BlobFile,
+    plan: &SlotPlan,
+    buf: &mut [u8],
+    off: u64,
+) -> std::result::Result<usize, PlanErr> {
+    if plan.kinds.iter().all(|k| *k == SlotRead::AsIs) {
+        return Ok(f.read_at(buf, off)?);
+    }
+    let end = off.saturating_add(buf.len() as u64).min(plan.size);
+    let mut pos = off;
+    while pos < end {
+        let reads = plan.kind(pos / SLOT_SIZE) != SlotRead::Zero;
+        let mut stop = (pos / SLOT_SIZE + 1).saturating_mul(SLOT_SIZE).min(end);
+        while stop < end && (plan.kind(stop / SLOT_SIZE) != SlotRead::Zero) == reads {
+            stop = (stop / SLOT_SIZE + 1).saturating_mul(SLOT_SIZE).min(end);
+        }
+        let (a, b) = ((pos - off) as usize, (stop - off) as usize);
+        if !reads {
+            buf[a..b].fill(0);
+            pos = stop;
+            continue;
+        }
+        let mut got = 0usize;
+        while a + got < b {
+            let n = f.read_at(&mut buf[a + got..b], pos + got as u64)?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        let have = pos + got as u64;
+        for s in pos / SLOT_SIZE..=(stop - 1) / SLOT_SIZE {
+            if plan.kind(s) != SlotRead::Data {
+                continue;
+            }
+            let sa = (s * SLOT_SIZE).max(pos);
+            let sb = ((s + 1) * SLOT_SIZE).min(stop);
+            let short = have < sb;
+            let zeros = buf[(sa - off) as usize..(have.clamp(sa, sb) - off) as usize]
+                .iter()
+                .all(|&x| x == 0);
+            if (short || zeros) && slot_is_hole(f, s, plan.size)? {
+                return Err(PlanErr::Hole(s));
+            }
+        }
+        if have < stop {
+            return Ok((have - off) as usize);
+        }
+        pos = stop;
+    }
+    Ok((end.max(off) - off) as usize)
+}
+
+/// Slot `s` of `f` (a blob of `size` bytes) reads as zeros as a whole, or
+/// `f` ends before the end of the slot.
+fn slot_is_hole(f: &dyn BlobFile, s: u64, size: u64) -> Result<bool> {
+    let a = s * SLOT_SIZE;
+    let b = ((s + 1) * SLOT_SIZE).min(size);
+    let mut buf = vec![0u8; b.saturating_sub(a) as usize];
+    let mut got = 0;
+    while got < buf.len() {
+        let n = f.read_at(&mut buf[got..], a + got as u64)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        got += n;
+    }
+    Ok(buf.iter().all(|&x| x == 0))
+}
+
+/// The `data` bits of a blob from its bytes in order, for a whole-blob
+/// upload: a slot has data if some byte of it is not zero.
+pub(crate) struct SlotScanner {
     pos: u64,
-    h: Sha256,
-    out: Vec<(u64, ChunkHash)>,
+    bits: Bits,
 }
 
-impl ChunkHasher {
-    pub(crate) fn new(geometry: Geometry) -> Self {
-        ChunkHasher {
-            geometry,
-            idx: 0,
-            end: geometry.range(0).1,
+impl SlotScanner {
+    pub(crate) fn new(size: u64) -> Self {
+        SlotScanner {
             pos: 0,
-            h: Sha256::new(),
-            out: Vec::new(),
+            bits: Bits::new(slot_count(size), false),
         }
     }
 
     /// The next bytes of the blob.
     pub(crate) fn update(&mut self, mut data: &[u8]) {
         while !data.is_empty() {
-            let room = (self.end - self.pos) as usize;
+            let s = self.pos / SLOT_SIZE;
+            if s >= self.bits.len() {
+                self.bits.resize(s + 1, false);
+            }
+            let room = ((s + 1) * SLOT_SIZE - self.pos) as usize;
             let n = room.min(data.len());
-            self.h.update(&data[..n]);
+            if !self.bits.get(s) && data[..n].iter().any(|&x| x != 0) {
+                self.bits.set(s, true);
+            }
             self.pos += n as u64;
             data = &data[n..];
-            if self.pos == self.end {
-                self.next_chunk();
-            }
         }
     }
 
-    fn next_chunk(&mut self) {
-        let h = std::mem::replace(&mut self.h, Sha256::new());
-        let mut out = [0u8; 16];
-        out.copy_from_slice(&h.finalize()[..16]);
-        self.out.push((self.idx, out));
-        self.idx += 1;
-        self.end = self.geometry.range(self.idx).1;
-    }
-
-    /// The digests of every chunk of the bytes seen so far (the last chunk
-    /// may be short; an empty blob has one empty chunk).
-    pub(crate) fn finish(mut self) -> Vec<(u64, ChunkHash)> {
-        if self.pos > self.geometry.range(self.idx).0 || self.out.is_empty() {
-            self.next_chunk();
-        }
-        self.out
+    /// The bits of a blob of `len` bytes (the bytes seen so far).
+    pub(crate) fn finish(mut self, len: u64) -> Bits {
+        self.bits.resize(slot_count(len), false);
+        self.bits
     }
 }
 

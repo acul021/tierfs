@@ -23,6 +23,16 @@
 //! Whole-blob operations (fetch, eviction, whole uploads) change all bits at
 //! once with [`ChunkMap::apply`]. A size change follows
 //! [`ChunkMap::resize`].
+//!
+//! Slots. Below the chunks, a blob is split into slots of [`SLOT_SIZE`]
+//! (64 KiB, the plaintext chunks of the encrypted store). The map has one
+//! `data` bit per slot: the slot was uploaded to L2 with data (a slot of
+//! zeros is uploaded as a hole and has no bit). The bits of a clean chunk
+//! describe its L2 copy; those of a dirty chunk say nothing. A chunk whose
+//! `unchecked` bit is set has unknown data bits (it was uploaded before the
+//! bits existed): nothing is checked for it until its next upload. Slots
+//! do not depend on the chunk geometry, so a change of the geometry keeps
+//! the bits.
 
 use crate::LayerUpdate;
 
@@ -36,6 +46,16 @@ pub const CHUNK_SIZE: u64 = 4 << 20;
 /// split one.
 pub const CHUNK_ALIGN: u64 = 64 << 10;
 
+/// Size of a slot: the unit of a chunk upload and of the `data` bits of a
+/// [`ChunkMap`]. The same as [`CHUNK_ALIGN`], so a chunk holds whole slots
+/// (the last chunk of a blob may end inside its last slot).
+pub const SLOT_SIZE: u64 = CHUNK_ALIGN;
+
+/// Number of slots of a blob of `len` bytes (0 for an empty blob).
+pub fn slot_count(len: u64) -> u64 {
+    len.div_ceil(SLOT_SIZE)
+}
+
 /// Largest file size tierfs accepts: 16 TiB. A write or truncation beyond
 /// it fails with `EFBIG` ([`crate::Error::FileTooBig`]). The chunk bits
 /// grow with the size (3 bits per chunk in the metadata, and about 50 bytes
@@ -43,11 +63,6 @@ pub const CHUNK_ALIGN: u64 = 64 << 10;
 /// without a limit a `truncate` to an exabyte would exhaust the memory.
 /// At this limit a blob has 4 Mi chunks.
 pub const MAX_FILE_SIZE: u64 = 1 << 44;
-
-/// Digest of the plaintext of one chunk as it was uploaded to L2: the
-/// first 16 bytes of its SHA-256. The tier engine stores it with the upload
-/// and checks it when it reads the whole chunk back from L2.
-pub type ChunkHash = [u8; 16];
 
 /// How a blob is split into chunks. Stored per blob, so that a later
 /// version can give blobs different geometries without a schema change.
@@ -125,6 +140,18 @@ impl Geometry {
     pub fn span(&self, start: u64, end: u64) -> Option<(u64, u64)> {
         (end > start).then(|| (self.index(start), self.index(end - 1)))
     }
+
+    /// Slots `first..end` of chunk `i`, not limited by any length.
+    pub fn slots(&self, i: u64) -> (u64, u64) {
+        let (s, e) = self.range(i);
+        (s / SLOT_SIZE, e / SLOT_SIZE)
+    }
+
+    /// Slots per chunk of the full size (chunk 0 of a geometry with an
+    /// offset has fewer).
+    pub fn slots_per_chunk(&self) -> u64 {
+        self.size / SLOT_SIZE
+    }
 }
 
 /// A fixed-length bitmap.
@@ -200,6 +227,40 @@ impl Bits {
         self.count_ones() == self.len
     }
 
+    /// True if some bit of `a..b` is set (bits past the end count as
+    /// clear).
+    pub fn any_in(&self, a: u64, b: u64) -> bool {
+        (a..b.min(self.len)).any(|i| self.get(i))
+    }
+
+    /// True if every bit of `a..b` is set (an empty range counts as set).
+    pub fn all_in(&self, a: u64, b: u64) -> bool {
+        b <= self.len && (a..b).all(|i| self.get(i))
+    }
+
+    /// Sets the bits `a..b` (past the end ignored).
+    pub fn set_range(&mut self, a: u64, b: u64, v: bool) {
+        for i in a..b.min(self.len) {
+            self.set(i, v);
+        }
+    }
+
+    /// Bits `a..b` as a bitmap of their own (bits past the end are clear).
+    pub fn slice(&self, a: u64, b: u64) -> Bits {
+        let mut out = Bits::new(b.saturating_sub(a), false);
+        for i in a..b.min(self.len) {
+            out.set(i - a, self.get(i));
+        }
+        out
+    }
+
+    /// Copies `src` into the bits from `at` on (past the end ignored).
+    pub fn put(&mut self, at: u64, src: &Bits) {
+        for i in 0..src.len() {
+            self.set(at + i, src.get(i));
+        }
+    }
+
     /// Little-endian bytes, `len.div_ceil(8)` of them.
     pub fn to_bytes(&self) -> Vec<u8> {
         let n = self.len.div_ceil(8) as usize;
@@ -245,11 +306,19 @@ pub struct ChunkMap {
     pub l1: Bits,
     pub l2: Bits,
     pub dirty: Bits,
+    /// One bit per chunk: its `data` bits are unknown (see the module
+    /// docs).
+    pub unchecked: Bits,
+    /// One bit per slot ([`slot_count`] of `size`): the slot was uploaded
+    /// with data. Meaningful for clean chunks that are not `unchecked`.
+    pub data: Bits,
 }
 
 impl ChunkMap {
     /// A map whose chunks all have the same bits, as a blob had before the
-    /// chunk model (or as a whole-blob operation leaves it).
+    /// chunk model (or as a whole-blob operation leaves it). No `data`
+    /// bit is set, and the chunks with an L2 copy are `unchecked`: nothing
+    /// says which of their slots hold data.
     pub fn uniform(size: u64, geometry: Geometry, in_l1: bool, in_l2: bool, dirty: bool) -> Self {
         let n = geometry.count(size);
         ChunkMap {
@@ -258,7 +327,48 @@ impl ChunkMap {
             l1: Bits::new(n, in_l1),
             l2: Bits::new(n, in_l2),
             dirty: Bits::new(n, dirty),
+            unchecked: Bits::new(n, in_l2),
+            data: Bits::new(slot_count(size), false),
         }
+    }
+
+    /// Slots `first..end` of chunk `i` that lie inside the blob.
+    pub fn chunk_slots(&self, i: u64) -> (u64, u64) {
+        let (a, b) = self.geometry.slots(i);
+        let n = slot_count(self.size);
+        (a.min(n), b.min(n))
+    }
+
+    /// The `data` bits of chunk `i`, one per slot of the chunk's full size
+    /// (bits past the end of the blob are clear).
+    pub fn chunk_data(&self, i: u64) -> Bits {
+        let (a, b) = self.geometry.slots(i);
+        self.data.slice(a, b)
+    }
+
+    /// Sets the `data` bits of chunk `i` from `bits` (one per slot of the
+    /// chunk; bits past the end of the blob are ignored).
+    pub fn set_chunk_data(&mut self, i: u64, bits: &Bits) {
+        let (a, b) = self.chunk_slots(i);
+        for s in a..b {
+            self.data.set(s, bits.get(s - a));
+        }
+    }
+
+    /// Slot `s` holds data that a read from L2 must find: its chunk is
+    /// clean and checked, and its `data` bit is set.
+    pub fn expects_data(&self, s: u64) -> bool {
+        let i = self.geometry.index(s * SLOT_SIZE);
+        self.data.get(s) && !self.dirty.get(i) && !self.unchecked.get(i)
+    }
+
+    /// Slot `s` reads as zeros without a look at L2: its chunk is clean
+    /// and checked, and its `data` bit is clear. L2 may hold old bytes
+    /// there (an upload before a crash, or of a slot that became zeros),
+    /// which the bits say are not the file's.
+    pub fn known_zero(&self, s: u64) -> bool {
+        let i = self.geometry.index(s * SLOT_SIZE);
+        !self.data.get(s) && !self.dirty.get(i) && !self.unchecked.get(i)
     }
 
     /// Number of chunks.
@@ -367,6 +477,8 @@ impl ChunkMap {
         self.l1.resize(n, true);
         self.l2.resize(n, false);
         self.dirty.resize(n, true);
+        self.unchecked.resize(n, false);
+        self.data.resize(slot_count(new), false);
         self.size = new;
         let b = Self::boundary(self.geometry, old, new);
         if self.l1.get(b) {
@@ -561,6 +673,55 @@ mod tests {
         m.l1.fill(false);
         m.restore_l1(&saved);
         assert!(m.l1.get(0) && m.l1.get(1) && m.l1.get(2));
+    }
+
+    #[test]
+    fn slots_follow_the_size_and_the_geometry() {
+        let s = SLOT_SIZE;
+        assert_eq!(
+            (
+                slot_count(0),
+                slot_count(1),
+                slot_count(s),
+                slot_count(s + 1)
+            ),
+            (0, 1, 1, 2)
+        );
+        let mut m = ChunkMap::uniform(M + 10, Geometry::DEFAULT, true, false, true);
+        assert_eq!(m.data.len(), 65);
+        assert_eq!(m.chunk_slots(0), (0, 64));
+        assert_eq!(m.chunk_slots(1), (64, 65));
+        assert!(!m.unchecked.any());
+        // A clean, checked chunk: bits decide; dirty or unchecked: nothing.
+        m.dirty.set(0, false);
+        m.data.set(3, true);
+        assert!(m.expects_data(3) && !m.known_zero(3));
+        assert!(m.known_zero(4) && !m.expects_data(4));
+        m.unchecked.set(0, true);
+        assert!(!m.expects_data(3) && !m.known_zero(4));
+        assert!(!m.expects_data(64) && !m.known_zero(64), "dirty chunk");
+        // A shrink drops the bits past the end, a growth adds clear ones.
+        m.resize(4 * s);
+        assert_eq!(m.data.len(), 4);
+        assert!(m.data.get(3));
+        m.resize(2 * M);
+        assert_eq!(m.data.len(), 128);
+        assert!(!m.data.get(64) && m.unchecked.len() == 2 && !m.unchecked.get(1));
+        // Chunk 0 of a geometry with an offset holds fewer slots.
+        let g = Geometry {
+            size: M,
+            offset: 2 * s,
+        };
+        assert_eq!(g.slots(0), (0, 2));
+        assert_eq!(g.slots(1), (2, 66));
+        let mut m = ChunkMap::uniform(M, g, true, true, false);
+        let mut bits = Bits::new(64, false);
+        bits.set(0, true);
+        bits.set(63, true);
+        m.set_chunk_data(1, &bits);
+        assert!(m.data.get(2) && !m.data.get(63));
+        assert_eq!(m.chunk_data(1).count_ones(), 1, "past the end");
+        assert!(m.unchecked.all(), "uniform: chunks in L2 are unchecked");
     }
 
     #[test]

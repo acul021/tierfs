@@ -21,21 +21,22 @@
 //!   `fetch_workers = 2`, `evict_interval = "30s"`, `episode_gap = "60s"`,
 //!   `admit_window = "30m"`, `admit_bytes = "64M"`,
 //!   `max_fetch_fraction = 0.25`, `chunk_quiet = "45s"`,
-//!   `chunk_hole_wait = "30m"`, `write_wait_timeout = "3m"`. `episode_gap`, `admit_window`,
+//!   `sync_max_bytes = "1G"`, `sync_max_age = "10m"`,
+//!   `write_wait_timeout = "3m"`. `episode_gap`, `admit_window`,
 //!   `admit_bytes` and `max_fetch_fraction` steer when a read of a blob that
 //!   is not in L1 fetches the whole blob (see [`TieringConfig`]).
 //!   `episode_gap` must be greater than 0, `admit_window` at least
 //!   `episode_gap`, and `max_fetch_fraction` in (0, 1]. `chunk_quiet`
-//!   must be greater than 0. `chunk_hole_wait`: an early chunk that still
-//!   has holes in L1 waits until it was not written for this long; the
-//!   last chunk of a file that ends inside the chunk waits too, but only
-//!   while a handle that wrote to the file is open. `chunk_hole_wait =
-//!   "0s"` uploads quiet chunks early even while they have holes. `write_wait_timeout` must be
-//!   greater than 0 and at most 15 minutes.
+//!   must be greater than 0. `sync_max_bytes` and `sync_max_age` bound the
+//!   uploads of a file that wait for a sync point; both must be greater
+//!   than 0. `write_wait_timeout` must be greater than 0 and at most 15
+//!   minutes. `chunk_hole_wait` is deprecated and ignored (0.3.0 uploads
+//!   slots, so a chunk with holes no longer waits); it is accepted with a
+//!   warning ([`Config::deprecated`]).
 //! - `[[rule]] upload_early`: `false`. With `true`, files under the rule
-//!   are uploaded chunk by chunk while they are still being written (each
-//!   chunk once it was not written for `chunk_quiet`), also under a pinned
-//!   rule. It needs `[l2]`.
+//!   are uploaded slot by slot while they are still being written (each
+//!   64 KiB slot once it was not written for `chunk_quiet`), also under a
+//!   pinned rule. It needs `[l2]`.
 //! - `[[rule]] name`: the rule path. The name is the value of the `rule`
 //!   label of the metrics. Paths that no rule matches use `rule="default"`.
 //!   Names must be unique, not blank, at most 64 characters, and
@@ -79,6 +80,9 @@ pub struct Config {
     /// only place the default policy is stored: use
     /// `rules.default_policy()`.
     pub rules: Rules,
+    /// Warnings about deprecated keys that the config used. The daemon
+    /// logs them at startup.
+    pub deprecated: Vec<String>,
 }
 
 /// The local layer.
@@ -130,15 +134,15 @@ pub struct TieringConfig {
     /// A read never fetches a blob larger than this fraction of the L1
     /// filesystem's total size. In (0, 1].
     pub max_fetch_fraction: f64,
-    /// A chunk of a file under an `upload_early` rule is uploaded once it
+    /// A slot of a file under an `upload_early` rule is uploaded once it
     /// was not written for this long.
     pub chunk_quiet: Duration,
-    /// Such a chunk that still has holes in L1 (the file is written out of
-    /// order) waits until it was not written for this long, unless L1
-    /// runs short of space. The last chunk of a file that ends inside the
-    /// chunk counts as one with a hole only while a handle that wrote to
-    /// the file is open. 0: it does not wait for its holes.
-    pub chunk_hole_wait: Duration,
+    /// A file gets a sync point (L2 and L1 synced, the uploaded chunks
+    /// marked clean) once the uploads since its last one wrote this many
+    /// bytes ...
+    pub sync_max_bytes: u64,
+    /// ... or the first of them is this old.
+    pub sync_max_age: Duration,
     /// How long a write waits for L1 space before it fails.
     pub write_wait_timeout: Duration,
 }
@@ -155,7 +159,8 @@ impl Default for TieringConfig {
             admit_bytes: 64 << 20,
             max_fetch_fraction: 0.25,
             chunk_quiet: Duration::from_secs(45),
-            chunk_hole_wait: Duration::from_secs(30 * 60),
+            sync_max_bytes: 1 << 30,
+            sync_max_age: Duration::from_secs(10 * 60),
             write_wait_timeout: Duration::from_secs(180),
         }
     }
@@ -395,7 +400,10 @@ struct RawTiering {
     admit_bytes: Option<RawSize>,
     max_fetch_fraction: Option<RawNumber>,
     chunk_quiet: Option<String>,
+    /// Deprecated, ignored.
     chunk_hole_wait: Option<String>,
+    sync_max_bytes: Option<RawSize>,
+    sync_max_age: Option<String>,
     write_wait_timeout: Option<String>,
 }
 
@@ -530,6 +538,7 @@ impl RawConfig {
         };
 
         // Tiering
+        let mut deprecated = Vec::new();
         let defaults = TieringConfig::default();
         let tiering = match self.tiering {
             None => defaults,
@@ -600,11 +609,32 @@ impl RawConfig {
                     // that is still at work, and again after every write.
                     return Err(invalid("tiering.chunk_quiet must be greater than 0"));
                 }
-                let chunk_hole_wait = match raw.chunk_hole_wait {
+                if let Some(s) = raw.chunk_hole_wait {
+                    parse_duration(&s)
+                        .map_err(|m| invalid(format!("tiering.chunk_hole_wait: {m}")))?;
+                    deprecated.push(
+                        "tiering.chunk_hole_wait is deprecated and ignored: early uploads \
+                         take each slot once it is quiet, so a chunk with holes no longer \
+                         waits; remove the key"
+                            .to_string(),
+                    );
+                }
+                let sync_max_bytes = raw
+                    .sync_max_bytes
+                    .map(|s| s.to_bytes("tiering.sync_max_bytes"))
+                    .transpose()?
+                    .unwrap_or(defaults.sync_max_bytes);
+                if sync_max_bytes == 0 {
+                    return Err(invalid("tiering.sync_max_bytes must be greater than 0"));
+                }
+                let sync_max_age = match raw.sync_max_age {
                     Some(s) => parse_duration(&s)
-                        .map_err(|m| invalid(format!("tiering.chunk_hole_wait: {m}")))?,
-                    None => defaults.chunk_hole_wait,
+                        .map_err(|m| invalid(format!("tiering.sync_max_age: {m}")))?,
+                    None => defaults.sync_max_age,
                 };
+                if sync_max_age.is_zero() {
+                    return Err(invalid("tiering.sync_max_age must be greater than 0"));
+                }
                 let write_wait_timeout = match raw.write_wait_timeout {
                     Some(s) => parse_duration(&s)
                         .map_err(|m| invalid(format!("tiering.write_wait_timeout: {m}")))?,
@@ -628,7 +658,8 @@ impl RawConfig {
                     admit_bytes,
                     max_fetch_fraction,
                     chunk_quiet,
-                    chunk_hole_wait,
+                    sync_max_bytes,
+                    sync_max_age,
                     write_wait_timeout,
                 }
             }
@@ -679,6 +710,7 @@ impl RawConfig {
             l2,
             tiering,
             rules,
+            deprecated,
         })
     }
 }
@@ -1013,16 +1045,33 @@ path = "/srv/tierfs/l1"
         .unwrap();
         assert_eq!(c.tiering.chunk_quiet, Duration::from_secs(5));
         assert_eq!(c.tiering.write_wait_timeout, Duration::from_secs(10));
-        assert_eq!(c.tiering.chunk_hole_wait, Duration::from_secs(30 * 60));
+        assert!(c.deprecated.is_empty());
+        // The deprecated key is accepted with a warning, and ignored.
         let c = parse(&example_with(
             "max_fetch_fraction = 0.25",
             "max_fetch_fraction = 0.25\nchunk_hole_wait = \"0s\"",
         ))
         .unwrap();
-        assert_eq!(c.tiering.chunk_hole_wait, Duration::ZERO);
+        assert_eq!(c.deprecated.len(), 1);
+        assert!(c.deprecated[0].contains("chunk_hole_wait"));
         assert_invalid(
             &example_with("max_fetch_fraction = 0.25", "chunk_hole_wait = \"soon\""),
             "chunk_hole_wait",
+        );
+        let c = parse(&example_with(
+            "max_fetch_fraction = 0.25",
+            "max_fetch_fraction = 0.25\nsync_max_bytes = \"256M\"\nsync_max_age = \"30s\"",
+        ))
+        .unwrap();
+        assert_eq!(c.tiering.sync_max_bytes, 256 << 20);
+        assert_eq!(c.tiering.sync_max_age, Duration::from_secs(30));
+        assert_invalid(
+            &example_with("max_fetch_fraction = 0.25", "sync_max_bytes = 0"),
+            "sync_max_bytes",
+        );
+        assert_invalid(
+            &example_with("max_fetch_fraction = 0.25", "sync_max_age = \"0s\""),
+            "sync_max_age",
         );
         assert_invalid(
             &example_with("max_fetch_fraction = 0.25", "chunk_quiet = \"x\""),
@@ -1103,7 +1152,8 @@ path = "/srv/tierfs/l1"
                 admit_bytes: 64 << 20,
                 max_fetch_fraction: 0.25,
                 chunk_quiet: Duration::from_secs(45),
-                chunk_hole_wait: Duration::from_secs(30 * 60),
+                sync_max_bytes: 1 << 30,
+                sync_max_age: Duration::from_secs(600),
                 write_wait_timeout: Duration::from_secs(180),
             }
         );

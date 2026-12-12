@@ -433,8 +433,6 @@ struct MetaInner {
     maps: HashMap<BlobId, ChunkMap>,
     /// Inodes under an `upload_early` rule.
     early: HashSet<Ino>,
-    /// Chunk digests per blob.
-    hashes: HashMap<BlobId, HashMap<u64, tierfs_core::ChunkHash>>,
 }
 
 impl MetaInner {
@@ -527,6 +525,10 @@ struct FakeMeta {
     after_punch_allowed: Mutex<Option<(usize, Hook)>>,
     /// Calls of `make_durable`.
     durable: AtomicUsize,
+    /// Chunks whose slot bits `write_chunks_slots` stored.
+    slot_commits: AtomicUsize,
+    /// `write_chunks_slots` fails without a change while set.
+    fail_slot_commits: AtomicBool,
     /// `make_durable` fails while set.
     fail_durable: AtomicBool,
 }
@@ -792,32 +794,13 @@ impl MetaStore for FakeMeta {
         }
         Ok(())
     }
-    fn write_chunks_hashed(
-        &self,
-        id: BlobId,
-        map: &ChunkMap,
-        hashes: &[(u64, tierfs_core::ChunkHash)],
-    ) -> Result<()> {
-        self.write_chunks(id, map, None)?;
-        self.set_chunk_hashes(id, hashes)
-    }
-    fn set_chunk_hashes(&self, id: BlobId, hashes: &[(u64, tierfs_core::ChunkHash)]) -> Result<()> {
-        let mut s = lock(&self.s);
-        let n = s.map_mut(id).ok_or(Error::NotFound)?.count();
-        let e = s.hashes.entry(id).or_default();
-        for (i, h) in hashes {
-            if *i < n {
-                e.insert(*i, *h);
-            }
+    fn write_chunks_slots(&self, id: BlobId, map: &ChunkMap, chunks: &[u64]) -> Result<()> {
+        if self.fail_slot_commits.load(Ordering::SeqCst) {
+            return Err(Error::Other("injected write_chunks_slots failure".into()));
         }
+        self.write_chunks(id, map, None)?;
+        self.slot_commits.fetch_add(chunks.len(), Ordering::SeqCst);
         Ok(())
-    }
-    fn chunk_hashes(&self, id: BlobId) -> Result<HashMap<u64, tierfs_core::ChunkHash>> {
-        let mut s = lock(&self.s);
-        let n = s.map_mut(id).ok_or(Error::NotFound)?.count();
-        let mut h = s.hashes.get(&id).cloned().unwrap_or_default();
-        h.retain(|i, _| *i < n);
-        Ok(h)
     }
     fn early_upload_candidates(
         &self,
@@ -1015,9 +998,8 @@ fn cfg() -> TierConfig {
         admit_bytes: 0,
         max_fetch_fraction: 1.0,
         chunk_quiet: Duration::ZERO,
-        // Early uploads take chunks with holes at once, as before
-        // `chunk_hole_wait`. Its tests set their own.
-        chunk_hole_wait: Duration::ZERO,
+        sync_max_bytes: 1 << 30,
+        sync_max_age: Duration::from_secs(600),
         write_wait_timeout: Duration::from_secs(5),
     }
 }
@@ -4738,8 +4720,9 @@ fn failed_l2_reopen_fails_the_read_instead_of_serving_old_bytes() {
 }
 
 mod chunks;
-mod holes;
 mod noop;
+mod slots;
+mod sync;
 
 #[test]
 fn an_eviction_with_open_readers_does_not_wait_for_the_table_of_states() {

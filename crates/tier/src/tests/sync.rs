@@ -1,0 +1,305 @@
+//! Tests of the sync points: uploads that wait for one, the reasons that
+//! run one, the order of their steps against punches, failures at each
+//! step, and crashes before and after one.
+
+use super::slots::{dirty, early_empty, pattern, sparse_env, value};
+use super::*;
+use crate::chunked::SyncStep;
+use tierfs_metrics::SyncReason;
+
+const C: u64 = tierfs_core::CHUNK_SIZE;
+const CU: usize = C as usize;
+const E: BlobId = BlobId(0xe);
+const EINO: Ino = 7;
+const UPLOADED: &str = "tierfs_slots_uploaded_total{rule=\"default\"}";
+
+fn syncs(m: &Metrics, reason: SyncReason) -> u64 {
+    value(
+        m,
+        &format!("tierfs_sync_points_total{{reason=\"{}\"}}", reason.as_str()),
+    )
+}
+
+/// Counts the syncs of a store.
+fn count_syncs(s: &MemStore) -> Arc<AtomicUsize> {
+    let n = Arc::new(AtomicUsize::new(0));
+    let n2 = Arc::clone(&n);
+    *lock(&s.s.on_sync) = Some(Box::new(move |_| {
+        n2.fetch_add(1, Ordering::SeqCst);
+    }));
+    n
+}
+
+/// A second engine on the stores and the metadata of `e`, as after a
+/// restart: it knows nothing of the first one's memory.
+fn restarted(e: &Env) -> (Env, Arc<Metrics>) {
+    let m = Arc::new(Metrics::new());
+    let tier = Tier::with_metrics(
+        e.meta.clone() as Arc<dyn MetaStore>,
+        e.l1.clone() as Arc<dyn BlobStore>,
+        Some(e.l2.clone() as Arc<dyn BlobStore>),
+        cfg(),
+        Some(m.clone()),
+    );
+    let e2 = Env {
+        tier,
+        meta: Arc::clone(&e.meta),
+        l1: Arc::clone(&e.l1),
+        l2: Arc::clone(&e.l2),
+    };
+    (e2, m)
+}
+
+#[test]
+fn uploads_wait_for_a_sync_point_while_a_writer_is_registered() {
+    let (e, m) = sparse_env(cfg(), 1 << 40);
+    let data = pattern(2 * CU + 100, 1);
+    let w = early_empty(&e, E, EINO);
+    w.write_at(&data, 0).expect("write");
+    let l2_syncs = count_syncs(&e.l2);
+    e.tier.upload_pass().expect("upload");
+    // In L2, not synced (only the empty L2 blob was, when the first
+    // upload created it), not clean.
+    assert_eq!(e.l2.get(E).as_deref(), Some(&data[..]));
+    assert_eq!(l2_syncs.load(Ordering::SeqCst), 1);
+    assert_eq!(dirty(&e, E), vec![true; 3]);
+    e.tier.update_gauges();
+    assert_eq!(value(&m, "tierfs_unsynced_bytes"), data.len() as u64);
+    // Every slot is up, but the writer may write more: no sync point.
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(syncs(&m, SyncReason::Complete), 0);
+    drop(w);
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(syncs(&m, SyncReason::Complete), 1);
+    assert_eq!(l2_syncs.load(Ordering::SeqCst), 2, "one sync of L2");
+    assert_eq!(dirty(&e, E), vec![false; 3]);
+    e.tier.update_gauges();
+    assert_eq!(value(&m, "tierfs_unsynced_bytes"), 0);
+}
+
+#[test]
+fn an_application_fsync_runs_a_sync_point() {
+    let (e, m) = sparse_env(cfg(), 1 << 40);
+    let w = early_empty(&e, E, EINO);
+    w.write_at(&pattern(CU, 2), 0).expect("write");
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(dirty(&e, E), vec![true]);
+    w.sync().expect("fsync");
+    assert_eq!(syncs(&m, SyncReason::Fsync), 1);
+    assert_eq!(dirty(&e, E), vec![false]);
+    // Nothing waits any more: the next fsync runs none.
+    w.sync().expect("fsync");
+    assert_eq!(syncs(&m, SyncReason::Fsync), 1);
+}
+
+#[test]
+fn the_bound_syncs_a_blob_with_a_writer() {
+    let mut c = cfg();
+    c.sync_max_bytes = 3 * C;
+    let (e, m) = sparse_env(c, 1 << 40);
+    let w = early_empty(&e, E, EINO);
+    w.write_at(&pattern(2 * CU, 3), 0).expect("write");
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(syncs(&m, SyncReason::Bound), 0, "below the bound");
+    w.write_at(&pattern(2 * CU, 4), 2 * C).expect("write");
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(syncs(&m, SyncReason::Bound), 1);
+    assert_eq!(dirty(&e, E), vec![false; 4]);
+    // The age bound, with the writer still there.
+    let mut c = cfg();
+    c.sync_max_age = Duration::from_millis(50);
+    let (e, m) = sparse_env(c, 1 << 40);
+    let w2 = early_empty(&e, E, EINO);
+    w2.write_at(&pattern(CU, 5), 0).expect("write");
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(syncs(&m, SyncReason::Bound), 0);
+    std::thread::sleep(Duration::from_millis(80));
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(syncs(&m, SyncReason::Bound), 1);
+    assert_eq!(dirty(&e, E), vec![false]);
+    drop((w, w2));
+}
+
+#[test]
+fn shutdown_runs_a_sync_point() {
+    let (e, m) = sparse_env(cfg(), 1 << 40);
+    let w = early_empty(&e, E, EINO);
+    w.write_at(&pattern(CU + 7, 6), 0).expect("write");
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(dirty(&e, E), vec![true, true]);
+    e.tier.shutdown();
+    assert_eq!(syncs(&m, SyncReason::Shutdown), 1);
+    assert_eq!(dirty(&e, E), vec![false, false]);
+    drop(w);
+}
+
+/// The evictor needs uploaded chunks clean before it punches them: it runs
+/// the sync point first, and punches only after L2 and L1 are synced and
+/// the commit is done.
+#[test]
+fn a_punch_waits_for_the_sync_point() {
+    let (e, m) = sparse_env(cfg(), 1 << 40);
+    let data = pattern(3 * CU + 100, 7);
+    let w = early_empty(&e, E, EINO);
+    w.write_at(&data, 0).expect("write");
+    e.tier.upload_pass().expect("upload");
+    let log: Arc<Mutex<Vec<String>>> = Arc::default();
+    {
+        let log = Arc::clone(&log);
+        let hook: SyncHook = Arc::new(move |_: BlobId, step: SyncStep| {
+            lock(&log).push(format!("{step:?}"));
+            Ok(())
+        });
+        *lock(&e.tier.sync_hook) = Some(hook);
+    }
+    {
+        let log = Arc::clone(&log);
+        let hook: MapHook = Arc::new(move |_: BlobId, map: &ChunkMap| {
+            if !map.l1.all() {
+                lock(&log).push("punch".into());
+            }
+        });
+        *lock(&e.meta.after_map_write) = Some(hook);
+    }
+    assert_eq!(e.tier.test_evict_all().expect("evict"), 0);
+    let log = lock(&log).clone();
+    let first_punch = log.iter().position(|s| s == "punch").expect("punched");
+    assert_eq!(&log[..first_punch], ["L2", "L1", "Commit"]);
+    assert_eq!(syncs(&m, SyncReason::Evict), 1);
+    assert_eq!(e.l1.punched(E), 3 * C);
+    drop(w);
+}
+
+/// A failure at any step of a sync point leaves the chunks dirty: nothing
+/// is punched. After a failed sync of L2 or L1 the slots go up again.
+#[test]
+fn a_failure_at_each_step_of_a_sync_point_leaves_the_chunks_dirty() {
+    for fail in [SyncStep::L2, SyncStep::L1, SyncStep::Commit] {
+        let (e, m) = sparse_env(cfg(), 1 << 40);
+        let data = pattern(2 * CU + 100, 8);
+        let w = early_empty(&e, E, EINO);
+        w.write_at(&data, 0).expect("write");
+        e.tier.upload_pass().expect("upload");
+        let slots = value(&m, UPLOADED);
+        let hook: SyncHook = Arc::new(move |_: BlobId, step: SyncStep| {
+            if step == fail {
+                Err(Error::Other(format!("injected failure at {step:?}")))
+            } else {
+                Ok(())
+            }
+        });
+        *lock(&e.tier.sync_hook) = Some(hook);
+        assert!(e.tier.sync_point(E, SyncReason::Fsync).is_err(), "{fail:?}");
+        assert_eq!(e.tier.punch_pass(u64::MAX, 0).expect("punch"), 0);
+        assert_eq!(dirty(&e, E), vec![true; 3], "{fail:?}");
+        assert_eq!(e.l1.punched(E), 0);
+        *lock(&e.tier.sync_hook) = None;
+        e.tier.upload_pass().expect("upload");
+        let again = value(&m, UPLOADED) - slots;
+        if fail == SyncStep::Commit {
+            // L2 and L1 were synced: nothing goes up again.
+            assert_eq!(again, 0, "{fail:?}");
+        } else {
+            assert_eq!(again, slots, "{fail:?}");
+        }
+        w.sync().expect("fsync");
+        assert_eq!(dirty(&e, E), vec![false; 3], "{fail:?}");
+        assert_eq!(e.tier.punch_pass(u64::MAX, 0).expect("punch"), 2);
+    }
+}
+
+/// A sync of L2 that fails in the store sends the slots back to their
+/// upload, and a failed durable commit keeps the chunks dirty.
+#[test]
+fn store_and_commit_failures_of_a_sync_point() {
+    let (e, m) = sparse_env(cfg(), 1 << 40);
+    let w = early_empty(&e, E, EINO);
+    w.write_at(&pattern(CU + 9, 9), 0).expect("write");
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(value(&m, UPLOADED), 65);
+    e.l2.s.fail_sync.store(true, Ordering::SeqCst);
+    assert!(e.tier.sync_point(E, SyncReason::Fsync).is_err());
+    e.l2.s.fail_sync.store(false, Ordering::SeqCst);
+    assert_eq!(dirty(&e, E), vec![true, true]);
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(value(&m, UPLOADED), 130, "uploaded again");
+    e.meta.fail_slot_commits.store(true, Ordering::SeqCst);
+    assert!(e.tier.sync_point(E, SyncReason::Fsync).is_err());
+    e.meta.fail_slot_commits.store(false, Ordering::SeqCst);
+    assert_eq!(dirty(&e, E), vec![true, true]);
+    w.sync().expect("fsync");
+    assert_eq!(dirty(&e, E), vec![false, false]);
+    assert_eq!(value(&m, UPLOADED), 130);
+}
+
+/// A crash before a sync point: the restarted engine knows nothing of the
+/// uploads, and uploads every slot with data of the dirty chunks again.
+#[test]
+fn a_crash_before_a_sync_point_uploads_again() {
+    let (e, m) = sparse_env(cfg(), 1 << 40);
+    let data = pattern(2 * CU + 100, 10);
+    let w = early_empty(&e, E, EINO);
+    w.write_at(&data, 0).expect("write");
+    e.tier.upload_pass().expect("upload");
+    let slots = value(&m, UPLOADED);
+    // The crash: the engine goes away without a sync point. (Its handle
+    // stays open, but nothing of it runs any more.)
+    let (e2, m2) = restarted(&e);
+    assert_eq!(dirty(&e2, E), vec![true; 3]);
+    e2.tier.upload_pass().expect("upload");
+    // The new engine has not seen the file yet: no rule label.
+    let untracked = "tierfs_slots_uploaded_total{rule=\"untracked\"}";
+    assert_eq!(value(&m2, UPLOADED) + value(&m2, untracked), slots);
+    assert_eq!(dirty(&e2, E), vec![false; 3]);
+    assert_eq!(e2.l2.get(E).as_deref(), Some(&data[..]));
+    drop(w);
+}
+
+/// A crash after a sync point: the restarted engine finds the chunks clean
+/// and uploads nothing.
+#[test]
+fn a_crash_after_a_sync_point_uploads_nothing_again() {
+    let (e, _m) = sparse_env(cfg(), 1 << 40);
+    let data = pattern(2 * CU + 100, 11);
+    let w = early_empty(&e, E, EINO);
+    w.write_at(&data, 0).expect("write");
+    e.tier.upload_pass().expect("upload");
+    w.sync().expect("fsync");
+    let (e2, _m2) = restarted(&e);
+    let l2_writes = Arc::new(AtomicUsize::new(0));
+    {
+        let n = Arc::clone(&l2_writes);
+        *lock(&e2.l2.s.on_write) = Some(Box::new(move |_| {
+            n.fetch_add(1, Ordering::SeqCst);
+        }));
+    }
+    e2.tier.upload_pass().expect("upload");
+    assert_eq!(l2_writes.load(Ordering::SeqCst), 0);
+    // A write after the restart: only the slots it touched go up.
+    let w2 = e2.tier.open_ino(EINO, true).expect("open");
+    w2.write_at(b"new bytes", C + 5).expect("write");
+    drop(w2);
+    e2.tier.upload_pass().expect("upload");
+    assert_eq!(l2_writes.load(Ordering::SeqCst), 1, "one slot");
+    assert_eq!(dirty(&e2, E), vec![false; 3]);
+    drop(w);
+}
+
+/// A shrink to a slot boundary changes no slot, but the L2 blob must get
+/// the new length before its last chunk is clean.
+#[test]
+fn a_shrink_to_a_slot_boundary_cuts_the_l2_blob_at_the_sync_point() {
+    let (e, m) = sparse_env(cfg(), 1 << 40);
+    let data = pattern(2 * CU, 12);
+    let w = early_empty(&e, E, EINO);
+    w.write_at(&data, 0).expect("write");
+    e.tier.upload_pass().expect("upload");
+    w.sync().expect("fsync");
+    w.set_len(C + (64 << 10)).expect("shrink");
+    assert_eq!(dirty(&e, E), vec![false, true]);
+    drop(w);
+    e.tier.upload_pass().expect("upload");
+    assert_eq!(dirty(&e, E), vec![false, false]);
+    assert_eq!(e.l2.get(E).map(|d| d.len()), Some(CU + (64 << 10)));
+    assert_eq!(value(&m, UPLOADED), 128, "no slot went up again");
+}

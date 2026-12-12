@@ -133,39 +133,40 @@
 //! - `chunks_dirty{rule}`: chunks waiting for upload, over the blobs that
 //!   are uploaded (tiered or under an `upload_early` rule), set with the
 //!   other gauges.
+//! - `slots_uploaded_total{rule}`: 64 KiB slots written to L2 by chunk
+//!   uploads (a slot of zeros is a hole in L2 and does not count). Their
+//!   bytes also count in `upload_bytes_total`.
+//! - `slots_reuploaded_total{rule}`: slot uploads of slots that L2 had
+//!   data for already (written again after their upload, or the second
+//!   half of a slot that a write boundary split). With
+//!   `slots_uploaded_total` it shows how much of the uploading is
+//!   repeated.
 //! - `chunks_uploaded_early_total{rule}`: chunks of `upload_early` files
-//!   uploaded while the file could still be written. Their bytes also count
-//!   in `upload_bytes_total`.
+//!   that a sync point made clean with data uploaded while the file could
+//!   still be written.
 //! - `chunks_punched_total{rule}`: uploaded chunks punched out of L1 by the
 //!   second eviction stage.
-//! - `chunks_reuploaded_total{rule}`: chunk uploads of chunks that an
-//!   earlier upload had put into the same L2 blob already (written again
-//!   after their upload). With `chunks_uploaded_early_total` it shows how
-//!   often writes hit chunks after `chunk_quiet`.
-//! - `chunks_deferred_holes_total{rule}`: chunks that an early upload
-//!   skipped because they still had holes in L1 (the writer fills the file
-//!   out of order and part of the chunk has not arrived yet). A chunk
-//!   counts once per deferral episode (from the first skip until it is
-//!   clean again), not once per upload pass; a restart or a reload of the
-//!   blob's chunk state may count it again. Next to
-//!   `chunks_uploaded_early_total` it shows how many early chunks waited.
-//! - `chunks_holes_forced_total{reason, rule}`: chunks with holes that an
-//!   early upload took anyway: `reason="pressure"` for a chunk skipped
-//!   before for its holes and then taken while a write waited for space
-//!   or L1 was below `min_free` (under pressure the upload does not look
-//!   for holes, so a chunk taken there before any skip is not counted),
-//!   `reason="hole_wait"` once the chunk was not written for
-//!   `chunk_hole_wait`. These may be uploaded again when the rest of the
-//!   chunk arrives.
+//! - `chunks_reuploaded_total{rule}`: chunks that a sync point made clean
+//!   with new data and that were clean in L2 before (written again after
+//!   their upload). With `chunks_uploaded_early_total` it shows how often
+//!   writes hit chunks after `chunk_quiet`.
+//! - `sync_points_total{reason}` and `sync_point_seconds{reason}`: sync
+//!   points (the sync of L2 and L1 and the commit that marks uploaded
+//!   chunks clean) and how long they took, by reason: `complete` (a blob
+//!   with every slot uploaded and no writer), `bound` (the unsynced bytes
+//!   or the age reached their limit), `fsync` (an application synced the
+//!   file), `evict` (the evictor needs the chunks clean to punch them) and
+//!   `shutdown`.
+//! - `unsynced_bytes`: bytes uploaded to L2 and not yet covered by a sync
+//!   point. A crash makes the engine upload them again.
+//! - `slot_hole_errors_total{rule}`: reads from L2 of a slot whose `data`
+//!   bit is set but that L2 returned as a hole (all zeros). The read failed
+//!   with `EIO`. Any value above 0 means L2 lost data that it had
+//!   confirmed with a sync.
 //! - `chunks_refilled_total{cause, rule}`: punched chunks brought back from
 //!   L2 into L1, because a write touched them (`cause="write"`) or because
 //!   the whole blob was brought back (`cause="fill"`: `ensure_l1` or an
 //!   admitted read).
-//! - `chunk_hash_mismatches_total{rule}`: whole chunks read from L2 (to
-//!   bring them back into L1, or by a whole-blob fetch) whose digest did not
-//!   match the one stored at their upload. The read failed with `EIO` and
-//!   nothing reached L1. Any value above 0 means L2 returned old or foreign
-//!   data.
 //! - `write_wait_seconds{rule}`: how long writes waited for L1 space
 //!   (only writes that waited), and `write_wait_timeouts_total{rule}` the
 //!   writes that gave up after `write_wait_timeout`.
@@ -398,26 +399,45 @@ impl Refill {
     }
 }
 
-/// Why an early upload took a chunk that still had holes in L1: the values
-/// of the `reason` label of `chunks_holes_forced_total`.
+/// Why a sync point ran: the values of the `reason` label of
+/// `sync_points_total`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum HoleForce {
-    /// A write waited for L1 space, or L1 was below `min_free`, and an
-    /// earlier upload pass had skipped the chunk for its holes.
-    Pressure,
-    /// The chunk was not written for `chunk_hole_wait`.
-    HoleWait,
+pub enum SyncReason {
+    /// Every slot of the blob is uploaded and no writer is registered.
+    Complete,
+    /// The unsynced bytes or their age reached the configured bound.
+    Bound,
+    /// An application synced the file.
+    Fsync,
+    /// The evictor needs uploaded chunks clean to punch them.
+    Evict,
+    /// The engine stops.
+    Shutdown,
 }
 
-impl HoleForce {
-    pub const ALL: [HoleForce; 2] = [HoleForce::Pressure, HoleForce::HoleWait];
+impl SyncReason {
+    pub const ALL: [SyncReason; 5] = [
+        SyncReason::Complete,
+        SyncReason::Bound,
+        SyncReason::Fsync,
+        SyncReason::Evict,
+        SyncReason::Shutdown,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
-            HoleForce::Pressure => "pressure",
-            HoleForce::HoleWait => "hole_wait",
+            SyncReason::Complete => "complete",
+            SyncReason::Bound => "bound",
+            SyncReason::Fsync => "fsync",
+            SyncReason::Evict => "evict",
+            SyncReason::Shutdown => "shutdown",
         }
     }
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct ReasonLabels {
+    reason: &'static str,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -708,11 +728,14 @@ pub struct Metrics {
     chunks_dirty: Family<RuleLabels, U64Gauge>,
     chunks_uploaded_early: Family<RuleLabels, Counter>,
     chunks_punched: Family<RuleLabels, Counter>,
-    chunk_hash_mismatches: Family<RuleLabels, Counter>,
     chunks_reuploaded: Family<RuleLabels, Counter>,
     chunks_refilled: Family<CauseRuleLabels, Counter>,
-    chunks_deferred_holes: Family<RuleLabels, Counter>,
-    chunks_holes_forced: Family<ReasonRuleLabels, Counter>,
+    slots_uploaded: Family<RuleLabels, Counter>,
+    slots_reuploaded: Family<RuleLabels, Counter>,
+    slot_hole_errors: Family<RuleLabels, Counter>,
+    sync_points: Family<ReasonLabels, Counter>,
+    sync_point_seconds: Family<ReasonLabels, Histogram>,
+    unsynced_bytes: U64Gauge,
     write_wait_seconds: HistogramFamily<RuleLabels>,
     write_wait_timeouts: Family<RuleLabels, Counter>,
     dirty_blobs: U64Gauge,
@@ -743,6 +766,11 @@ fn transfer_histogram() -> Histogram {
 /// 15 minutes.
 fn wait_histogram() -> Histogram {
     Histogram::new(exponential_buckets(0.01, 2.0, 18))
+}
+
+/// Buckets for `sync_point_seconds`: 1 ms to about 33 s.
+fn sync_histogram() -> Histogram {
+    Histogram::new(exponential_buckets(0.001, 2.0, 16))
 }
 
 /// Buckets for `refetch_interval_seconds`: 10 s to about 1.9 days.
@@ -831,11 +859,14 @@ impl Metrics {
             chunks_dirty: Family::default(),
             chunks_uploaded_early: Family::default(),
             chunks_punched: Family::default(),
-            chunk_hash_mismatches: Family::default(),
             chunks_reuploaded: Family::default(),
             chunks_refilled: Family::default(),
-            chunks_deferred_holes: Family::default(),
-            chunks_holes_forced: Family::default(),
+            slots_uploaded: Family::default(),
+            slots_reuploaded: Family::default(),
+            slot_hole_errors: Family::default(),
+            sync_points: Family::default(),
+            sync_point_seconds: Family::new_with_constructor(sync_histogram),
+            unsynced_bytes: U64Gauge::default(),
             write_wait_seconds: Family::new_with_constructor(wait_histogram),
             write_wait_timeouts: Family::default(),
             dirty_blobs: U64Gauge::default(),
@@ -918,9 +949,10 @@ impl Metrics {
                 &self.refetch_bytes,
                 &self.chunks_uploaded_early,
                 &self.chunks_punched,
-                &self.chunk_hash_mismatches,
                 &self.chunks_reuploaded,
-                &self.chunks_deferred_holes,
+                &self.slots_uploaded,
+                &self.slots_reuploaded,
+                &self.slot_hole_errors,
                 &self.write_wait_timeouts,
             ] {
                 let _ = f.get_or_create(&l);
@@ -941,12 +973,6 @@ impl Metrics {
             for c in Refill::ALL {
                 let _ = self.chunks_refilled.get_or_create(&CauseRuleLabels {
                     cause: c.as_str(),
-                    rule: l.rule.clone(),
-                });
-            }
-            for h in HoleForce::ALL {
-                let _ = self.chunks_holes_forced.get_or_create(&ReasonRuleLabels {
-                    reason: h.as_str(),
                     rule: l.rule.clone(),
                 });
             }
@@ -982,6 +1008,13 @@ impl Metrics {
         }
         for op in FuseOp::ALL {
             let _ = self.fuse_ops.get_or_create(&OpLabels { op: op.as_str() });
+        }
+        for reason in SyncReason::ALL {
+            let l = ReasonLabels {
+                reason: reason.as_str(),
+            };
+            let _ = self.sync_points.get_or_create(&l);
+            let _ = self.sync_point_seconds.get_or_create(&l);
         }
 
         let r = &mut self.registry;
@@ -1136,7 +1169,7 @@ impl Metrics {
         );
         r.register(
             "chunks_uploaded_early",
-            "Chunks of files under an upload_early rule uploaded while the file could still be written, by rule",
+            "Chunks of files under an upload_early rule that a sync point made clean with data uploaded while the file could still be written, by rule",
             self.chunks_uploaded_early.clone(),
         );
         r.register(
@@ -1146,7 +1179,7 @@ impl Metrics {
         );
         r.register(
             "chunks_reuploaded",
-            "Chunk uploads of chunks that an earlier upload had put into the same L2 blob already, by rule",
+            "Chunks that a sync point made clean with new data and that were clean in L2 before, by rule",
             self.chunks_reuploaded.clone(),
         );
         r.register(
@@ -1155,19 +1188,34 @@ impl Metrics {
             self.chunks_refilled.clone(),
         );
         r.register(
-            "chunks_deferred_holes",
-            "Chunks an early upload skipped because they still had holes in L1, counted once per deferral episode (a restart or a reload of the chunk state may count a chunk again), by rule",
-            self.chunks_deferred_holes.clone(),
+            "slots_uploaded",
+            "64 KiB slots written to L2 by chunk uploads (slots of zeros are holes and do not count), by rule",
+            self.slots_uploaded.clone(),
         );
         r.register(
-            "chunks_holes_forced",
-            "Chunks with holes in L1 that an early upload took anyway, by reason (pressure: skipped before for its holes, then taken while a write waited for space or L1 was below min_free; hole_wait: not written for chunk_hole_wait) and rule",
-            self.chunks_holes_forced.clone(),
+            "slots_reuploaded",
+            "Slot uploads of slots that L2 had data for already, by rule",
+            self.slots_reuploaded.clone(),
         );
         r.register(
-            "chunk_hash_mismatches",
-            "Whole chunks read from L2 whose digest did not match the one stored at their upload (the read failed with EIO), by rule",
-            self.chunk_hash_mismatches.clone(),
+            "slot_hole_errors",
+            "Reads from L2 of a slot with data that L2 returned as a hole (the read failed with EIO), by rule",
+            self.slot_hole_errors.clone(),
+        );
+        r.register(
+            "sync_points",
+            "Sync points (sync of L2 and L1, then one durable commit of the uploaded chunks), by reason (complete, bound, fsync, evict, shutdown)",
+            self.sync_points.clone(),
+        );
+        r.register(
+            "sync_point_seconds",
+            "Duration of sync points, by reason",
+            self.sync_point_seconds.clone(),
+        );
+        r.register(
+            "unsynced_bytes",
+            "Bytes uploaded to L2 that no sync point covers yet",
+            self.unsynced_bytes.clone(),
         );
         r.register(
             "write_wait_seconds",
@@ -1427,47 +1475,44 @@ impl Metrics {
         }
     }
 
-    /// A chunk of `bytes` bytes of blob `id` was uploaded on its own (not
-    /// as part of a whole-blob upload). Counts the bytes in `upload_bytes`,
-    /// and with `early` (a file under an `upload_early` rule) the chunk in
-    /// `chunks_uploaded_early`.
-    pub fn chunk_uploaded(&self, id: BlobId, bytes: u64, early: bool) {
+    /// A chunk upload of blob `id` wrote `n` slots with `bytes` bytes to
+    /// L2, `again` of them slots that L2 had data for already. Counts the
+    /// bytes in `upload_bytes`.
+    pub fn slots_uploaded(&self, id: BlobId, n: u64, bytes: u64, again: u64) {
         let l = self.rule_labels(self.coverage.rule_of(id).unwrap_or(RuleLabel::UNTRACKED));
         self.upload_bytes.get_or_create(&l).inc_by(bytes);
-        if early {
-            self.chunks_uploaded_early.get_or_create(&l).inc();
-        }
+        self.slots_uploaded.get_or_create(&l).inc_by(n);
+        self.slots_reuploaded.get_or_create(&l).inc_by(again);
+    }
+
+    /// A sync point of blob `id` made chunks clean: `early` of them with
+    /// data uploaded early (a file under an `upload_early` rule), `again`
+    /// of them clean in L2 before.
+    pub fn chunks_synced(&self, id: BlobId, early: u64, again: u64) {
+        let l = self.rule_labels(self.coverage.rule_of(id).unwrap_or(RuleLabel::UNTRACKED));
+        self.chunks_uploaded_early.get_or_create(&l).inc_by(early);
+        self.chunks_reuploaded.get_or_create(&l).inc_by(again);
+    }
+
+    /// A sync point ran for `reason` and took `elapsed`.
+    pub fn sync_point(&self, reason: SyncReason, elapsed: Duration) {
+        let l = ReasonLabels {
+            reason: reason.as_str(),
+        };
+        self.sync_points.get_or_create(&l).inc();
+        self.sync_point_seconds
+            .get_or_create(&l)
+            .observe(elapsed.as_secs_f64());
+    }
+
+    pub fn set_unsynced_bytes(&self, v: u64) {
+        self.unsynced_bytes.set(v);
     }
 
     /// A chunk of blob `id` was punched out of L1.
     pub fn chunk_punched(&self, id: BlobId) {
         let l = self.rule_labels(self.coverage.rule_of(id).unwrap_or(RuleLabel::UNTRACKED));
         self.chunks_punched.get_or_create(&l).inc();
-    }
-
-    /// A chunk of blob `id` that an earlier upload had put into its L2 blob
-    /// was uploaded again.
-    pub fn chunk_reuploaded(&self, id: BlobId) {
-        let l = self.rule_labels(self.coverage.rule_of(id).unwrap_or(RuleLabel::UNTRACKED));
-        self.chunks_reuploaded.get_or_create(&l).inc();
-    }
-
-    /// `n` chunks of blob `id` were skipped by an early upload for the
-    /// first time because they had holes in L1.
-    pub fn chunks_deferred_holes(&self, id: BlobId, n: u64) {
-        let l = self.rule_labels(self.coverage.rule_of(id).unwrap_or(RuleLabel::UNTRACKED));
-        self.chunks_deferred_holes.get_or_create(&l).inc_by(n);
-    }
-
-    /// A chunk of blob `id` with holes in L1 was uploaded early anyway.
-    pub fn chunk_holes_forced(&self, id: BlobId, why: HoleForce) {
-        let l = self.rule_labels(self.coverage.rule_of(id).unwrap_or(RuleLabel::UNTRACKED));
-        self.chunks_holes_forced
-            .get_or_create(&ReasonRuleLabels {
-                reason: why.as_str(),
-                rule: l.rule,
-            })
-            .inc();
     }
 
     /// `n` punched chunks of blob `id` were brought back into L1.
@@ -1483,10 +1528,10 @@ impl Metrics {
             .inc_by(n);
     }
 
-    /// A chunk of blob `id` read from L2 did not match its stored digest.
-    pub fn chunk_hash_mismatch(&self, id: BlobId) {
+    /// A read of blob `id` from L2 found a hole where a slot has data.
+    pub fn slot_hole_error(&self, id: BlobId) {
         let l = self.rule_labels(self.coverage.rule_of(id).unwrap_or(RuleLabel::UNTRACKED));
-        self.chunk_hash_mismatches.get_or_create(&l).inc();
+        self.slot_hole_errors.get_or_create(&l).inc();
     }
 
     /// A write of a blob with rule `rule` waited `waited` for L1 space, and

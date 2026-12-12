@@ -57,13 +57,19 @@ fn fresh_exposition_has_all_series() {
         "tierfs_chunks_dirty{rule=\"default\"}",
         "tierfs_chunks_uploaded_early_total{rule=\"default\"}",
         "tierfs_chunks_punched_total{rule=\"default\"}",
-        "tierfs_chunk_hash_mismatches_total{rule=\"default\"}",
         "tierfs_chunks_reuploaded_total{rule=\"default\"}",
         "tierfs_chunks_refilled_total{cause=\"write\",rule=\"default\"}",
-        "tierfs_chunks_deferred_holes_total{rule=\"default\"}",
-        "tierfs_chunks_holes_forced_total{reason=\"pressure\",rule=\"default\"}",
-        "tierfs_chunks_holes_forced_total{reason=\"hole_wait\",rule=\"default\"}",
         "tierfs_chunks_refilled_total{cause=\"fill\",rule=\"default\"}",
+        "tierfs_slots_uploaded_total{rule=\"default\"}",
+        "tierfs_slots_reuploaded_total{rule=\"default\"}",
+        "tierfs_slot_hole_errors_total{rule=\"default\"}",
+        "tierfs_unsynced_bytes",
+        "tierfs_sync_points_total{reason=\"complete\"}",
+        "tierfs_sync_points_total{reason=\"bound\"}",
+        "tierfs_sync_points_total{reason=\"fsync\"}",
+        "tierfs_sync_points_total{reason=\"evict\"}",
+        "tierfs_sync_points_total{reason=\"shutdown\"}",
+        "tierfs_sync_point_seconds_count{reason=\"complete\"}",
         "tierfs_write_wait_seconds_count{rule=\"default\"}",
         "tierfs_write_wait_timeouts_total{rule=\"default\"}",
     ] {
@@ -811,18 +817,18 @@ fn chunk_and_write_wait_series() {
     m.l1_resident(id, 8 * MIB, || {
         m.rule_for_paths(&[PathBuf::from("/bulk/x")])
     });
-    m.chunk_uploaded(id, 4 * MIB, true);
-    m.chunk_uploaded(id, MIB, false);
+    m.slots_uploaded(id, 64, 4 * MIB, 3);
+    m.slots_uploaded(id, 16, MIB, 0);
+    m.chunks_synced(id, 1, 1);
     m.chunk_punched(id);
     m.chunk_punched(BlobId(7));
-    m.chunk_hash_mismatch(id);
-    m.chunk_reuploaded(id);
+    m.slot_hole_error(id);
     m.chunks_refilled(id, Refill::Write, 2);
     m.chunks_refilled(id, Refill::Fill, 3);
-    m.chunks_deferred_holes(id, 4);
-    m.chunk_holes_forced(id, HoleForce::Pressure);
-    m.chunk_holes_forced(id, HoleForce::HoleWait);
-    m.chunk_holes_forced(id, HoleForce::HoleWait);
+    m.sync_point(SyncReason::Bound, Duration::from_millis(5));
+    m.sync_point(SyncReason::Bound, Duration::from_millis(50));
+    m.sync_point(SyncReason::Evict, Duration::from_millis(5));
+    m.set_unsynced_bytes(7 * MIB);
     let rule_a = m.rule_for_paths(&[PathBuf::from("/bulk/x")]);
     m.write_waited(rule_a, Duration::from_millis(30), false);
     m.write_waited(RuleLabel::DEFAULT, Duration::from_secs(3), true);
@@ -851,9 +857,23 @@ fn chunk_and_write_wait_series() {
     assert_series(&t, "tierfs_chunks_punched_total{rule=\"untracked\"}", "1");
     assert_series(
         &t,
-        &format!("tierfs_chunk_hash_mismatches_total{{rule=\"{a}\"}}"),
+        &format!("tierfs_slot_hole_errors_total{{rule=\"{a}\"}}"),
         "1",
     );
+    assert_series(
+        &t,
+        &format!("tierfs_slots_uploaded_total{{rule=\"{a}\"}}"),
+        "80",
+    );
+    assert_series(
+        &t,
+        &format!("tierfs_slots_reuploaded_total{{rule=\"{a}\"}}"),
+        "3",
+    );
+    assert_series(&t, "tierfs_sync_points_total{reason=\"bound\"}", "2");
+    assert_series(&t, "tierfs_sync_points_total{reason=\"evict\"}", "1");
+    assert_series(&t, "tierfs_sync_point_seconds_count{reason=\"bound\"}", "2");
+    assert_series(&t, "tierfs_unsynced_bytes", &(7 * MIB).to_string());
     assert_series(
         &t,
         &format!("tierfs_chunks_reuploaded_total{{rule=\"{a}\"}}"),
@@ -868,21 +888,6 @@ fn chunk_and_write_wait_series() {
         &t,
         &format!("tierfs_chunks_refilled_total{{cause=\"fill\",rule=\"{a}\"}}"),
         "3",
-    );
-    assert_series(
-        &t,
-        &format!("tierfs_chunks_deferred_holes_total{{rule=\"{a}\"}}"),
-        "4",
-    );
-    assert_series(
-        &t,
-        &format!("tierfs_chunks_holes_forced_total{{reason=\"pressure\",rule=\"{a}\"}}"),
-        "1",
-    );
-    assert_series(
-        &t,
-        &format!("tierfs_chunks_holes_forced_total{{reason=\"hole_wait\",rule=\"{a}\"}}"),
-        "2",
     );
     assert_series(
         &t,

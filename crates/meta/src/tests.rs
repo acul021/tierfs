@@ -1265,7 +1265,9 @@ fn migrates_a_version_1_database() {
             .unwrap();
         assert_eq!(v, SCHEMA_VERSION);
     }
-    // The migration left a copy of the version 1 database behind.
+    // The migration left a copy of the version 1 database behind, and no
+    // copy of a version 2 one: it went through version 2 in one step.
+    assert!(!backup_path(&path, 2).exists());
     {
         let bak = v1_backup_path(&path);
         assert_eq!(bak, dir.path().join("old.sqlite.v1.bak"));
@@ -1319,8 +1321,34 @@ fn migrates_a_version_1_database() {
             .unwrap();
         assert!(sql.contains("l1_part"), "{sql}");
     }
-    // The table of chunk digests exists and starts empty.
-    assert!(m.chunk_hashes(BlobId(101)).unwrap().is_empty());
+    // The blobs in L2 have unchecked chunks (nothing says which slots of
+    // them hold data), the others none, and no slot has a data bit.
+    for (i, (name, _, _, l2, _)) in files.iter().enumerate() {
+        let map = m.chunks(BlobId(100 + i as u128)).unwrap();
+        assert_eq!(map.unchecked.all(), *l2, "{name}");
+        assert_eq!(map.unchecked.any(), *l2, "{name}");
+        assert!(!map.data.any(), "{name}");
+    }
+    {
+        // Version 3 tables exist, the digests of version 2 are gone.
+        let c = m.conn().unwrap();
+        let n: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('chunk_slots', 'geometry_hints')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 2);
+        let n: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'chunk_hashes'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0);
+    }
     // A tiered clean blob with three chunks has chunks 0 and 1 punchable,
     // but only files under an `upload_early` rule lose chunks.
     assert!(m.punch_candidates(10).unwrap().is_empty());
@@ -1347,6 +1375,121 @@ fn migrates_a_version_1_database() {
     // Reopening does not migrate again.
     let m = SqliteMeta::open(&path, Policy::Tiered).unwrap();
     assert!(m.blob(BlobId(100)).unwrap().dirty);
+}
+
+/// Writes a version 2 database at `path` with three files: a dirty blob
+/// in L1 only, a clean blob in both layers with a digest, and a blob in L2
+/// only. Returns their ids.
+fn v2_db(path: &Path) -> [BlobId; 3] {
+    let c = Connection::open(path).unwrap();
+    c.execute_batch(SCHEMA_V1).unwrap();
+    c.execute_batch(MIGRATE_V1).unwrap();
+    c.execute_batch(SCHEMA_V2_INDEXES).unwrap();
+    c.execute(
+        "INSERT INTO inodes (ino, kind, perm, uid, gid, size, atime, mtime, ctime, policy)
+         VALUES (1, 1, 493, 0, 0, 0, 0, 0, 0, 1)",
+        [],
+    )
+    .unwrap();
+    let ids = [BlobId(200), BlobId(201), BlobId(202)];
+    // (size, l1, l2, dirty) of each blob; two chunks each.
+    let rows = [
+        (2 * MB4, 3u8, 0u8, 3u8),
+        (2 * MB4, 3, 3, 0),
+        (MB4 + 1, 0, 3, 0),
+    ];
+    for (i, (size, l1, l2, dirty)) in rows.iter().enumerate() {
+        let id = id_bytes(ids[i]);
+        let flag = |b: u8| b == 3;
+        c.execute(
+            "INSERT INTO blobs (id, size, in_l1, in_l2, dirty, last_access, last_write,
+                                chunk_l1, chunk_l2, chunk_dirty)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6, ?7, ?8)",
+            params![
+                &id[..],
+                *size as i64,
+                flag(*l1),
+                flag(*l2),
+                flag(*dirty),
+                vec![*l1],
+                vec![*l2],
+                vec![*dirty]
+            ],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO inodes (kind, perm, uid, gid, size, atime, mtime, ctime, policy, blob)
+             VALUES (0, 420, 0, 0, ?1, 0, 0, 0, 1, ?2)",
+            params![*size as i64, &id[..]],
+        )
+        .unwrap();
+        let ino = c.last_insert_rowid();
+        c.execute(
+            "INSERT INTO dentries (parent, name, ino) VALUES (1, ?1, ?2)",
+            params![format!("f{i}").as_bytes(), ino],
+        )
+        .unwrap();
+    }
+    c.execute(
+        "INSERT INTO chunk_hashes (blob, idx, hash) VALUES (?1, 0, ?2)",
+        params![&id_bytes(ids[1])[..], &[7u8; 16][..]],
+    )
+    .unwrap();
+    c.execute_batch("PRAGMA user_version = 2").unwrap();
+    ids
+}
+
+#[test]
+fn migrates_a_version_2_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v2.sqlite");
+    let ids = v2_db(&path);
+    // fsck reads a version 2 database without changing it: chunks in L2
+    // count as unchecked.
+    let before: Vec<ChunkMap> = {
+        let ro = SqliteMeta::open_read_only(&path).unwrap();
+        assert_eq!(ro.version, 2);
+        ids.iter().map(|id| ro.chunks(*id).unwrap()).collect()
+    };
+    let m = SqliteMeta::open(&path, Policy::Tiered).unwrap();
+    assert_eq!(m.version, SCHEMA_VERSION);
+    for (id, then) in ids.iter().zip(&before) {
+        let map = m.chunks(*id).unwrap();
+        assert_eq!(&map, then, "{id:?}");
+        assert_eq!(map.unchecked, map.l2, "{id:?}");
+        assert!(!map.data.any());
+    }
+    {
+        let c = m.conn().unwrap();
+        let n: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'chunk_hashes'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0, "the digests are gone");
+    }
+    // The copy of version 2 is next to it, and reads as before.
+    let bak = backup_path(&path, 2);
+    assert_eq!(bak, dir.path().join("v2.sqlite.v2.bak"));
+    let ro = SqliteMeta::open_read_only(&bak).unwrap();
+    assert_eq!(ro.version, 2);
+    for (id, then) in ids.iter().zip(&before) {
+        assert_eq!(&ro.chunks(*id).unwrap(), then);
+    }
+    // A chunk uploaded since gets slot bits and is checked.
+    let mut map = m.chunks(ids[0]).unwrap();
+    map.dirty.set(0, false);
+    map.l2.set(0, true);
+    map.data.set(3, true);
+    m.write_chunks_slots(ids[0], &map, &[0]).unwrap();
+    assert_eq!(m.chunks(ids[0]).unwrap(), map);
+    drop(m);
+    // Reopening does not migrate again, and keeps the copy.
+    let m = SqliteMeta::open(&path, Policy::Tiered).unwrap();
+    assert!(m.chunks(ids[0]).unwrap().data.get(3));
+    assert_eq!(SqliteMeta::open_read_only(&bak).unwrap().version, 2);
 }
 
 #[test]
@@ -1411,61 +1554,115 @@ fn write_chunks_checks_the_length_of_every_bitmap() {
     assert_eq!(m.chunks(id).unwrap(), good);
 }
 
+/// The `data` rows of blob `id`: (chunk, value as stored).
+fn slot_rows(m: &SqliteMeta, id: BlobId) -> Vec<(i64, rusqlite::types::Value)> {
+    let c = m.conn().unwrap();
+    let mut st = c
+        .prepare("SELECT idx, data_mask FROM chunk_slots WHERE blob = ?1 ORDER BY idx")
+        .unwrap();
+    st.query_map([&id_bytes(id)[..]], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+}
+
 #[test]
-fn chunk_hashes_are_stored_with_the_bits_and_go_with_the_chunks() {
+fn slot_bits_are_stored_with_a_sync_and_go_with_the_chunks() {
+    use rusqlite::types::Value;
     let m = meta();
     let f = mkfile(&m, ROOT_INO, "f", Policy::Tiered);
     let id = m.blob_of(f).unwrap();
     m.record_write(id, 3 * MB4, t(1)).unwrap();
-    assert!(m.chunk_hashes(id).unwrap().is_empty());
     let mut map = m.chunks(id).unwrap();
+    assert!(!map.data.any() && !map.unchecked.any());
+    assert_eq!(map.data.len(), 3 * 64);
+    // Chunk 2 becomes clean with slots 0 and 63 of it.
     map.l2.set(2, true);
     map.dirty.set(2, false);
-    m.write_chunks_hashed(id, &map, &[(2, [7; 16])]).unwrap();
+    map.data.set(128, true);
+    map.data.set(191, true);
+    // `write_chunks` does not store slot bits.
+    m.write_chunks(id, &map, None).unwrap();
+    assert!(!m.chunks(id).unwrap().data.any());
+    m.write_chunks_slots(id, &map, &[2]).unwrap();
     assert_eq!(m.chunks(id).unwrap(), map);
-    m.write_chunks_hashed(id, &map, &[(0, [1; 16]), (1, [2; 16])])
-        .unwrap();
-    let h = m.chunk_hashes(id).unwrap();
-    assert_eq!(h.len(), 3);
-    assert_eq!((h[&0], h[&1], h[&2]), ([1; 16], [2; 16], [7; 16]));
-    // Digests without a change of the bits; past the end they are ignored.
-    m.set_chunk_hashes(id, &[(1, [3; 16]), (5, [5; 16])])
-        .unwrap();
-    assert_eq!(m.chunk_hashes(id).unwrap()[&1], [3; 16]);
-    assert_eq!(m.chunk_hashes(id).unwrap().len(), 3);
+    assert_eq!(slot_rows(&m, id), vec![(2, Value::Integer(1 | (1 << 63)))]);
+    // A chunk without data bits has no row.
+    m.write_chunks_slots(id, &map, &[0, 1]).unwrap();
+    assert_eq!(slot_rows(&m, id).len(), 1);
+    map.data.set(5, true);
+    m.write_chunks_slots(id, &map, &[0]).unwrap();
+    assert_eq!(slot_rows(&m, id).len(), 2);
+    map.data.set(5, false);
+    m.write_chunks_slots(id, &map, &[0]).unwrap();
+    assert_eq!(slot_rows(&m, id).len(), 1);
     assert!(matches!(
-        m.set_chunk_hashes(BlobId(7), &[]),
-        Err(Error::NotFound)
-    ));
-    // A later upload replaces the digest; a past-the-end index is refused.
-    m.write_chunks_hashed(id, &map, &[(2, [9; 16])]).unwrap();
-    assert_eq!(m.chunk_hashes(id).unwrap()[&2], [9; 16]);
-    assert!(matches!(
-        m.write_chunks_hashed(id, &map, &[(3, [0; 16])]),
+        m.write_chunks_slots(id, &map, &[3]),
         Err(Error::Invalid(_))
     ));
-    // A shrink drops the digests of the chunks it removes.
+    // A shrink drops the rows of the chunks it removes, and the bits past
+    // the end.
     m.setattr(
         f,
         &SetAttr {
-            size: Some(MB4 + 1),
+            size: Some(2 * MB4 + 1),
             ..Default::default()
         },
     )
     .unwrap();
-    let h = m.chunk_hashes(id).unwrap();
-    assert_eq!(
-        h.keys().copied().collect::<std::collections::BTreeSet<_>>(),
-        [0, 1].into()
-    );
-    // The digests go with the blob.
+    let got = m.chunks(id).unwrap();
+    assert_eq!(got.data.len(), 2 * 64 + 1);
+    assert!(got.data.get(128) && got.data.count_ones() == 1);
+    m.setattr(
+        f,
+        &SetAttr {
+            size: Some(MB4),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(slot_rows(&m, id).is_empty());
+    // The rows go with the blob.
+    m.record_write(id, 2 * MB4, t(2)).unwrap();
+    let mut map = m.chunks(id).unwrap();
+    map.data.set(70, true);
+    m.write_chunks_slots(id, &map, &[1]).unwrap();
     let rel = m.unlink(ROOT_INO, os("f")).unwrap();
     assert_eq!(rel.orphaned, vec![id]);
     let c = m.conn().unwrap();
     let n: i64 = c
-        .query_row("SELECT COUNT(*) FROM chunk_hashes", [], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM chunk_slots", [], |r| r.get(0))
         .unwrap();
     assert_eq!(n, 0);
+}
+
+#[test]
+fn slot_bits_of_chunks_with_more_than_64_slots_are_bytes() {
+    use rusqlite::types::Value;
+    let m = meta();
+    let f = mkfile(&m, ROOT_INO, "f", Policy::Tiered);
+    let id = m.blob_of(f).unwrap();
+    m.record_write(id, 4 * MB4, t(1)).unwrap();
+    let mut map = m.chunks(id).unwrap();
+    for s in [0, 64, 65, 200] {
+        map.data.set(s, true);
+    }
+    m.write_chunks_slots(id, &map, &[0, 1, 2, 3]).unwrap();
+    assert_eq!(slot_rows(&m, id).len(), 3);
+    // Twice the chunk size: the bits stay, under the new chunk indices,
+    // and are stored as 16 bytes per chunk.
+    let g8 = Geometry {
+        size: 2 * MB4,
+        offset: 0,
+    };
+    let mut wide = ChunkMap::uniform(4 * MB4, g8, true, false, true);
+    wide.data = map.data.clone();
+    m.write_chunks(id, &wide, None).unwrap();
+    assert_eq!(m.chunks(id).unwrap(), wide);
+    let rows = slot_rows(&m, id);
+    assert_eq!(rows.len(), 2);
+    assert!(matches!(&rows[0], (0, Value::Blob(b)) if b.len() == 16));
+    assert!(matches!(&rows[1], (1, Value::Blob(b)) if b.len() == 16));
 }
 
 #[test]
@@ -1543,10 +1740,11 @@ fn chunk_transitions_commit_durably_and_growth_does_not() {
     map.resize(2 * MB4 + 1);
     m.write_chunks(id, &map, Some(t(1))).unwrap();
     assert_eq!(durable(), 0);
-    // A chunk upload marks a chunk clean with its digest.
+    // A sync point marks a chunk clean with its slot bits.
     map.l2.set(0, true);
     map.dirty.set(0, false);
-    m.write_chunks_hashed(id, &map, &[(0, [1; 16])]).unwrap();
+    map.data.set(0, true);
+    m.write_chunks_slots(id, &map, &[0]).unwrap();
     assert_eq!(durable(), 1);
     // A chunk leaves L1 (punch).
     map.l1.set(0, false);
@@ -1712,7 +1910,7 @@ fn make_durable_syncs_the_wal_only_after_cheap_commits() {
     // A durable commit leaves nothing to sync.
     map.dirty.set(0, false);
     map.l2.set(0, true);
-    m.write_chunks_hashed(id, &map, &[(0, [2; 16])]).unwrap();
+    m.write_chunks_slots(id, &map, &[0]).unwrap();
     m.make_durable().unwrap();
     assert_eq!(syncs(), 3);
     // Buffered access times count once they are written.
@@ -1987,27 +2185,6 @@ fn a_bitmap_of_the_wrong_length_is_corrupt() {
         .unwrap();
     }
     assert_eq!(m.chunks(id).unwrap(), good);
-}
-
-#[test]
-fn a_change_of_the_geometry_drops_every_chunk_digest() {
-    let m = meta();
-    let f = mkfile(&m, ROOT_INO, "f", Policy::Tiered);
-    let id = m.blob_of(f).unwrap();
-    m.record_write(id, 4 * MB4, t(1)).unwrap();
-    let map = m.chunks(id).unwrap();
-    m.write_chunks_hashed(id, &map, &[(0, [1; 16]), (1, [2; 16])])
-        .unwrap();
-    // The same geometry keeps them.
-    m.write_chunks(id, &map, None).unwrap();
-    assert_eq!(m.chunk_hashes(id).unwrap().len(), 2);
-    let g8 = Geometry {
-        size: 2 * MB4,
-        offset: 0,
-    };
-    let wide = ChunkMap::uniform(4 * MB4, g8, true, false, true);
-    m.write_chunks(id, &wide, None).unwrap();
-    assert!(m.chunk_hashes(id).unwrap().is_empty());
 }
 
 /// Writes an empty version 1 database (root directory only) at `path`.

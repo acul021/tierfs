@@ -336,43 +336,73 @@
 //! file, through a `MixedFile` also if the blob is only partly in L1
 //! (`switch_to_partial_l1`): its dirty chunks are newer than L2.
 //!
-//! Uploads of single chunks (`upload_chunks`). Files under an
-//! `upload_early` rule are uploaded chunk by chunk, each chunk once it was
-//! not written for `chunk_quiet` (at once while a write waits for space),
-//! also while writers are open and also for pinned files. A chunk that
-//! still has holes in L1 waits for them to be filled, at most
-//! `chunk_hole_wait` (`skip_holes`). An upload pass walks through all
-//! dirty early blobs, each once; while there are any, the other blobs
-//! leave one upload worker to them (`NormalSlot`). A tiered blob
-//! that has chunks in L2 already uploads only its dirty chunks, in place
-//! (after `upload_delay`, without writers, as before); a blob without any
-//! chunk in L2 and without the option is uploaded whole into a temporary
-//! L2 blob as before. A chunk upload holds the blob's claim for that chunk
-//! only: it notes the chunk's generation, reads it from L1, sets the length
-//! of the L2 blob to the blob's length, writes the chunk in place (1 MiB
-//! at a time, checking the cancel flag), syncs, and then marks the chunk
-//! clean and in L2 only if its generation is unchanged and no write is in
-//! progress. The first chunk of a blob without L2 copy creates and commits
-//! an empty L2 blob first; the cell remembers that (`l2_blob`), so a later
-//! chunk does not create it again even if no chunk was marked uploaded.
-//! Each chunk opens the L1 and L2 files under its claim and does not keep
-//! them for the next chunk, since a whole-blob job may replace the blob in
-//! between. One worker at a time uploads the chunks of a blob. Growing an encrypted L2 blob rewrites the
-//! encrypted tail at its old length; that tail lies in the chunk that held
-//! the old end, which every growth marks dirty (and brings into L1), so the
-//! rewrite never touches a chunk that is read from L2.
+//! Uploads of slots (`upload_chunks`). The unit of an upload is the 64 KiB
+//! slot (`tierfs_core::SLOT_SIZE`, the plaintext chunk of the encrypted
+//! store); the 4 MiB chunk stays the unit of the bits, of loading and of
+//! punching. The cell keeps per slot what only memory knows: whether it
+//! was written since its upload (`dirty_slots`), its last write, and
+//! whether it was uploaded since the last sync point and with which
+//! `data` bit (`touched`, `pend`). Files under an `upload_early` rule
+//! upload each dirty slot once it was not written for `chunk_quiet` (at
+//! once while a write waits for space), also while writers are open and
+//! also for pinned files. A slot that a write boundary splits goes up with
+//! its zeros, and once more when the rest is written. An upload pass walks
+//! through all dirty early blobs, each once; while there are any, the
+//! other blobs leave one upload worker to them (`NormalSlot`). A tiered
+//! blob that has chunks in L2 already, or an L2 blob that slot uploads
+//! write into, uploads only its dirty slots, in place (after
+//! `upload_delay`, without writers); a blob without either and without the
+//! option is uploaded whole into a temporary L2 blob as before. A chunk
+//! upload holds the blob's claim for that chunk only: it takes the chunk's
+//! dirty slots (clears their bits), reads them from L1, sets the length of
+//! the L2 blob to the blob's length, and writes the slots with data in
+//! place; a slot of zeros is not written (and punched in L2 if L2 may have
+//! data there). Nothing is synced: the slots wait for a sync point. A
+//! write that lands in a taken slot marks it dirty again when it ends, so
+//! it goes up again. The first upload of a blob without L2 copy creates
+//! and commits an empty L2 blob first; the cell remembers that
+//! (`l2_blob`). One worker at a time uploads the chunks of a blob. Growing
+//! an encrypted L2 blob rewrites the encrypted tail at its old length;
+//! that tail lies in the chunk that held the old end, which every growth
+//! marks dirty (and brings into L1), so the rewrite never touches a chunk
+//! that is read from L2.
 //!
-//! Digests. Every upload stores the digest of each chunk it wrote to L2
-//! (`chunked::chunk_digest`): a chunk upload together with the chunk's
-//! bits (`MetaStore::write_chunks_hashed`), a whole-blob upload before its
-//! flip to clean (`MetaStore::set_chunk_hashes`). A digest describes what
-//! L2 has; it is only used while its chunk is clean. Every whole chunk read
-//! from L2 to land in L1 is checked against it before it is written to L1
-//! (`refill`), and a whole-blob fetch checks its temporary blob before the
-//! commit (`check_copy`). A mismatch is `Error::Corrupt` (`EIO`), logged and
-//! counted. Reads served from L2 directly are not checked.
+//! Sync points (`sync_blob`). A chunk becomes clean only at a sync point
+//! of its blob, under the blob's claim: the L2 blob gets the blob's length
+//! if it lacks it, then the L2 blob that the uploads since the last sync
+//! point wrote into is synced, then the L1 file they read from, then one
+//! durable commit marks every chunk clean whose slots are all uploaded and
+//! that no write is in (`ChunkState::cleanable`), with the `data` bits of
+//! its slots (`MetaStore::write_chunks_slots`). A failed sync of L2 or L1
+//! sends the slots back to their upload; a failed commit leaves the chunks
+//! dirty. Sync points run on demand: when every dirty chunk of a blob
+//! waits only for one and no writer is registered (`Complete`), when the
+//! uploads since the last one reach `sync_max_bytes` or `sync_max_age`
+//! (`Bound`), on an `fsync` of the file (`Fsync`), before the evictor
+//! evicts or punches (`Evict`, for every blob with uploads that wait), and
+//! on shutdown. A crash before a sync point loses only the knowledge of
+//! the uploads: the chunks are dirty in the metadata, and the next run
+//! uploads all their slots with data again. Nothing that relies on L2
+//! being the only copy (a punch, an eviction) happens before the sync
+//! point: it needs clean chunks.
 //!
-//! Second eviction stage (`punch_pass`). When evicting whole clean blobs
+//! Slots and their `data` bits. A clean chunk has one `data` bit per slot:
+//! the slot was uploaded with data. A read from L2 of a clean chunk
+//! (`chunked::SlotPlan`) returns zeros for a slot without the bit, without
+//! a read of L2 (L2 may hold old bytes there, from an upload before a
+//! crash), and fails with `Error::Corrupt` (`EIO`), logged and counted in
+//! `slot_hole_errors_total`, for a slot with the bit that reads as a hole
+//! (all zeros, or past the end of the L2 blob): L2 lost data it had
+//! confirmed with a sync. This holds for every read from L2: reads of
+//! punched chunks, of handles that read L2 directly, partial ones, the
+//! fills that bring chunks back into L1, and whole-blob fetches. Chunks
+//! uploaded before the bits existed (migrated from schema version 2) are
+//! `unchecked`: read as they are until their next upload, which takes all
+//! their slots.
+//!
+//! Second eviction stage (`punch_pass`). The evictor first runs the sync
+//! points of the blobs whose uploads wait for one, so their chunks are
+//! clean and candidates of both stages. When evicting whole clean blobs
 //! (least recently used first) does not reach `target_free`, the evictor
 //! punches uploaded clean chunks out of L1 files (`BlobFile::punch_hole`):
 //! blobs by their last access, and within a blob the oldest upload first.
@@ -422,7 +452,10 @@
 //! I/O (the punch itself is the exception: one `fallocate`). The `punch`
 //! lock comes before the cell lock; readers take it without a state lock,
 //! and the evictor only tries it. A claim (the `busy` map) comes before
-//! the cell lock. A truncation's hold comes before the state lock (or is
+//! the cell lock. A sync point holds the blob's claim across its syncs and
+//! takes the `rewrite` lock (for a length change) and the cell lock under
+//! it, like a chunk upload; an `fsync` waits for the claim holding nothing,
+//! the evictor and the upload workers only try it. A truncation's hold comes before the state lock (or is
 //! taken under it without waiting for another hold); a fill holds no
 //! state lock and waits for no claim while it runs, and a fill under a
 //! claim waits for no hold.
@@ -486,6 +519,10 @@ pub(crate) enum Phase {
 /// The test hook of whole-blob changes.
 #[cfg(test)]
 type LayersHook = Arc<dyn Fn(BlobId, LayerUpdate, Phase) -> Result<()> + Send + Sync>;
+
+/// The test hook of the steps of a sync point.
+#[cfg(test)]
+type SyncHook = Arc<dyn Fn(BlobId, chunked::SyncStep) -> Result<()> + Send + Sync>;
 
 /// How the test hook sees the undo of an eviction (`Tier::restore_l1`).
 pub(crate) const L1_BACK: LayerUpdate = LayerUpdate {
@@ -591,12 +628,14 @@ pub struct TierConfig {
     /// A read never starts a fetch of a blob larger than this fraction of
     /// the L1 filesystem's total size (0 < fraction <= 1).
     pub max_fetch_fraction: f64,
-    /// A chunk of a blob under an `upload_early` rule is uploaded once it
+    /// A slot of a blob under an `upload_early` rule is uploaded once it
     /// was not written for this long.
     pub chunk_quiet: Duration,
-    /// An early upload skips a quiet chunk that still has holes in L1
-    /// until it was not written for this long. 0 skips none.
-    pub chunk_hole_wait: Duration,
+    /// A blob gets a sync point once the uploads since its last one wrote
+    /// this many bytes to L2 ...
+    pub sync_max_bytes: u64,
+    /// ... or once the first of them is this old.
+    pub sync_max_age: Duration,
     /// How long a write waits for L1 space before it fails.
     pub write_wait_timeout: Duration,
 }
@@ -870,6 +909,12 @@ pub struct Tier {
     /// (`apply_layers`, `restore_l1`), called outside every lock.
     #[cfg(test)]
     layers_hook: Mutex<Option<LayersHook>>,
+    /// Test hook before each step of a sync point, called outside every
+    /// lock. An error fails the sync point at that step.
+    #[cfg(test)]
+    sync_hook: Mutex<Option<SyncHook>>,
+    /// Bytes uploaded to L2 that no sync point covers yet, over all cells.
+    unsynced_total: AtomicU64,
     /// Numbers the chunk uploads, for the order of the second eviction
     /// stage.
     upload_seq: AtomicU64,
@@ -1139,6 +1184,12 @@ struct Fetch {
     size: u64,
     chunks: u64,
     src: Box<dyn BlobFile>,
+    /// The chunk bits of the blob when the fetch started, for the reads
+    /// from L2 (`chunked::SlotPlan`): the blob is clean and stays so while
+    /// the fetch holds its claim.
+    map: tierfs_core::ChunkMap,
+    /// For the count of slots that read as holes.
+    metrics: Option<Arc<Metrics>>,
     /// The L1 temporary blob. Taken out to commit or discard it, once no
     /// reader is left.
     temp: Mutex<Option<Arc<dyn BlobFile>>>,
@@ -1165,6 +1216,8 @@ impl Fetch {
         size: u64,
         temp: Box<dyn BlobFile>,
         cancel: Arc<AtomicBool>,
+        map: tierfs_core::ChunkMap,
+        metrics: Option<Arc<Metrics>>,
     ) -> Self {
         let chunks = size.div_ceil(FETCH_CHUNK);
         Fetch {
@@ -1172,6 +1225,8 @@ impl Fetch {
             size,
             chunks,
             src,
+            map,
+            metrics,
             temp: Mutex::new(Some(Arc::from(temp))),
             cancel,
             st: Mutex::new(FetchState {
@@ -1253,7 +1308,28 @@ impl Fetch {
             while off < end {
                 let n = (end - off).min(COPY_BUF as u64) as usize;
                 buf.resize(n, 0);
-                read_full(&*self.src, &mut buf, off).map_err(|e| (e, false))?;
+                // Slot by slot as the bits say: a slot with data must not
+                // read as a hole.
+                let plan = chunked::SlotPlan::new(&self.map, off, n as u64);
+                let got = chunked::read_planned(&*self.src, &plan, &mut buf, off).map_err(|e| {
+                    let e = match e {
+                        chunked::PlanErr::Io(e) => e,
+                        chunked::PlanErr::Hole(s) => {
+                            chunked::hole_error(self.metrics.as_deref(), self.id, s)
+                        }
+                    };
+                    (e, false)
+                })?;
+                if got < n {
+                    return Err((
+                        Error::Corrupt(format!(
+                            "blob ended at {}, expected {} more bytes",
+                            off + got as u64,
+                            n - got
+                        )),
+                        false,
+                    ));
+                }
                 temp.write_at(&buf, off).map_err(|e| (e, true))?;
                 off += n as u64;
                 copied += n as u64;
@@ -1440,11 +1516,18 @@ impl Claim<'_> {
     /// Fails with `NotFound` once a delete cancelled this claim, and with
     /// `Other` on shutdown.
     fn check(&self) -> Result<()> {
-        if self.cancel.load(Ordering::SeqCst) {
-            return Err(Error::NotFound);
-        }
+        self.check_cancel()?;
         if self.tier.stopping() {
             return Err(Error::Other("interrupted by shutdown".into()));
+        }
+        Ok(())
+    }
+
+    /// Fails with `NotFound` once a delete cancelled this claim. For the
+    /// sync points of a shutdown, which run after the stop.
+    fn check_cancel(&self) -> Result<()> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(Error::NotFound);
         }
         Ok(())
     }
@@ -1525,6 +1608,9 @@ impl Tier {
             cells_gen: AtomicU64::new(0),
             #[cfg(test)]
             layers_hook: Mutex::new(None),
+            #[cfg(test)]
+            sync_hook: Mutex::new(None),
+            unsynced_total: AtomicU64::new(0),
             upload_seq: AtomicU64::new(0),
             space_waiters: AtomicUsize::new(0),
             space_needed: AtomicU64::new(0),
@@ -1665,6 +1751,9 @@ impl Tier {
         }
         info!("tier: workers stopped");
         self.abandon_idle_fetches();
+        // Uploads that wait for a sync point: synced now, they need not
+        // be uploaded again after the restart.
+        let _ = self.sync_pending(tierfs_metrics::SyncReason::Shutdown, true);
         self.finish_repairs(REPAIR_GRACE);
     }
 
@@ -2316,6 +2405,7 @@ impl Tier {
             Err(e) => warn!("tier: gauge chunks_dirty: {e}"),
         }
         m.set_open_handles(self.open_handles());
+        m.set_unsynced_bytes(self.unsynced_total.load(Ordering::SeqCst));
         m.update_resident_gauges();
     }
 
@@ -2724,6 +2814,9 @@ impl Tier {
             return;
         }
         lock(&self.delete_retry).remove(&id);
+        // First: the cell may keep the L2 blob open for a sync point, and
+        // some servers refuse to delete an open file.
+        self.drop_cell(id);
         if let Err(e) = self.l1.delete(id) {
             warn!("tier: delete of blob {id} from L1 failed: {e}");
         }
@@ -2733,7 +2826,6 @@ impl Tier {
             }
         }
         lock(&self.evict_retry).remove(&id);
-        self.drop_cell(id);
         if let Some(m) = &self.metrics {
             m.forget(id);
         }
@@ -3237,7 +3329,8 @@ impl Tier {
         // The cell has the bits (it is their only writer). A chunk in L1
         // (the others were punched) may be dirty, and the L1 file may be
         // open: the blob is filled, never fetched whole.
-        if self.chunk_cell(id)?.lock().map.l1.any() {
+        let map = self.chunk_cell(id)?.lock().map.clone();
+        if map.l1.any() {
             debug!("tier: blob {id} is partly in L1, filling instead of fetching");
             return Ok(Started::Partial);
         }
@@ -3262,7 +3355,15 @@ impl Tier {
                 return Err(e);
             }
         };
-        let fetch = Arc::new(Fetch::new(id, src, size, temp, Arc::clone(&claim.cancel)));
+        let fetch = Arc::new(Fetch::new(
+            id,
+            src,
+            size,
+            temp,
+            Arc::clone(&claim.cancel),
+            map,
+            self.metrics.clone(),
+        ));
         {
             let mut busy = lock(&self.busy);
             if let Some(e) = busy.get_mut(&id) {
@@ -3355,9 +3456,6 @@ impl Tier {
             }
             let temp = temp.ok_or_else(|| Error::Other("temp blob gone".into()))?;
             temp.set_len(f.size)?;
-            // Every chunk with a digest must match it before the copy
-            // counts as the blob's L1 copy.
-            self.check_copy(id, &*temp, f.size)?;
             temp.sync()?;
             drop(temp);
             self.l1.commit(id)
@@ -3703,6 +3801,9 @@ impl Tier {
         };
         self.repair_all();
         self.save_unsaved();
+        // Blobs whose uploads wait for a sync point that is due now, also
+        // those no part of this pass visits.
+        self.sync_due();
         // Below `min_free`, early uploads do not wait for `chunk_quiet`
         // either: uploaded chunks can be punched.
         let low = match self.effective_free(0) {
@@ -3714,10 +3815,10 @@ impl Tier {
         };
         self.low_space.store(low, Ordering::SeqCst);
         let mut done = 0;
-        // Blobs under an `upload_early` rule: their quiet chunks, while
+        // Blobs under an `upload_early` rule: their quiet slots, while
         // writers may still be at work. All of them: a blob without a
-        // chunk to upload now (written right now, or with holes, see
-        // `skip_holes`) must not keep the ones behind it from their turn.
+        // slot to upload now (written right now) must not keep the ones
+        // behind it from their turn.
         // A blob that another worker uploads is skipped (`Uploading`), so
         // the workers spread over the blobs.
         //
@@ -3780,9 +3881,13 @@ impl Tier {
             };
             handled = true;
             // A blob with chunks in L2 already uploads only its dirty
-            // chunks, in place.
+            // slots, in place, and so does one that chunk uploads write
+            // into: a whole upload would replace that L2 blob under them.
             let in_place = match self.chunk_cell(c.id) {
-                Ok(cell) => cell.lock().map.l2.any(),
+                Ok(cell) => {
+                    let st = cell.lock();
+                    st.map.l2.any() || st.l2_blob
+                }
                 Err(Error::NotFound) => continue,
                 Err(e) => {
                     self.upload_failed(c.id, &e);
@@ -3846,12 +3951,12 @@ impl Tier {
         let cell = self.chunk_cell(id)?;
         // Every write that ends (or fails) after this point, and every
         // length change, moves the cell's generation counter on.
-        let (geometry, gen) = {
-            let st = cell.lock();
-            (st.map.geometry, st.next_gen)
-        };
-        let mut hasher = chunked::ChunkHasher::new(geometry);
-        let len = copy_into_seen(&*src, l2, id, &|| claim.check(), &mut |d| hasher.update(d))?;
+        let gen = cell.lock().next_gen;
+        // The `data` bits of what L2 gets: a slot with a byte that is not
+        // zero.
+        let mut scan = chunked::SlotScanner::new(before.size);
+        let len = copy_into_seen(&*src, l2, id, &|| claim.check(), &mut |d| scan.update(d))?;
+        let data = scan.finish(len);
         // The blob becomes clean below, and may be evicted or punched then:
         // the bytes copied must be on the L1 disk, not only in the page
         // cache (see `upload_chunk`).
@@ -3896,17 +4001,6 @@ impl Tier {
             }
             Err(e) => return Err(e),
         }
-        // The digests of what L2 has now, before the blob counts as clean.
-        // They describe the new L2 blob whether or not the flip below
-        // sticks.
-        match self.meta.set_chunk_hashes(id, &hasher.finish()) {
-            Ok(()) => {}
-            Err(Error::NotFound) => {
-                drop_copy();
-                return Ok(false);
-            }
-            Err(e) => return Err(e),
-        }
         let clean = LayerUpdate {
             in_l1: None,
             in_l2: Some(true),
@@ -3920,9 +4014,12 @@ impl Tier {
             std::ptr::eq(c, &*cell)
                 && !c.unsaved.load(Ordering::SeqCst)
                 && st.next_gen == gen
+                && st.map.size == len
                 && st.mem.iter().all(|m| m.writing == 0)
         };
-        match self.apply_layers_if(id, clean, unchanged) {
+        // Clean with the `data` bits of the copy, which describe the new
+        // L2 blob, in one durable commit.
+        match self.apply_clean_if(id, clean, &data, unchanged) {
             Ok(true) => {}
             Ok(false) => {
                 info!("tier: blob {id} written during upload, stays dirty");
@@ -4101,6 +4198,10 @@ impl Tier {
         }
         let target_i = i128::from(target);
         info!("tier: effective L1 free {free} below {trigger}, evicting to {target}");
+        // Uploaded chunks that wait for a sync point: clean after it, they
+        // are candidates of both stages. Nothing is evicted or punched
+        // before L2 has it on disk and the bits are durable.
+        let _ = self.sync_pending(tierfs_metrics::SyncReason::Evict, false);
         let mut evicted = 0;
         'rounds: loop {
             let cands = self.meta.eviction_candidates(EVICT_BATCH)?;
@@ -4867,6 +4968,12 @@ impl Handle {
         if !self.tier.save_cell(id) {
             warn!("tier: sync of blob {id} failed, its chunk state is unsaved");
             return Err(Error::Io(std::io::Error::from_raw_os_error(libc::EIO)));
+        }
+        // Uploads of the file that wait for a sync point get it now. Its
+        // failure does not fail the `fsync`: L1 has the data on disk, and
+        // the slots are uploaded again.
+        if let Err(e) = self.tier.sync_point(id, tierfs_metrics::SyncReason::Fsync) {
+            warn!("tier: sync point of blob {id} failed: {e}");
         }
         self.tier.meta.make_durable()
     }

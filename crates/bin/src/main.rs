@@ -160,7 +160,15 @@ fn fsck_to(config: &Path, out: &mut impl std::io::Write) -> Result<bool> {
     // Before and after the scan: a mount that started or ended during it
     // makes its results just as unreliable.
     let before = instance_running(&cfg.db);
-    let report = fsck::fsck(&meta, &l1, l2.as_ref().map(|s| s as &dyn BlobStore))?;
+    let format = match &cfg.l2 {
+        Some(c) if c.encrypt => fsck::Format::Encrypted,
+        _ => fsck::Format::Plain,
+    };
+    let report = fsck::fsck(
+        &meta,
+        &l1,
+        l2.as_ref().map(|s| (s as &dyn BlobStore, format)),
+    )?;
     let rollback = rollback_state(&cfg.db, &meta);
     let after = instance_running(&cfg.db);
     let (mounted, note) = mount_state(before, after);
@@ -186,24 +194,27 @@ fn fsck_to(config: &Path, out: &mut impl std::io::Write) -> Result<bool> {
     Ok(report.is_clean())
 }
 
-/// For a migrated database with a copy of its version 1 next to it (see
-/// `tierfs_meta::v1_backup_path`): the copy, and whether a rollback to it
-/// is safe. `None` without such a copy.
+/// For a migrated database with a copy of an older version next to it
+/// (see `tierfs_meta::backup_path`): the copy, and whether a rollback to
+/// it is safe. The newest copy of a version older than the database counts
+/// (`<db>.v2.bak` from the migration of version 2, `<db>.v1.bak` from one
+/// of version 1). `None` without such a copy.
 fn rollback_state(db: &Path, meta: &SqliteMeta) -> Option<(PathBuf, Result<fsck::Rollback>)> {
-    if meta.schema_version() == 1 {
-        return None;
-    }
     // The migration names the copy after the database file with symbolic
     // links resolved.
     let real = std::fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
-    let copy = tierfs_meta::v1_backup_path(&real);
-    if !copy.exists() {
-        return None;
-    }
+    let (version, copy) = (1..meta.schema_version())
+        .map(|v| (v, tierfs_meta::backup_path(&real, v)))
+        .filter_map(|(v, p)| {
+            let t = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
+            Some((t, v, p))
+        })
+        .max_by_key(|(t, v, _)| (*t, *v))
+        .map(|(_, v, p)| (v, p))?;
     let r = SqliteMeta::open_read_only(&copy).and_then(|c| {
-        if c.schema_version() != 1 {
+        if c.schema_version() != version {
             return Err(Error::Other(format!(
-                "the copy has schema version {}, not 1",
+                "the copy has schema version {}, not {version}",
                 c.schema_version()
             )));
         }
@@ -580,6 +591,9 @@ fn instance_running(db: &Path) -> Result<Probe> {
 
 fn run_mount(config: &Path) -> Result<()> {
     let cfg = Arc::new(Config::load(config)?);
+    for w in &cfg.deprecated {
+        warn!("config: {w}");
+    }
     // Held until this function returns, after the unmount and shutdown.
     let _instance = lock_instance(&cfg.db, LOCK_RETRY)?;
 
@@ -632,7 +646,8 @@ fn run_mount(config: &Path) -> Result<()> {
         admit_bytes: cfg.tiering.admit_bytes,
         max_fetch_fraction: cfg.tiering.max_fetch_fraction,
         chunk_quiet: cfg.tiering.chunk_quiet,
-        chunk_hole_wait: cfg.tiering.chunk_hole_wait,
+        sync_max_bytes: cfg.tiering.sync_max_bytes,
+        sync_max_age: cfg.tiering.sync_max_age,
         write_wait_timeout: cfg.tiering.write_wait_timeout,
     };
     let tier = Tier::with_metrics(
@@ -782,7 +797,33 @@ mod tests {
         match rollback_state(&link, &meta) {
             Some((p, Err(e))) => {
                 assert_eq!(p, copy);
-                assert!(e.to_string().contains("schema version 2, not 1"), "{e}");
+                assert!(e.to_string().contains("schema version 3, not 1"), "{e}");
+            }
+            other => panic!("expected the copy to be refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fsck_takes_the_newest_copy_of_an_older_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.sqlite");
+        drop(SqliteMeta::open(&db, tierfs_core::Policy::Tiered).unwrap());
+        let meta = SqliteMeta::open_read_only(&db).unwrap();
+        let v1 = tierfs_meta::backup_path(&db, 1);
+        let v2 = tierfs_meta::backup_path(&db, 2);
+        std::fs::copy(&db, &v1).unwrap();
+        std::fs::copy(&db, &v2).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&v1)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        match rollback_state(&db, &meta) {
+            Some((p, Err(e))) => {
+                assert_eq!(p, v2);
+                assert!(e.to_string().contains("schema version 3, not 2"), "{e}");
             }
             other => panic!("expected the copy to be refused, got {other:?}"),
         }

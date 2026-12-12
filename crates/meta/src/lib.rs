@@ -12,12 +12,18 @@
 //!   The row also holds the chunk state ([`ChunkMap`]): the geometry
 //!   (`chunk_size`, `chunk_offset`) and one bitmap each for `l1`, `l2` and
 //!   `dirty` (`chunk_l1`, `chunk_l2`, `chunk_dirty`, little-endian bytes).
-//!   The table `chunk_hashes` holds per chunk the digest of what its last
-//!   upload wrote to L2 ([`ChunkHash`], see
-//!   [`MetaStore::write_chunks_hashed`]); its rows go with the blob row,
-//!   the rows of chunks a shrink removed go with the shrink, and all rows of
-//!   the blob go with a change of its geometry. A separate
-//!   table, so the frequent updates of the bits do not rewrite the digests.
+//!   One more bitmap, `chunk_unchecked`, marks the chunks whose slot bits
+//!   are unknown (uploaded before schema version 3).
+//!   The table `chunk_slots` holds per chunk the `data` bits of its 64 KiB
+//!   slots (see [`ChunkMap`] and [`MetaStore::write_chunks_slots`]): an
+//!   integer for chunks of at most 64 slots, a little-endian blob for
+//!   larger ones. A chunk without a row has no `data` bit. Its rows go with
+//!   the blob row, the rows of chunks a shrink removed go with the shrink,
+//!   and a change of the geometry writes them again. A separate table, so
+//!   the frequent updates of the bits do not rewrite the slot bits, and a
+//!   sync point updates one small row per chunk.
+//!   The table `geometry_hints` is empty: it is reserved for chunk
+//!   geometries that a later version takes from hints by path.
 //!   The layer flags `in_l1`, `in_l2` and `dirty`, and the helper columns
 //!   `l1_part` (some but not all chunks in L1), `punchable` (bytes of
 //!   chunks that may be punched out of L1), `l1_size` (bytes the L1 file
@@ -55,7 +61,7 @@
 //! dirty anyway). It is not for the chunk transitions that the stores act
 //! on right after the commit: a chunk that becomes dirty (the data write
 //! into L1 follows), a chunk that becomes clean (it may be punched or
-//! evicted next, and its digest describes the new L2 bytes), and a chunk
+//! evicted next, and its slot bits describe the new L2 bytes), and a chunk
 //! that leaves L1 (the hole punch or the delete of the L1 file follows).
 //! Two more: a dirty chunk that comes back into L1 (`restore_l1`, the undo
 //! of an eviction that a write overlapped: lost, it would leave the only
@@ -101,7 +107,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior};
 use tierfs_core::{
-    Attr, Bits, BlobId, BlobState, ChunkHash, ChunkMap, DirEntry, Error, FileKind, Geometry, Ino,
+    slot_count, Attr, Bits, BlobId, BlobState, ChunkMap, DirEntry, Error, FileKind, Geometry, Ino,
     LayerUpdate, MetaStore, NewNode, Policy, PolicyResolver, Released, Result, SetAttr,
     MAX_FILE_SIZE, ROOT_INO,
 };
@@ -113,8 +119,11 @@ mod tests;
 ///
 /// Every schema change needs a new version and a migration from the
 /// previous one in `setup`. Version 2 added the chunk state of blobs and
-/// the `early` flag of inodes (`migrate_v1`).
-pub const SCHEMA_VERSION: i64 = 2;
+/// the `early` flag of inodes (`migrate_v1`). Version 3 replaced the chunk
+/// digests with the `data` bits of the slots (`chunk_slots`) and the
+/// `unchecked` bits of the chunks, and added the empty table
+/// `geometry_hints` (`MIGRATE_V2`).
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// How long `record_access` may buffer access times before writing them.
 pub const ACCESS_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
@@ -147,7 +156,8 @@ CREATE TABLE blobs (
     l1_part      INTEGER NOT NULL DEFAULT 0,
     punchable    INTEGER NOT NULL DEFAULT 0,
     l1_size      INTEGER NOT NULL DEFAULT 0,
-    dirty_chunks INTEGER NOT NULL DEFAULT 0
+    dirty_chunks INTEGER NOT NULL DEFAULT 0,
+    chunk_unchecked BLOB NOT NULL DEFAULT x''
 ) WITHOUT ROWID;
 
 CREATE TABLE inodes (
@@ -176,13 +186,32 @@ CREATE TABLE dentries (
 CREATE INDEX dentries_ino ON dentries(ino);
 
 CREATE INDEX blobs_reserved ON blobs(reserved) WHERE reserved > 0;
+";
 
-CREATE TABLE chunk_hashes (
-    blob BLOB NOT NULL REFERENCES blobs(id) ON DELETE CASCADE,
-    idx  INTEGER NOT NULL,
-    hash BLOB NOT NULL CHECK (length(hash) = 16),
+/// Tables of version 3 (also created by the migration from version 2).
+const SCHEMA_V3_TABLES: &str = "
+CREATE TABLE chunk_slots (
+    blob      BLOB NOT NULL REFERENCES blobs(id) ON DELETE CASCADE,
+    idx       INTEGER NOT NULL,
+    data_mask NOT NULL,
     PRIMARY KEY (blob, idx)
 ) WITHOUT ROWID;
+CREATE TABLE geometry_hints (
+    path         BLOB PRIMARY KEY NOT NULL,
+    chunk_size   INTEGER NOT NULL,
+    chunk_offset INTEGER NOT NULL,
+    created      INTEGER NOT NULL
+) WITHOUT ROWID;
+";
+
+/// Migration from version 2: the `unchecked` bits (every chunk with an L2
+/// copy, whose slots nobody knows), the slot table instead of the chunk
+/// digests, and the hint table. A database of version 1 runs it after
+/// `MIGRATE_V1`, with no chunk in L2 yet; its bits are filled in after.
+const MIGRATE_V2: &str = "
+ALTER TABLE blobs ADD COLUMN chunk_unchecked BLOB NOT NULL DEFAULT x'';
+UPDATE blobs SET chunk_unchecked = chunk_l2;
+DROP TABLE IF EXISTS chunk_hashes;
 ";
 
 /// Indexes of version 2 (also created by the migration from version 1).
@@ -579,12 +608,15 @@ fn insert_blob(c: &Connection, id: BlobId, size: u64, now: i64) -> R<()> {
     Ok(())
 }
 
-/// The chunk state of a blob. `NotFound` if there is no such blob.
-fn load_map(c: &Connection, id: BlobId) -> R<ChunkMap> {
-    type Row = (i64, i64, i64, Vec<u8>, Vec<u8>, Vec<u8>);
+/// The chunk state of a blob. `NotFound` if there is no such blob. With
+/// `slots`, the `data` bits come from `chunk_slots`; without, they are all
+/// clear (for callers that only change the other bits).
+fn load_map(c: &Connection, id: BlobId, slots: bool) -> R<ChunkMap> {
+    type Row = (i64, i64, i64, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
     let row: Option<Row> = c
         .prepare_cached(
-            "SELECT size, chunk_size, chunk_offset, chunk_l1, chunk_l2, chunk_dirty
+            "SELECT size, chunk_size, chunk_offset, chunk_l1, chunk_l2, chunk_dirty,
+                    chunk_unchecked
              FROM blobs WHERE id = ?1",
         )?
         .query_row([&id_bytes(id)[..]], |r| {
@@ -595,12 +627,29 @@ fn load_map(c: &Connection, id: BlobId) -> R<ChunkMap> {
                 r.get(3)?,
                 r.get(4)?,
                 r.get(5)?,
+                r.get(6)?,
             ))
         })
         .optional()?;
-    let Some((size, csize, coff, l1, l2, dirty)) = row else {
+    let Some((size, csize, coff, l1, l2, dirty, unchecked)) = row else {
         return fail(Error::NotFound);
     };
+    let mut map = map_from_row(id, (size, csize, coff, l1, l2, dirty), Some(&unchecked))?;
+    if slots {
+        load_slots(c, id, &mut map)?;
+    }
+    Ok(map)
+}
+
+/// The chunk map of a blob row of version 2 or 3: size, geometry and the
+/// three bitmaps, checked, and the `unchecked` bits (`None` for a database
+/// of version 2, whose chunks with an L2 copy all count as unchecked). An
+/// empty `unchecked` bitmap means none. No `data` bit is set.
+fn map_from_row(
+    id: BlobId,
+    (size, csize, coff, l1, l2, dirty): (i64, i64, i64, Vec<u8>, Vec<u8>, Vec<u8>),
+    unchecked: Option<&[u8]>,
+) -> R<ChunkMap> {
     let geometry = Geometry {
         size: i64_u64(csize),
         offset: i64_u64(coff),
@@ -628,35 +677,137 @@ fn load_map(c: &Connection, id: BlobId) -> R<ChunkMap> {
             )));
         }
     }
+    let l2 = Bits::from_bytes(&l2, n);
+    let unchecked = match unchecked {
+        None => l2.clone(),
+        Some([]) => Bits::new(n, false),
+        Some(b) if b.len() as u64 == want => Bits::from_bytes(b, n),
+        Some(b) => {
+            return fail(Error::Corrupt(format!(
+                "blob {id} has an unchecked bitmap of {} bytes, its {n} chunks need {want}",
+                b.len()
+            )))
+        }
+    };
     Ok(ChunkMap {
         geometry,
         size,
         l1: Bits::from_bytes(&l1, n),
-        l2: Bits::from_bytes(&l2, n),
+        l2,
         dirty: Bits::from_bytes(&dirty, n),
+        unchecked,
+        data: Bits::new(slot_count(size), false),
     })
+}
+
+/// The chunk map of a blob of a database of version 2 (a read-only open
+/// for fsck before the migration).
+fn load_map_v2(c: &Connection, id: BlobId) -> R<ChunkMap> {
+    type Row = (i64, i64, i64, Vec<u8>, Vec<u8>, Vec<u8>);
+    let row: Option<Row> = c
+        .prepare_cached(
+            "SELECT size, chunk_size, chunk_offset, chunk_l1, chunk_l2, chunk_dirty
+             FROM blobs WHERE id = ?1",
+        )?
+        .query_row([&id_bytes(id)[..]], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .optional()?;
+    let Some(row) = row else {
+        return fail(Error::NotFound);
+    };
+    map_from_row(id, row, None)
+}
+
+/// Reads the `data` bits of `map` from `chunk_slots`. Rows of chunks the
+/// blob no longer has are ignored, and so are bits past its end.
+fn load_slots(c: &Connection, id: BlobId, map: &mut ChunkMap) -> R<()> {
+    use rusqlite::types::Value;
+    let rows = c
+        .prepare_cached("SELECT idx, data_mask FROM chunk_slots WHERE blob = ?1")?
+        .query_map([&id_bytes(id)[..]], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Value>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let count = map.count();
+    for (idx, v) in rows {
+        let i = i64_u64(idx);
+        if i >= count {
+            continue;
+        }
+        let per = map.geometry.slots_per_chunk();
+        let bits = match v {
+            Value::Integer(m) => Bits::from_bytes(&m.to_le_bytes(), per),
+            Value::Blob(b) => Bits::from_bytes(&b, per),
+            _ => {
+                return fail(Error::Corrupt(format!(
+                    "blob {id} has a slot mask of chunk {i} that is neither a number nor bytes"
+                )))
+            }
+        };
+        map.set_chunk_data(i, &bits);
+    }
+    Ok(())
+}
+
+/// Stores the `data` bits of chunk `i` of `map`: a row with the mask (an
+/// integer for chunks of at most 64 slots, bytes otherwise), or no row if
+/// no bit is set.
+fn store_slots(c: &Connection, id: BlobId, map: &ChunkMap, i: u64) -> R<()> {
+    use rusqlite::types::Value;
+    let bits = map.chunk_data(i);
+    if !bits.any() {
+        c.prepare_cached("DELETE FROM chunk_slots WHERE blob = ?1 AND idx = ?2")?
+            .execute(params![&id_bytes(id)[..], size_i64(i)?])?;
+        return Ok(());
+    }
+    let bytes = bits.to_bytes();
+    let v = if bits.len() <= 64 {
+        let mut b = [0u8; 8];
+        b[..bytes.len()].copy_from_slice(&bytes);
+        Value::Integer(i64::from_le_bytes(b))
+    } else {
+        Value::Blob(bytes)
+    };
+    c.prepare_cached(
+        "INSERT OR REPLACE INTO chunk_slots (blob, idx, data_mask) VALUES (?1, ?2, ?3)",
+    )?
+    .execute(params![&id_bytes(id)[..], size_i64(i)?, v])?;
+    Ok(())
 }
 
 /// Writes the chunk state and size of a blob and the flags derived from
 /// them, and the size to every inode of the blob whose size differs.
-/// Returns the number of rows changed (0 if there is no such blob).
+/// Returns the number of rows changed (0 if there is no such blob). The
+/// `data` bits are written only for a change of the geometry (all of
+/// them, since their chunk indices change): `write_chunks_slots` writes
+/// those of the chunks it is given. The rows of chunks past the end go.
 fn store_map(c: &Connection, id: BlobId, map: &ChunkMap) -> R<usize> {
-    // The digests of a blob whose geometry changes describe other chunks.
-    c.prepare_cached(
-        "DELETE FROM chunk_hashes WHERE blob = ?1 AND EXISTS
-            (SELECT 1 FROM blobs WHERE id = ?1 AND (chunk_size != ?2 OR chunk_offset != ?3))",
-    )?
-    .execute(params![
-        &id_bytes(id)[..],
-        size_i64(map.geometry.size)?,
-        size_i64(map.geometry.offset)?,
-    ])?;
+    let regrid: bool = c
+        .prepare_cached("SELECT chunk_size != ?2 OR chunk_offset != ?3 FROM blobs WHERE id = ?1")?
+        .query_row(
+            params![
+                &id_bytes(id)[..],
+                size_i64(map.geometry.size)?,
+                size_i64(map.geometry.offset)?,
+            ],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(false);
     let n = c
         .prepare_cached(
             "UPDATE blobs SET size = ?2, chunk_size = ?3, chunk_offset = ?4,
                 chunk_l1 = ?5, chunk_l2 = ?6, chunk_dirty = ?7,
                 in_l1 = ?8, in_l2 = ?9, dirty = ?10, l1_part = ?11, punchable = ?12,
-                l1_size = ?13, dirty_chunks = ?14
+                l1_size = ?13, dirty_chunks = ?14, chunk_unchecked = ?15
              WHERE id = ?1",
         )?
         .execute(params![
@@ -674,9 +825,17 @@ fn store_map(c: &Connection, id: BlobId, map: &ChunkMap) -> R<usize> {
             size_i64(map.punchable_bytes())?,
             size_i64(map.l1_bytes())?,
             size_i64(map.dirty_chunks())?,
+            map.unchecked.to_bytes(),
         ])?;
-    // Digests of chunks that a shrink removed.
-    c.prepare_cached("DELETE FROM chunk_hashes WHERE blob = ?1 AND idx >= ?2")?
+    if regrid {
+        c.prepare_cached("DELETE FROM chunk_slots WHERE blob = ?1")?
+            .execute([&id_bytes(id)[..]])?;
+        for i in 0..map.count() {
+            store_slots(c, id, map, i)?;
+        }
+    }
+    // Slot bits of chunks that a shrink removed.
+    c.prepare_cached("DELETE FROM chunk_slots WHERE blob = ?1 AND idx >= ?2")?
         .execute(params![&id_bytes(id)[..], size_i64(map.count())?])?;
     // The inodes of the blob have its size, whichever call changed it: a
     // persist without a write record (a retry after a failed one) must
@@ -709,7 +868,13 @@ fn check_map(id: BlobId, map: &ChunkMap) -> Result<()> {
         return Err(Error::FileTooBig);
     }
     let n = map.count();
-    if !map.geometry.is_valid() || map.l1.len() != n || map.l2.len() != n || map.dirty.len() != n {
+    if !map.geometry.is_valid()
+        || map.l1.len() != n
+        || map.l2.len() != n
+        || map.dirty.len() != n
+        || map.unchecked.len() != n
+        || map.data.len() != slot_count(map.size)
+    {
         return Err(Error::Invalid(format!(
             "chunk map of blob {id} does not match its size"
         )));
@@ -723,7 +888,7 @@ fn resize_blob(c: &Connection, id: BlobId, size: u64, dirty_all: bool) -> R<()> 
     if size > MAX_FILE_SIZE {
         return fail(Error::FileTooBig);
     }
-    let mut map = load_map(c, id)?;
+    let mut map = load_map(c, id, false)?;
     map.resize(size);
     if dirty_all {
         for i in 0..map.count() {
@@ -736,10 +901,11 @@ fn resize_blob(c: &Connection, id: BlobId, size: u64, dirty_all: bool) -> R<()> 
     Ok(())
 }
 
-/// Fills in the chunk bits of the blobs of a version 1 database from their
-/// layer flags. Refuses (and the caller's transaction leaves the database
-/// at version 1) if a blob is larger than `MAX_FILE_SIZE`: version 2 cannot
-/// hold its chunk bits. The error names the blobs and their paths.
+/// Adds the columns of version 2 to a version 1 database. Refuses (and the
+/// caller's transaction leaves the database at version 1) if a blob is
+/// larger than `MAX_FILE_SIZE`: version 2 cannot hold its chunk bits. The
+/// error names the blobs and their paths. `fill_v1_bits` fills in the bits
+/// after `MIGRATE_V2`.
 fn migrate_v1(c: &Connection) -> R<()> {
     let big: Vec<([u8; 16], i64)> = c
         .prepare("SELECT id, size FROM blobs WHERE size > ?1 ORDER BY id")?
@@ -783,6 +949,14 @@ fn migrate_v1(c: &Connection) -> R<()> {
         )));
     }
     c.execute_batch(MIGRATE_V1)?;
+    Ok(())
+}
+
+/// Fills in the chunk bits of the blobs of a version 1 database from their
+/// layer flags: every chunk gets the flags of its blob, and the chunks of
+/// a blob in L2 are unchecked (it was uploaded whole, before the slot
+/// bits).
+fn fill_v1_bits(c: &Connection) -> R<()> {
     let rows: Vec<([u8; 16], i64, bool, bool, bool)> = c
         .prepare("SELECT id, size, in_l1, in_l2, dirty FROM blobs")?
         .query_map([], |r| {
@@ -796,30 +970,38 @@ fn migrate_v1(c: &Connection) -> R<()> {
     Ok(())
 }
 
-/// Names the migration in a database error of it (a full disk is the
-/// usual one), with the space it needs. Errors of the filesystem kind
-/// (`migrate_v1` refusing large blobs) say what they are already.
-fn migration_failed(c: &Connection, f: Fail) -> Fail {
+/// Names the migration from version `from` in a database error of it (a
+/// full disk is the usual one), with the space it needs. Errors of the
+/// filesystem kind (`migrate_v1` refusing large blobs) say what they are
+/// already.
+fn migration_failed(c: &Connection, from: i64, f: Fail) -> Fail {
     match f {
         Fail::Db(e) => {
             let need = db_bytes(c).map_or_else(|_| "?".to_string(), |n| n.to_string());
             Fail::Fs(Error::Other(format!(
-                "migrating the metadata database from schema version 1 to \
+                "migrating the metadata database from schema version {from} to \
                  {SCHEMA_VERSION} failed: {e}. The migration rewrites every blob row and \
                  needs free space of about the size of the database ({need} bytes) next \
-                 to it, besides the copy of the database in <database>.v1.bak; the \
-                 database stays at version 1"
+                 to it, besides the copy of the database in <database>.v{from}.bak; the \
+                 database stays at version {from}"
             )))
         }
         f => f,
     }
 }
 
-/// The path of the copy that `backup_v1` makes of the database at `db`.
-pub fn v1_backup_path(db: &Path) -> PathBuf {
+/// The path of the copy that `backup` makes of the database at `db`
+/// before it migrates from schema version `version`:
+/// `<db>.v<version>.bak`.
+pub fn backup_path(db: &Path, version: i64) -> PathBuf {
     let mut p = db.as_os_str().to_owned();
-    p.push(".v1.bak");
+    p.push(format!(".v{version}.bak"));
     PathBuf::from(p)
+}
+
+/// The path of the copy of a version 1 database (`backup_path(db, 1)`).
+pub fn v1_backup_path(db: &Path) -> PathBuf {
+    backup_path(db, 1)
 }
 
 /// The bytes of the database pages in use, about the size of a copy of
@@ -831,16 +1013,17 @@ fn db_bytes(c: &Connection) -> R<u64> {
     Ok(i64_u64(pages.saturating_sub(free)).saturating_mul(i64_u64(size)))
 }
 
-/// Copies the version 1 database at `db` to `v1_backup_path(db)` before
-/// the migration, for a rollback to the previous binary. `VACUUM INTO`
+/// Copies the database at `db`, of schema version `version`, to
+/// `backup_path(db, version)` before the migration, for a rollback to the
+/// previous binary. `VACUUM INTO`
 /// writes a consistent copy (with what the WAL holds) into a temporary
 /// file, created first with the mode of the database file (the copy holds
 /// every file name), which is synced and then renamed over an older copy;
 /// the directory is synced last. Any error stops the migration; a failed
 /// copy is removed, so it takes no space.
-fn backup_v1(c: &Connection, db: &Path) -> R<()> {
+fn backup(c: &Connection, db: &Path, version: i64) -> R<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let bak = v1_backup_path(db);
+    let bak = backup_path(db, version);
     let mut tmp = bak.clone().into_os_string();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
@@ -1086,7 +1269,7 @@ struct AccessLog {
 pub struct SqliteMeta {
     conn: Mutex<Connection>,
     access: Mutex<AccessLog>,
-    /// Schema version of the database: `SCHEMA_VERSION`, or 1 for a
+    /// Schema version of the database: `SCHEMA_VERSION`, or 1 or 2 for a
     /// database that `open_read_only` opened before its migration.
     version: i64,
     /// The WAL file of a file-backed database, for `make_durable`: next to
@@ -1119,8 +1302,8 @@ pub struct SqliteMeta {
 }
 
 impl SqliteMeta {
-    /// The schema version of the database: `SCHEMA_VERSION`, or 1 for a
-    /// database that `open_read_only` opened before its migration.
+    /// The schema version of the database: `SCHEMA_VERSION`, or 1 or 2 for
+    /// a database that `open_read_only` opened before its migration.
     pub fn schema_version(&self) -> i64 {
         self.version
     }
@@ -1158,9 +1341,10 @@ impl SqliteMeta {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(Fail::from)?;
-        // fsck reads only columns that version 1 has too, so it can check a
-        // database that the daemon has not migrated yet.
-        if version != SCHEMA_VERSION && version != 1 {
+        // fsck reads versions 1 and 2 too (only the columns they have), so
+        // it can check a database that the daemon has not migrated yet, and
+        // the copy of one from before a migration.
+        if version != SCHEMA_VERSION && version != 1 && version != 2 {
             return Err(Error::Other(format!(
                 "metadata schema version {version} is not supported (expected {SCHEMA_VERSION})"
             )));
@@ -1234,24 +1418,25 @@ impl SqliteMeta {
         }
         conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
 
-        // The migration from version 1 is one-way: the previous binary
-        // refuses version 2. Keep a copy of the version 1 database first.
-        let mut backed_up = false;
+        // A migration is one-way: the previous binary refuses the new
+        // version. Keep a copy of the database at its old version first.
+        let mut backed_up = None;
         if let Some(db) = db {
             let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            if version == 1 {
-                backup_v1(conn, db)?;
-                backed_up = true;
+            if version == 1 || version == 2 {
+                backup(conn, db, version)?;
+                backed_up = Some(version);
             }
         }
 
-        let mut migrating = false;
+        let mut migrating = None;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
             0 => {
                 tx.execute_batch(SCHEMA)?;
                 tx.execute_batch(SCHEMA_V2_INDEXES)?;
+                tx.execute_batch(SCHEMA_V3_TABLES)?;
                 let now = now_ns();
                 tx.execute(
                     "INSERT INTO inodes (ino, kind, perm, uid, gid, size, atime, mtime, ctime, policy)
@@ -1266,23 +1451,31 @@ impl SqliteMeta {
                 )?;
                 tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
             }
-            1 | SCHEMA_VERSION => {
-                if version == 1 {
-                    if db.is_some() && !backed_up {
-                        return fail(Error::Other(
-                            "the metadata database changed to version 1 while it was opened; \
-                             open it again"
-                                .into(),
-                        ));
+            1 | 2 | SCHEMA_VERSION => {
+                if version != SCHEMA_VERSION {
+                    if db.is_some() && backed_up != Some(version) {
+                        return fail(Error::Other(format!(
+                            "the metadata database changed to version {version} while it \
+                             was opened; open it again"
+                        )));
                     }
+                    // Version 1 goes through version 2 in the same
+                    // transaction.
                     let migrated = (|| -> R<()> {
-                        migrate_v1(&tx)?;
-                        tx.execute_batch(SCHEMA_V2_INDEXES)?;
+                        if version == 1 {
+                            migrate_v1(&tx)?;
+                        }
+                        tx.execute_batch(MIGRATE_V2)?;
+                        tx.execute_batch(SCHEMA_V3_TABLES)?;
+                        if version == 1 {
+                            fill_v1_bits(&tx)?;
+                            tx.execute_batch(SCHEMA_V2_INDEXES)?;
+                        }
                         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
                         Ok(())
                     })();
-                    migrated.map_err(|f| migration_failed(&tx, f))?;
-                    migrating = true;
+                    migrated.map_err(|f| migration_failed(&tx, version, f))?;
+                    migrating = Some(version);
                 }
                 let n = tx.execute(
                     "UPDATE inodes SET policy = ?2 WHERE ino = ?1 AND kind = ?3",
@@ -1298,9 +1491,9 @@ impl SqliteMeta {
                 )))
             }
         }
-        if migrating {
+        if let Some(from) = migrating {
             let commit = tx.commit();
-            commit.map_err(|e| migration_failed(conn, Fail::Db(e)))?;
+            commit.map_err(|e| migration_failed(conn, from, Fail::Db(e)))?;
         } else {
             tx.commit()?;
         }
@@ -1336,21 +1529,24 @@ impl SqliteMeta {
     }
 
     /// Like `write` for a change of the chunk bits of `id`: `new` computes
-    /// the new map from the stored one, and the commit is durable
-    /// (`synchronous = FULL`) if the change is a `durable_change`. `extra`
+    /// the new map from the stored one (whose `data` bits are all clear),
+    /// and the commit is durable (`synchronous = FULL`) if `durable` is
+    /// set or the change is a `durable_change`. `extra`
     /// runs in the same transaction after the map is stored. Takes the
     /// connection lock before it reads the stored map, so nothing changes
     /// it in between.
     fn write_map<T>(
         &self,
         id: BlobId,
+        durable: bool,
         new: impl FnOnce(&ChunkMap) -> Result<ChunkMap>,
         extra: impl FnOnce(&Connection, &ChunkMap) -> R<T>,
     ) -> Result<T> {
         let mut c = self.conn()?;
-        let old = load_map(&c, id)?;
+        // Without the `data` bits: nothing here compares or keeps them.
+        let old = load_map(&c, id, false)?;
         let map = new(&old)?;
-        let full = durable_change(&old, &map);
+        let full = durable || durable_change(&old, &map);
         if full {
             c.execute_batch("PRAGMA synchronous = FULL")
                 .map_err(Fail::from)?;
@@ -1902,6 +2098,7 @@ impl MetaStore for SqliteMeta {
     fn update_layers(&self, id: BlobId, update: LayerUpdate) -> Result<()> {
         self.write_map(
             id,
+            false,
             |old| {
                 let mut map = old.clone();
                 map.apply(update);
@@ -2006,13 +2203,17 @@ impl MetaStore for SqliteMeta {
                 b.dirty,
             ));
         }
-        self.read(|c| load_map(c, id))
+        if self.version == 2 {
+            return self.read(|c| load_map_v2(c, id));
+        }
+        self.read(|c| load_map(c, id, true))
     }
 
     fn write_chunks(&self, id: BlobId, map: &ChunkMap, write: Option<SystemTime>) -> Result<()> {
         check_map(id, map)?;
         self.write_map(
             id,
+            false,
             |_| Ok(map.clone()),
             |c, map| {
                 if let Some(now) = write {
@@ -2036,6 +2237,7 @@ impl MetaStore for SqliteMeta {
     fn restore_l1(&self, id: BlobId, l1: &Bits) -> Result<()> {
         self.write_map(
             id,
+            false,
             |old| {
                 let mut map = old.clone();
                 map.restore_l1(l1);
@@ -2045,59 +2247,24 @@ impl MetaStore for SqliteMeta {
         )
     }
 
-    fn write_chunks_hashed(
-        &self,
-        id: BlobId,
-        map: &ChunkMap,
-        hashes: &[(u64, ChunkHash)],
-    ) -> Result<()> {
+    fn write_chunks_slots(&self, id: BlobId, map: &ChunkMap, chunks: &[u64]) -> Result<()> {
         check_map(id, map)?;
-        if hashes.iter().any(|(i, _)| *i >= map.count()) {
+        if chunks.iter().any(|i| *i >= map.count()) {
             return Err(Error::Invalid(format!(
-                "chunk digest of blob {id} past its last chunk"
+                "slot bits of blob {id} past its last chunk"
             )));
         }
         self.write_map(
             id,
+            true,
             |_| Ok(map.clone()),
-            |c, _| {
-                let mut st = c.prepare_cached(
-                    "INSERT OR REPLACE INTO chunk_hashes (blob, idx, hash) VALUES (?1, ?2, ?3)",
-                )?;
-                for (i, h) in hashes {
-                    st.execute(params![&id_bytes(id)[..], size_i64(*i)?, &h[..]])?;
+            |c, map| {
+                for &i in chunks {
+                    store_slots(c, id, map, i)?;
                 }
                 Ok(())
             },
         )
-    }
-
-    fn set_chunk_hashes(&self, id: BlobId, hashes: &[(u64, ChunkHash)]) -> Result<()> {
-        self.write(|c| {
-            let map = load_map(c, id)?;
-            let mut st = c.prepare_cached(
-                "INSERT OR REPLACE INTO chunk_hashes (blob, idx, hash) VALUES (?1, ?2, ?3)",
-            )?;
-            for (i, h) in hashes.iter().filter(|(i, _)| *i < map.count()) {
-                st.execute(params![&id_bytes(id)[..], size_i64(*i)?, &h[..]])?;
-            }
-            Ok(())
-        })
-    }
-
-    fn chunk_hashes(&self, id: BlobId) -> Result<HashMap<u64, ChunkHash>> {
-        self.read(|c| {
-            let rows = c
-                .prepare_cached("SELECT idx, hash FROM chunk_hashes WHERE blob = ?1")?
-                .query_map([&id_bytes(id)[..]], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows
-                .into_iter()
-                .filter_map(|(i, h)| Some((i64_u64(i), ChunkHash::try_from(h.as_slice()).ok()?)))
-                .collect())
-        })
     }
 
     fn touch_write(&self, id: BlobId, now: SystemTime) -> Result<()> {

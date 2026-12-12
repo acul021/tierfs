@@ -254,9 +254,8 @@ fn env() -> Env {
         admit_bytes: 0,
         max_fetch_fraction: 1.0,
         chunk_quiet: Duration::ZERO,
-        // Chunks with holes are uploaded early at once, as before
-        // `chunk_hole_wait` (the tier tests cover it).
-        chunk_hole_wait: Duration::ZERO,
+        sync_max_bytes: 1 << 30,
+        sync_max_age: Duration::from_secs(600),
         write_wait_timeout: Duration::from_secs(5),
     };
     let tier = Tier::new(meta.clone(), l1.clone(), Some(l2.clone()), cfg);
@@ -712,9 +711,8 @@ fn many_open_files_do_not_fill_a_small_l1() {
         admit_bytes: 64 * MIB,
         max_fetch_fraction: 0.25,
         chunk_quiet: Duration::ZERO,
-        // Chunks with holes are uploaded early at once, as before
-        // `chunk_hole_wait` (the tier tests cover it).
-        chunk_hole_wait: Duration::ZERO,
+        sync_max_bytes: 1 << 30,
+        sync_max_age: Duration::from_secs(600),
         write_wait_timeout: Duration::from_secs(5),
     };
     let metrics = Arc::new(tierfs_metrics::Metrics::new());
@@ -856,9 +854,8 @@ fn early_upload_while_open_then_move_to_a_tiered_path() {
         admit_bytes: 64 << 20,
         max_fetch_fraction: 1.0,
         chunk_quiet: Duration::ZERO,
-        // Chunks with holes are uploaded early at once, as before
-        // `chunk_hole_wait` (the tier tests cover it).
-        chunk_hole_wait: Duration::ZERO,
+        sync_max_bytes: 1 << 30,
+        sync_max_age: Duration::from_secs(600),
         write_wait_timeout: Duration::from_secs(5),
     };
     let tier = Tier::new(meta.clone(), l1.clone(), Some(l2.clone()), cfg);
@@ -876,27 +873,23 @@ fn early_upload_while_open_then_move_to_a_tiered_path() {
         .collect();
     fs.op_write(fh, 0, &data).unwrap();
     let id = meta.blob_of(attr.ino).unwrap();
-    // Uploaded while the file is still open for writing.
+    // Uploaded while the file is still open for writing. The chunks stay
+    // dirty until a sync point: the writer is still open.
+    let l2_file = dir
+        .path()
+        .join("l2/blobs")
+        .join(&id.to_hex()[..2])
+        .join(id.to_hex());
     let start = Instant::now();
-    loop {
-        let map = meta.chunks(id).unwrap();
-        if map.l2.all() && !map.dirty.any() {
-            break;
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(20),
-            "not uploaded: {map:?}"
-        );
+    while std::fs::read(&l2_file).ok().as_deref() != Some(&data[..]) {
+        assert!(start.elapsed() < Duration::from_secs(20), "not uploaded");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let raw = std::fs::read(
-        dir.path()
-            .join("l2/blobs")
-            .join(&id.to_hex()[..2])
-            .join(id.to_hex()),
-    )
-    .unwrap();
-    assert_eq!(raw, data);
+    assert!(meta.chunks(id).unwrap().dirty.any());
+    // An fsync runs the sync point.
+    fs.op_fsync(fh).unwrap();
+    let map = meta.chunks(id).unwrap();
+    assert!(map.l2.all() && !map.dirty.any(), "{map:?}");
     fs.op_release(fh).unwrap();
     fs.wait_reaper();
     // The move retags the file: tiered and clean, no upload needed.

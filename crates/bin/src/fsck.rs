@@ -10,6 +10,13 @@
 //! of L1 has an L1 file with the rest. It has no copy if some chunk is in
 //! neither layer.
 //!
+//! For the clean chunks of a blob in L2, it also checks that the L2 file
+//! holds every slot that the metadata says was uploaded with data (the
+//! `data` bits of `tierfs_core::ChunkMap`): a hole there means L2 lost
+//! data that it had confirmed with a sync. The check asks the filesystem
+//! of L2 for holes (`SEEK_HOLE`), one call per run of such slots, and reads
+//! nothing. A filesystem that does not report holes shows none.
+//!
 //! It opens the database read-only and changes nothing, so it is safe to
 //! run while the filesystem is mounted. Its results are only exact while it
 //! is not: uploads, fetches, evictions and deletions in progress show up as
@@ -19,7 +26,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use tierfs_core::{BlobId, BlobStore, ChunkMap, Error, FileKind, Ino, MetaStore, Result, ROOT_INO};
+use tierfs_core::{
+    BlobFile, BlobId, BlobStore, ChunkMap, Error, FileKind, Ino, MetaStore, Result, ROOT_INO,
+    SLOT_SIZE,
+};
 use tierfs_store::LocalDirStore;
 
 /// What fsck found. Every list is sorted.
@@ -73,6 +83,12 @@ pub struct Report {
     /// of version 1, or a chunk bitmap whose length does not match the
     /// blob's size). Not compared with the stores.
     pub corrupt: Vec<BlobId>,
+    /// Blobs with a clean chunk whose `data` bits say a slot was uploaded
+    /// with data, while the L2 file has a hole there or ends before it.
+    /// Reads of the slot from L2 fail with `EIO`. L2 lost data it had
+    /// confirmed with a sync; the L1 copy, if the chunk is still there,
+    /// may be the only one.
+    pub l2_data_holes: Vec<BlobId>,
 }
 
 impl Report {
@@ -90,6 +106,7 @@ impl Report {
             && self.l1_unmarked_keep.is_empty()
             && self.l2_unmarked_keep.is_empty()
             && self.corrupt.is_empty()
+            && self.l2_data_holes.is_empty()
     }
 
     /// Writes the report as text, one problem per line: the blob id and,
@@ -172,6 +189,12 @@ impl Report {
             (
                 "with a corrupt chunk state (not compared with the stores)",
                 &self.corrupt,
+                Paths,
+            ),
+            (
+                "with slots uploaded with data that the L2 file lacks \
+                 (L2 lost data; reads of them fail with EIO)",
+                &self.l2_data_holes,
                 Paths,
             ),
         ];
@@ -317,16 +340,64 @@ fn listed(store: &dyn BlobStore) -> Result<BTreeSet<BlobId>> {
     Ok(store.list()?.into_iter().collect())
 }
 
-/// Compares the stores with the metadata. `l2` is `None` without an L2.
+/// How the files of a store lay out the slots of a blob, for the check of
+/// the `data` bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// Slot `s` at byte `s * 64 KiB`.
+    Plain,
+    /// The format of `tierfs_crypt`: a header, then one frame per slot.
+    Encrypted,
+}
+
+/// The byte range of the slots `a..b` of a blob of `size` bytes in its
+/// store file of `format`.
+fn slot_bytes(format: Format, a: u64, b: u64, size: u64) -> (u64, u64) {
+    use tierfs_crypt::{HEADER_SIZE, OVERHEAD, SLOT_SIZE as FRAME};
+    let plain_end = |s: u64| ((s + 1) * SLOT_SIZE).min(size);
+    match format {
+        Format::Plain => (a * SLOT_SIZE, plain_end(b - 1)),
+        Format::Encrypted => {
+            let last = b - 1;
+            let stored = plain_end(last) - last * SLOT_SIZE + OVERHEAD;
+            (HEADER_SIZE + a * FRAME, HEADER_SIZE + last * FRAME + stored)
+        }
+    }
+}
+
+/// True if the L2 file of the blob with chunk map `map` has a hole in (or
+/// ends before the end of) a run of slots that the map says hold data.
+fn lacks_data(file: &dyn BlobFile, map: &ChunkMap, format: Format) -> Result<bool> {
+    let n = map.data.len();
+    let mut s = 0;
+    while s < n {
+        if !map.expects_data(s) {
+            s += 1;
+            continue;
+        }
+        let a = s;
+        while s < n && map.expects_data(s) {
+            s += 1;
+        }
+        let (start, end) = slot_bytes(format, a, s, map.size);
+        if file.has_hole(start, end - start)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Compares the stores with the metadata. `l2` is `None` without an L2;
+/// `format` is the layout of its files.
 pub fn fsck(
     meta: &dyn MetaStore,
     l1: &dyn BlobStore,
-    l2: Option<&dyn BlobStore>,
+    l2: Option<(&dyn BlobStore, Format)>,
 ) -> Result<Report> {
     let known = known_blobs(meta)?;
     let in_l1 = listed(l1)?;
     let in_l2 = match l2 {
-        Some(s) => listed(s)?,
+        Some((s, _)) => listed(s)?,
         None => BTreeSet::new(),
     };
     let mut r = Report {
@@ -386,16 +457,29 @@ pub fn fsck(
                 r.l2_unmarked_keep.push(*id);
             }
         }
+        if let (Some((store, format)), true) = (l2, in_l2.contains(id) && map.data.any()) {
+            // A blob deleted since the listing is gone, not lacking data.
+            match store.open(*id, false) {
+                Ok(f) => {
+                    if lacks_data(&*f, map, format)? {
+                        r.l2_data_holes.push(*id);
+                    }
+                }
+                Err(Error::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
     Ok(r)
 }
 
-/// How the database compares with the copy of its version 1 that the
-/// migration made (`<db>.v1.bak`). A rollback to the copy is safe only if
-/// every blob has the same size and chunk state in both, and every inode
-/// reachable from the root the same entries and attributes: the previous
-/// binary knows only whole-blob flags, so it takes a punched chunk for
-/// data in L1, a blob written since for clean, and so on; and the copy
+/// How the database compares with the copy of its older version that the
+/// last migration made (`<db>.v2.bak` or `<db>.v1.bak`). A rollback to the
+/// copy is safe only if every blob has the same size and chunk state in
+/// both, and every inode reachable from the root the same entries and
+/// attributes: an older binary takes a punched chunk for data in L1 (a
+/// version 1 one), lacks the slot bits of uploads since (a version 2
+/// one), takes a blob written since for clean, and so on; and the copy
 /// lacks every file, directory and link created, renamed or changed since.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Rollback {
@@ -468,7 +552,9 @@ impl Rollback {
 }
 
 /// Compares the blobs and the inodes of `meta` with those of `copy`, the
-/// version 1 copy of the database from before its migration.
+/// copy of the database from before its last migration. A blob uploaded
+/// before the migration has no slot bits in either (its chunks are
+/// unchecked), so it compares equal while nothing changed it.
 pub fn rollback_check(meta: &dyn MetaStore, copy: &dyn MetaStore) -> Result<Rollback> {
     let now = known_blobs(meta)?;
     let then = known_blobs(copy)?;
@@ -663,7 +749,7 @@ mod tests {
         put(&l1, stray1, b"x");
         put(&l2, stray2, b"y");
 
-        let r = fsck(&m, &l1, Some(&l2)).unwrap();
+        let r = fsck(&m, &l1, Some((&l2, Format::Plain))).unwrap();
         assert_eq!(r.known, 5);
         assert_eq!(r.l2_unmarked, vec![wasted_id]);
         assert!(r.l1_unmarked.is_empty());
@@ -720,16 +806,80 @@ mod tests {
         m.write_chunks(gid, &map, None).unwrap();
         put(&l1, gid, b"sparse");
         put(&l2, gid, b"part");
-        let r = fsck(&m, &l1, Some(&l2)).unwrap();
+        let r = fsck(&m, &l1, Some((&l2, Format::Plain))).unwrap();
         assert!(r.is_clean(), "{r:?}");
         // A chunk in neither layer is lost data.
         map.l2.set(0, false);
         m.write_chunks(gid, &map, None).unwrap();
-        let r = fsck(&m, &l1, Some(&l2)).unwrap();
+        let r = fsck(&m, &l1, Some((&l2, Format::Plain))).unwrap();
         assert_eq!(r.no_copy, vec![gid]);
         // The L2 blob may still have chunk 0: not wasted space.
         assert_eq!(r.l2_unmarked_keep, vec![gid]);
         assert!(r.l2_unmarked.is_empty());
+    }
+
+    /// Clean chunks whose slot bits claim data that the L2 file lacks: a
+    /// hole in it, or an end before the slot. Plain and encrypted layouts.
+    #[test]
+    fn slots_with_data_that_l2_lacks_are_reported() {
+        let slot = SLOT_SIZE as usize;
+        for format in [Format::Plain, Format::Encrypted] {
+            let d1 = tempfile::tempdir().unwrap();
+            let d2 = tempfile::tempdir().unwrap();
+            let l1 = LocalDirStore::new(d1.path()).unwrap();
+            let l2 = LocalDirStore::new(d2.path()).unwrap();
+            let m = SqliteMeta::open_in_memory(Policy::Tiered).unwrap();
+            let f = file(&m, ROOT_INO, "f");
+            let id = m.blob_of(f).unwrap();
+            let size = 4 * SLOT_SIZE + 100;
+            m.record_write(id, size, std::time::SystemTime::now())
+                .unwrap();
+            let mut map = m.chunks(id).unwrap();
+            map.l2.fill(true);
+            map.dirty.fill(false);
+            // Slots 0, 1 and the short last slot 4 hold data; 2 and 3 not.
+            for s in [0, 1, 4] {
+                map.data.set(s, true);
+            }
+            m.write_chunks_slots(id, &map, &[0]).unwrap();
+            put(&l1, id, b"x");
+            // The file of the store, with data where the bits say.
+            let (a, b) = slot_bytes(format, 0, 2, size);
+            let (c, d) = slot_bytes(format, 4, 5, size);
+            let mut good = vec![0u8; d as usize];
+            good[a as usize..b as usize].fill(1);
+            good[c as usize..d as usize].fill(1);
+            let sparse = |data: &[u8]| {
+                // Only the runs of non-zero bytes are written: the rest
+                // stays a hole.
+                let f = l2.create(id).unwrap();
+                f.set_len(data.len() as u64).unwrap();
+                for (off, piece) in data.chunks(slot).enumerate() {
+                    if piece.iter().any(|&x| x != 0) {
+                        f.write_at(piece, (off * slot) as u64).unwrap();
+                    }
+                }
+                f.sync().unwrap();
+                drop(f);
+                l2.commit(id).unwrap();
+            };
+            sparse(&good);
+            let r = fsck(&m, &l1, Some((&l2, format))).unwrap();
+            assert!(r.l2_data_holes.is_empty(), "{format:?}: {r:?}");
+            // The file ends before the last slot.
+            sparse(&good[..c as usize]);
+            let r = fsck(&m, &l1, Some((&l2, format))).unwrap();
+            assert_eq!(r.l2_data_holes, vec![id], "{format:?}");
+            // A hole in slot 1, if the filesystem reports holes.
+            let mut lost = good.clone();
+            lost[(b as usize - slot)..b as usize].fill(0);
+            sparse(&lost);
+            let f = l2.open(id, false).unwrap();
+            if f.has_hole(0, d).unwrap() && !f.has_hole(d, 0).unwrap() {
+                let r = fsck(&m, &l1, Some((&l2, format))).unwrap();
+                assert_eq!(r.l2_data_holes, vec![id], "{format:?}");
+            }
+        }
     }
 
     #[test]
@@ -752,7 +902,7 @@ mod tests {
         map.l1.set(0, false);
         m.write_chunks(id, &map, None).unwrap();
         put(&l2, id, b"full");
-        let r = fsck(&m, &l1, Some(&l2)).unwrap();
+        let r = fsck(&m, &l1, Some((&l2, Format::Plain))).unwrap();
         assert!(r.no_copy.is_empty());
         assert_eq!(r.dirty_lost, vec![id]);
         assert!(!r.is_clean());
@@ -780,7 +930,7 @@ mod tests {
         m.write_chunks(id, &map, None).unwrap();
         put(&l1, id, b"newest");
         put(&l2, id, b"older");
-        let r = fsck(&m, &l1, Some(&l2)).unwrap();
+        let r = fsck(&m, &l1, Some((&l2, Format::Plain))).unwrap();
         assert_eq!(r.dirty_unmarked, vec![id]);
         assert!(r.dirty_lost.is_empty());
         assert!(r.l1_unmarked.is_empty(), "not wasted space");
@@ -812,12 +962,12 @@ mod tests {
         m.write_chunks(id, &map, None).unwrap();
         put(&l1, id, b"newest");
         put(&l2, id, b"older");
-        let r = fsck(&m, &l1, Some(&l2)).unwrap();
+        let r = fsck(&m, &l1, Some((&l2, Format::Plain))).unwrap();
         assert_eq!(r.dirty_unmarked, vec![id]);
         assert!(r.no_copy.is_empty(), "{r:?}");
         // Without the L1 file the chunk is gone.
         l1.delete(id).unwrap();
-        let r = fsck(&m, &l1, Some(&l2)).unwrap();
+        let r = fsck(&m, &l1, Some((&l2, Format::Plain))).unwrap();
         assert_eq!(r.no_copy, vec![id]);
         assert_eq!(r.dirty_lost, vec![id]);
     }
@@ -879,7 +1029,7 @@ mod tests {
         m.record_write(b_id, 5, std::time::SystemTime::now())
             .unwrap();
         put(&l2, b_id, b"bbbbb");
-        let r = fsck(&m, &l1, Some(&l2)).unwrap();
+        let r = fsck(&m, &l1, Some((&l2, Format::Plain))).unwrap();
         assert_eq!(r.l2_missing, vec![a_id]);
         assert_eq!(r.l1_unmarked_keep, vec![a_id]);
         assert!(r.l1_unmarked.is_empty(), "{r:?}");
@@ -893,7 +1043,7 @@ mod tests {
         // With the other layer complete, the unmarked copies are wasted.
         put(&l2, a_id, b"aaaaa");
         put(&l1, b_id, b"bbbbb");
-        let r = fsck(&m, &l1, Some(&l2)).unwrap();
+        let r = fsck(&m, &l1, Some((&l2, Format::Plain))).unwrap();
         assert_eq!(r.l1_unmarked, vec![a_id]);
         assert_eq!(r.l2_unmarked, vec![b_id]);
         assert!(r.l1_unmarked_keep.is_empty() && r.l2_unmarked_keep.is_empty());
