@@ -121,7 +121,11 @@ impl MixedFile {
                 let i = g.index(pos);
                 let (_, ce) = g.range(i);
                 let stop = ce.min(end);
-                let in_l1 = st.map.l1.get(i);
+                // A dirty chunk is in L1. It shows without its `l1` bit
+                // only inside the window of a whole-blob eviction that a
+                // write will make undo; the L1 file still has it then, and
+                // L2 has older bytes.
+                let in_l1 = st.map.l1.get(i) || st.map.dirty.get(i);
                 if !in_l1 && !st.map.l2.get(i) {
                     return Err(Error::Corrupt(format!(
                         "blob {}: chunk {i} is in neither layer",
@@ -403,10 +407,13 @@ impl Tier {
                 drop(cell.cv.wait(st).unwrap_or_else(|e| e.into_inner()));
                 continue;
             }
+            // A dirty chunk is in the L1 file even where its bit is clear
+            // (inside an eviction window, see `read_mixed`): copying L2
+            // over it would lose a write.
             let missing: Vec<u64> = touched
                 .iter()
                 .copied()
-                .filter(|&i| !st.map.l1.get(i))
+                .filter(|&i| !st.map.l1.get(i) && !st.map.dirty.get(i))
                 .collect();
             if !missing.is_empty() {
                 for &i in &missing {
@@ -431,7 +438,10 @@ impl Tier {
                 // Without the lock, the evictor may have punched another
                 // touched chunk: bring that one back too before marking.
                 let count = st.map.count();
-                if touched.iter().any(|&i| i < count && !st.map.l1.get(i)) {
+                if touched
+                    .iter()
+                    .any(|&i| i < count && !st.map.l1.get(i) && !st.map.dirty.get(i))
+                {
                     drop(st);
                     continue;
                 }
@@ -501,7 +511,7 @@ impl Tier {
         let missing_bytes: u64 = {
             let st = cell.lock();
             (0..st.map.count())
-                .filter(|&i| !st.map.l1.get(i))
+                .filter(|&i| !st.map.l1.get(i) && !st.map.dirty.get(i))
                 .map(|i| {
                     let (a, b) = st.map.chunk_range(i);
                     b - a
@@ -519,7 +529,9 @@ impl Tier {
                 drop(cell.cv.wait(st).unwrap_or_else(|e| e.into_inner()));
                 continue;
             }
-            let missing: Vec<u64> = (0..st.map.count()).filter(|&i| !st.map.l1.get(i)).collect();
+            let missing: Vec<u64> = (0..st.map.count())
+                .filter(|&i| !st.map.l1.get(i) && !st.map.dirty.get(i))
+                .collect();
             if missing.is_empty() {
                 return Ok(());
             }

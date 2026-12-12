@@ -566,3 +566,35 @@ fn a_write_below_min_free_wakes_the_workers_at_once() {
     wait_passes(2);
     e.tier.shutdown();
 }
+
+/// Inside the window of a whole-blob eviction (after the flip of `in_l1`,
+/// before the eviction counter moves), a chunk written in the window is
+/// dirty without its `l1` bit. Reads must take it from the L1 file, and a
+/// second write must not copy L2's older bytes over it.
+#[test]
+fn a_dirty_chunk_without_its_l1_bit_stays_on_l1() {
+    let e = env();
+    let data = pattern(2 * CU + 1, 24);
+    let w = early_file(&e, &data);
+    e.tier.upload_pass().expect("upload");
+    w.write_at(b"NEW", 0).expect("write in the window");
+    // The evictor's flip, as `apply_layers` leaves it in the cell.
+    e.tier
+        .apply_layers(
+            E,
+            LayerUpdate {
+                in_l1: Some(false),
+                ..Default::default()
+            },
+        )
+        .expect("flip");
+    let map = e.meta.map(E);
+    assert!(map.dirty.get(0) && !map.l1.any());
+    let mut want = data.clone();
+    want[..3].copy_from_slice(b"NEW");
+    assert_eq!(read_range(&w, 0, 8), want[..8]);
+    w.write_at(b"!", 3).expect("second write");
+    want[3] = b'!';
+    assert_eq!(&e.l1.get(E).expect("l1")[..8], &want[..8]);
+    assert_eq!(read_range(&w, 0, 8), want[..8]);
+}
