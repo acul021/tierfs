@@ -178,6 +178,17 @@
 //! - `write_wait_seconds{rule}`: how long writes waited for L1 space
 //!   (only writes that waited), and `write_wait_timeouts_total{rule}` the
 //!   writes that gave up after `write_wait_timeout`.
+//! - The read cache (chunks that reads keep in L1, see the tier engine):
+//!   `read_cache_hit_bytes_total{rule}` counts the bytes reads took from
+//!   cached chunks in L1, `read_cache_miss_bytes_total{rule}` the bytes
+//!   reads took from L2 (read-through of chunks not in L1, without a whole
+//!   fetch). `read_cache_admitted_chunks_total{rule}` counts chunks that a
+//!   second read brought into the cache, `read_cache_evicted_chunks_total{rule}`
+//!   cached chunks punched out of L1 again (over the budget or for space).
+//!   `prefetch_bytes_total{rule}` counts the bytes read ahead for
+//!   sequential readers, `prefetch_hit_bytes_total{rule}` the bytes reads
+//!   then took from such chunks. The gauges `read_cache_bytes` and
+//!   `read_cache_budget_bytes` compare the cache with its budget.
 
 mod coverage;
 mod server;
@@ -746,6 +757,14 @@ pub struct Metrics {
     unsynced_bytes: U64Gauge,
     write_wait_seconds: HistogramFamily<RuleLabels>,
     write_wait_timeouts: Family<RuleLabels, Counter>,
+    read_cache_hit_bytes: Family<RuleLabels, Counter>,
+    read_cache_miss_bytes: Family<RuleLabels, Counter>,
+    read_cache_admitted_chunks: Family<RuleLabels, Counter>,
+    read_cache_evicted_chunks: Family<RuleLabels, Counter>,
+    prefetch_bytes: Family<RuleLabels, Counter>,
+    prefetch_hit_bytes: Family<RuleLabels, Counter>,
+    read_cache_bytes: U64Gauge,
+    read_cache_budget_bytes: U64Gauge,
     dirty_blobs: U64Gauge,
     dirty_bytes: U64Gauge,
     open_handles: U64Gauge,
@@ -877,6 +896,14 @@ impl Metrics {
             unsynced_bytes: U64Gauge::default(),
             write_wait_seconds: Family::new_with_constructor(wait_histogram),
             write_wait_timeouts: Family::default(),
+            read_cache_hit_bytes: Family::default(),
+            read_cache_miss_bytes: Family::default(),
+            read_cache_admitted_chunks: Family::default(),
+            read_cache_evicted_chunks: Family::default(),
+            prefetch_bytes: Family::default(),
+            prefetch_hit_bytes: Family::default(),
+            read_cache_bytes: U64Gauge::default(),
+            read_cache_budget_bytes: U64Gauge::default(),
             dirty_blobs: U64Gauge::default(),
             dirty_bytes: U64Gauge::default(),
             open_handles: U64Gauge::default(),
@@ -962,6 +989,12 @@ impl Metrics {
                 &self.slots_reuploaded,
                 &self.slot_hole_errors,
                 &self.write_wait_timeouts,
+                &self.read_cache_hit_bytes,
+                &self.read_cache_miss_bytes,
+                &self.read_cache_admitted_chunks,
+                &self.read_cache_evicted_chunks,
+                &self.prefetch_bytes,
+                &self.prefetch_hit_bytes,
             ] {
                 let _ = f.get_or_create(&l);
             }
@@ -1234,6 +1267,46 @@ impl Metrics {
             "write_wait_timeouts",
             "Writes that failed after waiting write_wait_timeout for L1 space, by rule",
             self.write_wait_timeouts.clone(),
+        );
+        r.register(
+            "read_cache_hit_bytes",
+            "Bytes reads took from chunks of the read cache in L1, by rule",
+            self.read_cache_hit_bytes.clone(),
+        );
+        r.register(
+            "read_cache_miss_bytes",
+            "Bytes reads took from L2 for chunks not in L1 (without a whole-blob fetch), by rule",
+            self.read_cache_miss_bytes.clone(),
+        );
+        r.register(
+            "read_cache_admitted_chunks",
+            "Chunks a second read brought into the read cache, by rule",
+            self.read_cache_admitted_chunks.clone(),
+        );
+        r.register(
+            "read_cache_evicted_chunks",
+            "Chunks of the read cache punched out of L1 again, by rule",
+            self.read_cache_evicted_chunks.clone(),
+        );
+        r.register(
+            "prefetch_bytes",
+            "Bytes read ahead into L1 for sequential readers, by rule",
+            self.prefetch_bytes.clone(),
+        );
+        r.register(
+            "prefetch_hit_bytes",
+            "Bytes reads took from chunks read ahead for sequential readers, by rule",
+            self.prefetch_hit_bytes.clone(),
+        );
+        r.register(
+            "read_cache_bytes",
+            "Bytes of the chunks in the read cache",
+            self.read_cache_bytes.clone(),
+        );
+        r.register(
+            "read_cache_budget_bytes",
+            "Bytes the read cache may take in L1 (read_cache_max)",
+            self.read_cache_budget_bytes.clone(),
         );
         r.register(
             "dirty_blobs",
@@ -1524,6 +1597,49 @@ impl Metrics {
 
     pub fn set_unsynced_bytes(&self, v: u64) {
         self.unsynced_bytes.set(v);
+    }
+
+    /// Reads of a blob with rule `rule` took `hit` bytes from chunks of the
+    /// read cache in L1 (`ahead` of them from chunks read ahead) and `miss`
+    /// bytes from L2.
+    pub fn read_cache_read(&self, rule: RuleLabel, hit: u64, miss: u64, ahead: u64) {
+        let l = self.rule_labels(rule);
+        if hit > 0 {
+            self.read_cache_hit_bytes.get_or_create(&l).inc_by(hit);
+        }
+        if miss > 0 {
+            self.read_cache_miss_bytes.get_or_create(&l).inc_by(miss);
+        }
+        if ahead > 0 {
+            self.prefetch_hit_bytes.get_or_create(&l).inc_by(ahead);
+        }
+    }
+
+    /// The read cache took `chunks` chunks of a blob with rule `rule` into
+    /// L1 after a second read, and `ahead` bytes read ahead.
+    pub fn read_cache_filled(&self, rule: RuleLabel, chunks: u64, ahead: u64) {
+        let l = self.rule_labels(rule);
+        if chunks > 0 {
+            self.read_cache_admitted_chunks
+                .get_or_create(&l)
+                .inc_by(chunks);
+        }
+        if ahead > 0 {
+            self.prefetch_bytes.get_or_create(&l).inc_by(ahead);
+        }
+    }
+
+    /// A chunk of the read cache (of a blob with rule `rule`) left L1.
+    pub fn read_cache_evicted(&self, rule: RuleLabel) {
+        self.read_cache_evicted_chunks
+            .get_or_create(&self.rule_labels(rule))
+            .inc();
+    }
+
+    /// The bytes in the read cache and its budget.
+    pub fn set_read_cache(&self, bytes: u64, budget: u64) {
+        self.read_cache_bytes.set(bytes);
+        self.read_cache_budget_bytes.set(budget);
     }
 
     /// A chunk of blob `id` was punched out of L1.

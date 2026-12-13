@@ -72,6 +72,14 @@ fn fresh_exposition_has_all_series() {
         "tierfs_sync_point_seconds_count{reason=\"complete\"}",
         "tierfs_write_wait_seconds_count{rule=\"default\"}",
         "tierfs_write_wait_timeouts_total{rule=\"default\"}",
+        "tierfs_read_cache_hit_bytes_total{rule=\"default\"}",
+        "tierfs_read_cache_miss_bytes_total{rule=\"default\"}",
+        "tierfs_read_cache_admitted_chunks_total{rule=\"default\"}",
+        "tierfs_read_cache_evicted_chunks_total{rule=\"default\"}",
+        "tierfs_prefetch_bytes_total{rule=\"default\"}",
+        "tierfs_prefetch_hit_bytes_total{rule=\"default\"}",
+        "tierfs_read_cache_bytes",
+        "tierfs_read_cache_budget_bytes",
     ] {
         assert_series(&t, name, "0");
     }
@@ -930,4 +938,35 @@ fn chunks_dirty_of_untracked_blobs_drops_to_zero() {
     assert_series(&text(&m), "tierfs_chunks_dirty{rule=\"untracked\"}", "3");
     m.set_chunks_dirty(&HashMap::new());
     assert_series(&text(&m), "tierfs_chunks_dirty{rule=\"untracked\"}", "0");
+}
+
+#[test]
+fn read_cache_series() {
+    let m = ruled();
+    let rule_a = m.rule_for_paths(&[PathBuf::from("/bulk/x")]);
+    m.read_cache_read(rule_a, 100, 30, 40);
+    m.read_cache_read(rule_a, 0, 5, 0);
+    m.read_cache_filled(rule_a, 2, 0);
+    m.read_cache_filled(RuleLabel::DEFAULT, 0, 4 * MIB);
+    m.read_cache_evicted(rule_a);
+    m.set_read_cache(8 * MIB, 64 * MIB);
+    let t = text(&m);
+    let a = m.rule_name(rule_a).to_string();
+    let series = |name: &str| format!("tierfs_{name}{{rule=\"{a}\"}}");
+    assert_series(&t, &series("read_cache_hit_bytes_total"), "100");
+    assert_series(&t, &series("read_cache_miss_bytes_total"), "35");
+    assert_series(&t, &series("prefetch_hit_bytes_total"), "40");
+    assert_series(&t, &series("read_cache_admitted_chunks_total"), "2");
+    assert_series(&t, &series("read_cache_evicted_chunks_total"), "1");
+    assert_series(
+        &t,
+        "tierfs_prefetch_bytes_total{rule=\"default\"}",
+        &(4 * MIB).to_string(),
+    );
+    assert_series(&t, "tierfs_read_cache_bytes", &(8 * MIB).to_string());
+    assert_series(
+        &t,
+        "tierfs_read_cache_budget_bytes",
+        &(64 * MIB).to_string(),
+    );
 }
