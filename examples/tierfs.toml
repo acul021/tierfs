@@ -59,11 +59,22 @@ upload_delay = "60s"
 upload_workers = 2
 fetch_workers = 2
 evict_interval = "30s"
-# A read of a file that is not in L1 is served from L2 by range. The whole
-# file is fetched into L1 only if it is read in two episodes within
-# admit_window, or more than admit_bytes in one episode. An episode is a run
-# of reads with gaps shorter than episode_gap (opening and closing the file
-# does not matter). admit_bytes = 0 fetches on the first read.
+# A read of a file that is not in L1 is served from L2 by range. A 4 MiB
+# chunk that is read again (by another access, within read_cache_window)
+# stays in L1, in a read cache of at most read_cache_max (bytes, or a
+# percentage of the L1 filesystem; 0 turns it off). A reader that goes
+# through a file from start to end gets prefetch_chunks chunks read ahead
+# and keeps nothing else in L1. Cached chunks leave L1 again, least
+# recently read first, over the budget and when L1 runs low on space.
+read_cache_max = "10%"
+read_cache_window = "1h"
+prefetch_chunks = 2
+# With whole_fetch = true, reads also fetch whole files into L1: a file
+# read in two episodes within admit_window, or more than admit_bytes in one
+# episode. An episode is a run of reads with gaps shorter than episode_gap
+# (opening and closing the file does not matter). admit_bytes = 0 fetches
+# on the first read. Pinned files are fetched whole either way.
+whole_fetch = false
 episode_gap = "60s"
 admit_window = "30m"
 admit_bytes = "64M"

@@ -46,10 +46,11 @@ database. So:
 - `cp` of a whole file (via `copy_file_range`) shares the blob, so copying
   from a pinned to a tiered directory writes no data. A later write to
   either file copies the blob first (copy on write).
-- A read of an evicted file is served from L2 by range right away. The
-  whole blob is fetched back into L1 only if it is read again in a second
-  episode within `admit_window`, or more than `admit_bytes` in one episode,
-  and only if it fits into the free L1 space (see
+- A read of an evicted file is served from L2 by range right away. A 4
+  MiB chunk that is read a second time stays in L1 (the read cache), and
+  a reader that goes through a file from start to end gets the next
+  chunks read ahead. Whole files come back into L1 for writes and pinned
+  files, and on reads only with `whole_fetch = true` (see
   [Fetches and eviction](#fetches-and-eviction)).
 - Files that stay open for reading do not pin their data in L1: a clean,
   uploaded file is evicted while it is open, and its handles go on reading
@@ -100,7 +101,11 @@ The main keys:
 | `[l1] encrypt`, `key_file` | encrypt L1 too, optional (default `false`) |
 | `[l2] path`, `encrypt`, `key_file` | remote layer, optional |
 | `[tiering]` | `upload_delay`, `upload_workers`, `fetch_workers`, `evict_interval` |
+| `[tiering]` | `whole_fetch`: reads may fetch whole blobs by the rules of the next line (default `false`) |
 | `[tiering]` | `episode_gap`, `admit_window`, `admit_bytes`, `max_fetch_fraction`: when a read fetches a whole blob (defaults `60s`, `30m`, `64M`, `0.25`) |
+| `[tiering]` | `read_cache_max`: L1 space for chunks that reads keep, as bytes or a percentage of the L1 filesystem (default `"10%"`, `0` turns the read cache off) |
+| `[tiering]` | `read_cache_window`: a second read of a chunk within this time keeps it in L1 (default `1h`, greater than 0) |
+| `[tiering]` | `prefetch_chunks`: 4 MiB chunks read ahead of a sequential reader (default `2`, at most `64`, `0` for none) |
 | `[tiering]` | `chunk_quiet`: a 64 KiB slot of an `upload_early` file is uploaded once it was not written for this long (default `45s`, greater than 0) |
 | `[tiering]` | `sync_max_bytes`, `sync_max_age`: a file whose uploads wait for a sync point gets one once they wrote this many bytes or the first of them is this old (defaults `1G`, `10m`, both greater than 0) |
 | `[tiering]` | `chunk_hole_wait`: deprecated since 0.3.0 and ignored (any value is accepted with a warning, also by `tierfs fsck`); slots no longer wait for the holes of their chunk |
@@ -122,18 +127,42 @@ hex characters and must not be readable by group or others.
 
 ## Fetches and eviction
 
-A read of a file whose blob is not in L1 is served from L2 by range and
-does not write to L1 (read-through). tierfs counts the reads per blob in
+A read of a file whose blob is not in L1 is served from L2 by range
+(read-through). What stays in L1 afterwards is up to the read cache:
+
+- A 4 MiB chunk that is read a second time, by another access at least a
+  second after the first and within `read_cache_window`, is copied into
+  the file's L1 copy in the background (a sparse file if there was none).
+  Reads of the same region within a second, and the reads of one
+  sequential pass, count as one access.
+- A handle that has read 16 MiB in a row is a sequential reader. Its
+  reads keep nothing in L1 by themselves; instead the next
+  `prefetch_chunks` chunks are read into L1 ahead of it, into a quarter of
+  the budget of their own. So a stream or a check of a whole file does
+  not push the chunks other readers keep reading out of the cache.
+- The cache holds at most `read_cache_max`. Over its budget, and when L1
+  runs low on space, cached chunks are punched out of L1 again, least
+  recently read first. They are clean copies of L2: nothing is uploaded,
+  and a later read takes them from L2 again.
+
+A cached chunk is a clean copy of L2, so a write into it makes it dirty
+like any chunk in L1, and it is uploaded as usual. Without hole punching
+on L1, the read cache turns itself off.
+
+Whole files come back into L1 for writes, for pinned files and, with
+`whole_fetch = true`, for reads. tierfs counts the reads per blob in
 episodes: an episode is a run of reads with gaps shorter than
 `episode_gap`. Opening and closing the file does not start a new one. The
 whole blob is fetched into L1 in the background when
 
-- a second episode starts within `admit_window` after the previous one
-  ended, or
-- one episode has read more than `admit_bytes`, or
+- with `whole_fetch`, a second episode starts within `admit_window` after
+  the previous one ended, or one episode has read more than
+  `admit_bytes`, or
 - a pinned file uses the blob. A file that only `upload_early` rules pin
   does not count here: its punched chunks stay out of L1, and its reads
-  follow the two rules above.
+  follow the rules above.
+
+A whole fetch of a file with chunks in L1 copies only the missing chunks.
 
 Even then it stays on L2 if it is larger than `max_fetch_fraction` of the
 L1 filesystem, or if it does not fit into the free L1 space minus
@@ -160,7 +189,9 @@ so an `ENOSPC` shows up there, as an error of `msync` or `fsync` or of
 the mapping.
 
 The evictor evicts clean, uploaded, tiered files also while they are open
-for reading. Their handles notice it on their next read and continue from
+for reading. A file whose chunks in L1 are all in the read cache is left to
+the cache, which punches its chunks one by one, least recently read first,
+after the whole files and before the chunks of `upload_early` files. Their handles notice it on their next read and continue from
 L2. The L1 copy is deleted at once; its space comes back when the last
 handle has let go of it, which idle handles do right away. A file with
 a writer, a dirty file and a pinned file are never evicted. A handle
@@ -177,9 +208,9 @@ with `upload_early` lose chunks this way, pinned or tiered. Other files
 leave L1 only whole, in the first stage. A file that also has a hard link
 under a pinned path without the option keeps all its chunks.
 The last chunk of a file stays in L1. A read of such a file takes the
-punched chunks it needs from L2 and does not put those bytes into L1. Once the reads of the
-file are admitted (by the same rules that make reads fetch a whole file),
-a fetch worker copies all its punched chunks back into L1
+punched chunks it needs from L2; the read cache may keep them. Once the
+reads of the file are admitted (by the same rules that make reads fetch a
+whole file), a fetch worker copies all its punched chunks back into L1
 (`tierfs_chunks_refilled_total{cause="fill"}`). A write into a punched
 chunk first copies the chunk back from L2.
 
@@ -289,6 +320,22 @@ Chunks and write waits, all with a `rule` label:
   above 0 means L2 lost data.
 - `tierfs_write_wait_seconds`: how long writes waited for L1 space, and
   `tierfs_write_wait_timeouts_total` the writes that gave up.
+
+The read cache, with a `rule` label:
+
+- `tierfs_read_cache_hit_bytes_total`: bytes reads took from cached chunks
+  in L1, and `tierfs_read_cache_miss_bytes_total` the bytes reads took
+  from L2 (without a whole fetch). Their ratio is the hit rate of the
+  cache.
+- `tierfs_read_cache_admitted_chunks_total`: chunks a second read brought
+  into the cache; `tierfs_read_cache_evicted_chunks_total`: cached chunks
+  that left L1 again (over the budget or for space).
+- `tierfs_prefetch_bytes_total`: bytes read ahead of sequential readers,
+  and `tierfs_prefetch_hit_bytes_total` the bytes reads then took from
+  them.
+
+The gauges `tierfs_read_cache_bytes` and `tierfs_read_cache_budget_bytes`
+compare the cache with its budget.
 
 Sync points have series without a `rule` label:
 `tierfs_sync_points_total{reason}` and `tierfs_sync_point_seconds{reason}`

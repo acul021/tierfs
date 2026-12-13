@@ -22,16 +22,16 @@
 //!
 //! A read of a handle whose blob is not in L1 does not fetch the blob by
 //! itself. Without a fetch in progress, the read is served from L2 by range
-//! (read-through: nothing lands in L1) and recorded in an in-memory map of
-//! read episodes per blob (module `admission`). An episode is a run of reads
-//! with gaps shorter than `episode_gap`; opens and closes are no boundary.
-//! The read admits the blob, and starts the fetch described below before it
-//! is served, when:
+//! (read-through; the read cache below may keep the chunks it read) and
+//! recorded in an in-memory map of read episodes per blob (module
+//! `admission`). An episode is a run of reads with gaps shorter than
+//! `episode_gap`; opens and closes are no boundary. The read admits the
+//! blob, and starts the fetch described below before it is served, when:
 //!
 //! - it starts a second episode within `admit_window` after the end of the
-//!   previous one (`Admission::Episodes`),
+//!   previous one (`Admission::Episodes`, only with `whole_fetch`),
 //! - its episode has read more than `admit_bytes`, this read included
-//!   (`Admission::Bytes`), or
+//!   (`Admission::Bytes`, only with `whole_fetch`), or
 //! - a pinned inode uses the blob (`Admission::Pinned`, checked once per
 //!   episode; the FUSE layer's pin thread fetches such blobs anyway). A
 //!   blob that only `upload_early` inodes pin (`punch_allowed`) does not
@@ -63,6 +63,49 @@
 //! check failed) holds the blob back for `episode_gap` like a denial. Only an
 //! admitted read and `ensure_l1` start a fetch; the fetch workers only run
 //! fetches that exist.
+//!
+//! # Read cache
+//!
+//! Module `readcache`. With `read_cache.max` above 0, the chunks that
+//! reads take from L2 may stay in L1 (`TierConfig::read_cache`). Every read
+//! of a handle notes the chunks it touched (`Tier::cache_note`, after the
+//! read, holding no lock): a chunk that is in L1 and cached is a hit and
+//! moves to the end of its LRU order; a chunk that is not in L1 is a miss
+//! and goes into a bounded probation map. Its second read admits it, if
+//! that read is another access (another run of reads of a handle, at
+//! least `readcache::CORRELATED` after the first read, within
+//! `read_cache.window`). Reads of a sequential run (16 MiB of contiguous
+//! reads of a handle) never admit a chunk: they get the next
+//! `read_cache.prefetch_chunks` chunks read ahead instead. A blob whole in
+//! L1 without cached chunks costs one atomic load per read here.
+//!
+//! The admitted and read-ahead chunks go to a fetch worker as a job
+//! (`FetchQueue::cache`, after the fetches). The fill (`cache_fill`)
+//! never evicts: it skips the chunks if L1 would drop below `min_free`,
+//! a fetch holds the blob, a writer is registered, or a pinned inode
+//! (other than one that only `upload_early` pins) uses the blob. Under the
+//! blob's claim, which readers need not wait for (`BusyEntry::reads_ok`),
+//! it creates a sparse L1 file if the blob has none, copies the chunks
+//! with `fill_chunks` (slot by slot as the bits say, so a slot with data
+//! that reads as a hole fails as everywhere), and sets their `l1` bits
+//! with the cheap commit, after the data is synced. The chunks stay
+//! clean; nothing is uploaded. A new L1 file bumps `fetch_gen`, so handles
+//! that read the blob from L2 move to it.
+//!
+//! Cached chunks are punched out of L1 again (`punch_cached`, like the
+//! second eviction stage: under the claim and the cell's `punch` lock, the
+//! `l1` bit durably out first, then the check that no pinned inode uses
+//! the blob, then the hole): when a class goes over its budget (a quarter
+//! of `read_cache.max` for chunks read ahead, the rest for admitted ones),
+//! least recently used first, after every fill and every eviction pass;
+//! and under space pressure, between the two eviction stages, those read
+//! ahead first. The first stage skips a blob whose chunks in L1 are all
+//! cached (`cache_only`). The last chunk of a blob in L1 takes the blob out
+//! whole (`evict_one`), so no L1 file without a chunk stays behind. A
+//! chunk that was written since is no cached chunk any more: it leaves the
+//! cache's books and goes with its blob. The LRU order lives in memory: a
+//! restart forgets it, and the first stage evicts the blobs with cached
+//! chunks whole.
 //!
 //! # Fetches and the shared temporary blob
 //!
@@ -145,8 +188,8 @@
 //! before everything those take); then
 //! `files` before state locks; two state locks only in `share`, in inode
 //! order; a state lock may be followed by `counts` or `busy`.
-//! `outstanding` and `episodes` are leaves: nothing else is locked while
-//! they are held. `write_granted` comes before `outstanding` and the
+//! `outstanding`, `episodes`, `read_cache` and a handle's `seq` are
+//! leaves: nothing else is locked while they are held. `write_granted` comes before `outstanding` and the
 //! wake-up locks (`last_kick`, `sleep`), and before nothing else. Nobody holds a state lock while taking `reserving`: reads
 //! and `ensure_l1` run the admission and the space check after dropping it.
 //! The evictor holds a claim and only tries state locks (`drop_l1_files`),
@@ -325,8 +368,9 @@
 //! directly; otherwise it splits the read by chunk and takes the chunks
 //! without `l1` from L2. A read holds the cell's `punch` lock shared, so a
 //! chunk cannot be punched between its choice and its read. Read-through
-//! data does not land in L1. Reads from L2 of such a blob go through the
-//! episode map like reads of a blob not in L1 (`admit_partial`), with the
+//! data lands in L1 only through the read cache. Reads from L2 of such a
+//! blob go through the episode map like reads of a blob not in L1
+//! (`admit_partial`), with the
 //! same size and space checks (the space of the missing chunks); an
 //! admission queues a fill of the missing chunks (`fill_l1`) for a fetch
 //! worker instead of a whole fetch, which would replace dirty chunks.
@@ -471,7 +515,10 @@
 //! truncation's hold comes before the state lock (or is taken under it
 //! without waiting for another hold); a fill holds no
 //! state lock and waits for no claim while it runs, and a fill under a
-//! claim waits for no hold.
+//! claim waits for no hold. A fill of the read cache waits for the blob's
+//! claim holding nothing (`claim_for_fill`, like `fill_l1`); its punches
+//! take the claim and the `punch` lock like the second stage, and only
+//! try them.
 //!
 //! # Metrics
 //!
@@ -2556,7 +2603,7 @@ impl Tier {
         m.set_open_handles(self.open_handles());
         m.set_unsynced_bytes(self.unsynced_total.load(Ordering::SeqCst));
         let (reused, ahead) = if self.cache_on() {
-            self.cache_budgets()
+            self.cache_budgets().unwrap_or_default()
         } else {
             (0, 0)
         };

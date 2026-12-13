@@ -516,15 +516,16 @@ impl Tier {
 
     /// The budgets of the two classes: a quarter of `read_cache.max` for
     /// the chunks read ahead (none without read-ahead), the rest for the
-    /// chunks a second read admitted.
-    pub(crate) fn cache_budgets(&self) -> (u64, u64) {
+    /// chunks a second read admitted. `None` if the size of L1 is unknown
+    /// (a budget that is a fraction of it).
+    pub(crate) fn cache_budgets(&self) -> Option<(u64, u64)> {
         let total = match self.cfg.read_cache.max {
             CacheMax::Bytes(n) => n,
             CacheMax::Fraction(f) => match self.l1.space() {
                 Ok(s) => (s.total as f64 * f.clamp(0.0, 1.0)) as u64,
                 Err(e) => {
                     warn!("tier: size of L1 for the read cache: {e}");
-                    0
+                    return None;
                 }
             },
         };
@@ -533,7 +534,7 @@ impl Tier {
         } else {
             0
         };
-        (total - ahead, ahead)
+        Some((total - ahead, ahead))
     }
 
     /// A new id for a run of reads (`SeqTrack`).
@@ -657,13 +658,14 @@ impl Tier {
     /// file if the blob has none. The chunks stay clean: L2 has the same
     /// bytes. Returns the number of chunks it brought in.
     ///
-    /// Never waits and never evicts: it skips the fill if L1 would drop
-    /// below `min_free` (checked under `reserving`, with the bytes counted
-    /// as in flight until the copy ends, like a fill), if another job holds
-    /// the blob's claim, if a writer is registered, or if a pinned inode
-    /// uses the blob (the pin thread brings those into L1 whole). Under the
-    /// claim, readers of the blob do not wait for it (`BusyEntry::reads_ok`):
-    /// the blob is clean, so L2 is current.
+    /// Never evicts: it skips the fill if L1 would drop below `min_free`
+    /// (checked under `reserving`, with the bytes counted as in flight
+    /// until the copy ends, like a fill), if a fetch holds the blob's claim,
+    /// if a writer is registered, or if a pinned inode uses the blob (the
+    /// pin thread brings those into L1 whole). It waits for the claim of
+    /// another job like `fill_l1` (`claim_for_fill`), holding nothing.
+    /// Under the claim, readers of the blob do not wait for it
+    /// (`BusyEntry::reads_ok`): the blob is clean, so L2 is current.
     fn cache_fill(&self, job: &CacheJob) -> Result<usize> {
         let id = job.id;
         if !self.cache_on() || self.stopping() || self.open_count(id).writers > 0 {
@@ -703,7 +705,10 @@ impl Tier {
             }
             crate::CowInflight::new(self, bytes)
         };
-        let Some(claim) = self.try_claim(id) else {
+        // Waits for another job of the blob (another fill, a sync point),
+        // like `fill_l1`; none of them waits for a fetch worker. A fetch
+        // brings the blob into L1 whole anyway.
+        let Some(claim) = self.claim_for_fill(id)? else {
             return Ok(0);
         };
         self.allow_reads(&claim);
@@ -812,7 +817,9 @@ impl Tier {
         if !self.cache_on() {
             return 0;
         }
-        let (reused, ahead) = self.cache_budgets();
+        let Some((reused, ahead)) = self.cache_budgets() else {
+            return 0;
+        };
         self.punch_cache(Goal::Budget { reused, ahead })
     }
 
@@ -830,7 +837,8 @@ impl Tier {
         let mut skip: HashSet<Key> = HashSet::new();
         let mut punched = 0;
         loop {
-            if self.stopping() {
+            // Off once L1 turned out not to punch holes.
+            if self.stopping() || !self.cache_on() {
                 break;
             }
             if let Goal::Space { target, extra } = goal {
