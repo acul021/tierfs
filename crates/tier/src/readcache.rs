@@ -4,26 +4,32 @@
 //! The policy is a simple form of 2Q. A read of a chunk that is not in L1
 //! is served from L2 as before and only noted in a bounded probation map
 //! (`PROBATION_CAPACITY` chunks, least recently noted dropped first),
-//! with the 64 KiB blocks of the chunk that reads took (`Probe::seen`). A
-//! second read of the chunk admits it: a fetch worker copies the chunk
-//! into the blob's L1 file. The second read must be a different access:
-//! another run of reads (`Access::run`, a stretch of contiguous reads of
-//! a handle), at least `CORRELATED` after the first, within the window of
-//! the config, and it must read a block that was read before. So readers
-//! that each take the chunk once, in pieces, admit nothing, also when
-//! their reads come through one shared handle in turns. Reads of a
-//! sequential run (`SEQ_TRIGGER` contiguous bytes) never admit, so one
-//! pass over a file (a stream, a check of the whole file) admits nothing;
-//! instead a few chunks ahead of it are read into L1 (`Class::Ahead`),
-//! into a budget of their own. A handle follows up to `STREAMS` runs at
-//! once (`SeqTrack`).
+//! with the blocks of the chunk that reads took (`Probe::seen`, `BLOCKS`
+//! of them: 16 KiB each in a 4 MiB chunk). A second read of the chunk
+//! admits it: a fetch worker copies the chunk into the blob's L1 file.
+//! The second read must be a different access: another run of reads
+//! (`Access::run`, a stretch of contiguous reads of a handle), at least
+//! `CORRELATED` after the first, within the window of the config, and it
+//! must read a block that was read before. So readers that each take the
+//! chunk once, in pieces of 16 KiB or more, admit nothing, also when up
+//! to `STREAMS` of them send their reads through one shared handle in
+//! turns. Reads of a sequential run (`SEQ_TRIGGER` contiguous bytes) never
+//! admit, so one pass over a file (a stream, a check of the whole file)
+//! admits nothing; instead a few chunks ahead of it are read into L1
+//! (`Class::Ahead`), into a budget of their own. A handle follows up to
+//! `STREAMS` runs at once (`SeqTrack`). A fill that an admission queued
+//! and that did not run (the blob was busy, no room, a full queue) leaves
+//! a probation entry that admits the chunk on its next read.
 //!
 //! The read-ahead starts one chunk past the chunk after the read, so a
 //! fill has the time of a whole chunk of reads before the reader needs
 //! it. A run that reads chunks from L2 while their fill is still pending,
 //! `OUTRUNS` chunks in a row, is as fast as the fills: its read-ahead
 //! pauses for `AHEAD_PAUSE`. A chunk read ahead that its own run read goes
-//! to the front of its LRU order: it is used, and leaves L1 first.
+//! to the front of its LRU order: it is used, and leaves L1 first. A
+//! chunk read ahead moves to the admitted class only on a second access
+//! of other runs, counted in the probation map like a chunk not in L1.
+//! Sequential reads leave the LRU order of admitted chunks alone.
 //!
 //! Cached chunks are clean and in L2. Each class has a budget and an LRU
 //! order over its chunks (by the last read that hit them). Chunks beyond
@@ -39,12 +45,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 use log::{debug, info, warn};
 use tierfs_core::{BlobId, Error, Result};
-use tierfs_metrics::RuleLabel;
+use tierfs_metrics::{CacheSkip, RuleLabel};
 
 use crate::chunked::{ChunkCell, ChunkState};
 use crate::{lock, CacheMax, Tier};
 
-/// Most chunks the probation map remembers. An entry costs about 100
+/// Most chunks the probation map remembers. An entry costs about 130
 /// bytes.
 pub(crate) const PROBATION_CAPACITY: usize = 65_536;
 /// Reads of a chunk within this time after its first read count as the
@@ -59,14 +65,36 @@ pub(crate) const SEQ_TRIGGER: u64 = 16 << 20;
 /// they arrive a little out of order.
 pub(crate) const SEQ_SLACK: u64 = 1 << 20;
 /// Most runs of reads a handle follows at once: a client that serves
-/// several readers through one open file sends their reads in turns.
-pub(crate) const STREAMS: usize = 8;
+/// several readers through one open file sends their reads in turns. With
+/// fewer runs than readers each read starts a new run, and the readers'
+/// pieces of a chunk count as separate accesses.
+pub(crate) const STREAMS: usize = 32;
 /// A run that read this many chunks in a row from L2 while their fill was
 /// pending gets no read-ahead for `AHEAD_PAUSE`.
 pub(crate) const OUTRUNS: u32 = 3;
 pub(crate) const AHEAD_PAUSE: Duration = Duration::from_secs(30);
-/// The blocks of a chunk that a probation entry tells apart.
-const BLOCKS: u64 = 64;
+/// The blocks of a chunk that a probation entry tells apart: 16 KiB in a
+/// chunk of 4 MiB, the smallest read that many clients send.
+const BLOCKS: u64 = 256;
+/// A set of the blocks of a chunk, one bit each.
+pub(crate) type Blocks = [u64; (BLOCKS / 64) as usize];
+
+/// The blocks `a..b`, at most all of them.
+fn block_range(a: u64, b: u64) -> Blocks {
+    let mut m = [0u64; (BLOCKS / 64) as usize];
+    for i in a.min(BLOCKS)..b.min(BLOCKS) {
+        m[(i / 64) as usize] |= 1 << (i % 64);
+    }
+    m
+}
+
+fn overlaps(a: &Blocks, b: &Blocks) -> bool {
+    a.iter().zip(b).any(|(x, y)| x & y != 0)
+}
+
+fn is_empty(a: &Blocks) -> bool {
+    a.iter().all(|&x| x == 0)
+}
 /// Most fill jobs that wait for a fetch worker. Beyond it new jobs are
 /// dropped: the chunks are read from L2 until a later read queues them
 /// again.
@@ -188,12 +216,15 @@ struct Entry {
     last: SystemTime,
 }
 
-/// The first read of a chunk not in L1.
+/// The first read of a chunk not admitted yet.
 struct Probe {
     at: Instant,
     run: u64,
     /// The blocks of the chunk that reads took (`Touch::blocks`).
-    seen: u64,
+    seen: Blocks,
+    /// An admission whose fill did not run (`ReadCache::readmit`): the
+    /// next read admits the chunk.
+    admit: bool,
 }
 
 /// What a read is, as its handle sees it (`SeqTrack`).
@@ -348,7 +379,7 @@ pub(crate) struct Touch {
     /// for a read that covers none, the block it starts in. A block the
     /// read covers in part at its edges does not count: a read that
     /// continues where the last one ended starts in that one's last block.
-    pub(crate) blocks: u64,
+    pub(crate) blocks: Blocks,
 }
 
 impl Touch {
@@ -356,21 +387,11 @@ impl Touch {
     /// the size of a whole chunk of the geometry).
     pub(crate) fn new(chunk: u64, from: u64, to: u64, len: u64, in_l1: bool) -> Self {
         let block = len.div_ceil(BLOCKS).max(1);
-        let mask = |a: u64, b: u64| -> u64 {
-            // Blocks a..b, at most all of them.
-            let (a, b) = (a.min(BLOCKS), b.min(BLOCKS));
-            if a >= b {
-                return 0;
-            }
-            let n = b - a;
-            let ones = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
-            ones << a
-        };
-        let whole = mask(from.div_ceil(block), to / block);
-        let blocks = if whole != 0 || to <= from {
+        let whole = block_range(from.div_ceil(block), to / block);
+        let blocks = if !is_empty(&whole) || to <= from {
             whole
         } else {
-            mask(from / block, from / block + 1)
+            block_range(from / block, from / block + 1)
         };
         Touch {
             chunk,
@@ -439,7 +460,8 @@ impl ReadCache {
     /// touched `touches`, with the chunks after it that are not in L1
     /// (`ahead`, for a sequential read). Counts hits and misses, moves the
     /// hit chunks to the end of their LRU order (a chunk read ahead that
-    /// its own run reads to the front), and returns the fills to queue:
+    /// its own run reads to the front; an admitted chunk that a sequential
+    /// read hits stays where it is), and returns the fills to queue:
     /// chunks that this read reads a second time, and for a sequential
     /// read the chunks of `ahead` that are not queued yet. The returned
     /// chunks are pending until `done`.
@@ -461,36 +483,34 @@ impl ReadCache {
             if t.in_l1 {
                 if let Some(e) = self.lists[0].get_mut(&k) {
                     out.hit += t.bytes;
-                    e.last = wall;
-                    self.lists[0].touch(&k);
+                    // A sequential pass reads each chunk once: it does not
+                    // keep the chunks it passes.
+                    if !access.sequential {
+                        e.last = wall;
+                        self.lists[0].touch(&k);
+                    }
                     continue;
                 }
-                let (own, promote) = match self.lists[1].get(&k) {
-                    // Read again by another access than the stream that
-                    // brought it in: it is reused, not only read ahead.
-                    Some(e) => {
-                        out.hit += t.bytes;
-                        out.ahead += t.bytes;
-                        (
-                            e.run == access.run,
-                            e.run != access.run && !access.sequential,
-                        )
-                    }
-                    None => continue,
+                let Some(own) = self.lists[1].get(&k).map(|e| e.run == access.run) else {
+                    continue;
                 };
-                if promote {
+                out.hit += t.bytes;
+                out.ahead += t.bytes;
+                if own {
+                    // Used by the stream it was read ahead for: first to go.
+                    if let Some(e) = self.lists[1].get_mut(&k) {
+                        e.last = SystemTime::UNIX_EPOCH;
+                    }
+                    self.lists[1].demote(&k);
+                } else if !access.sequential && self.probe(k, now, access, t.blocks) {
+                    // A second access of other runs than the stream that
+                    // brought it in: it is reused, not only read ahead.
                     if let Some(mut e) = self.lists[1].remove(&k) {
                         e.last = wall;
                         self.bytes[1] -= e.bytes;
                         self.bytes[0] += e.bytes;
                         self.lists[0].insert(k, e);
                     }
-                } else if own {
-                    // Used by the stream it was read ahead for: first to go.
-                    if let Some(e) = self.lists[1].get_mut(&k) {
-                        e.last = SystemTime::UNIX_EPOCH;
-                    }
-                    self.lists[1].demote(&k);
                 } else {
                     if let Some(e) = self.lists[1].get_mut(&k) {
                         e.last = wall;
@@ -509,31 +529,9 @@ impl ReadCache {
             if access.sequential {
                 continue;
             }
-            let first = Probe {
-                at: now,
-                run: access.run,
-                seen: t.blocks,
-            };
-            match self.probation.get_mut(&k) {
-                Some(p) if now.saturating_duration_since(p.at) > self.window => {
-                    self.probation.insert(k, first);
-                }
-                Some(p)
-                    if p.run != access.run
-                        && now.saturating_duration_since(p.at) >= CORRELATED
-                        && p.seen & t.blocks != 0 =>
-                {
-                    self.probation.remove(&k);
-                    self.pending.insert(k);
-                    admit.push(t.chunk);
-                }
-                Some(p) => p.seen |= t.blocks,
-                None => {
-                    self.probation.insert(k, first);
-                    while self.probation.len() > PROBATION_CAPACITY {
-                        self.probation.pop_oldest();
-                    }
-                }
+            if self.probe(k, now, access, t.blocks) {
+                self.pending.insert(k);
+                admit.push(t.chunk);
             }
         }
         if !admit.is_empty() {
@@ -565,6 +563,72 @@ impl ReadCache {
             }
         }
         out
+    }
+
+    /// Notes a read of chunk `k` that is not sequential, of the blocks
+    /// `blocks`, in the probation map. Returns true if the read is a second
+    /// access of the chunk (see the module docs), or the first read after
+    /// an admission whose fill did not run: the chunk is admitted, and its
+    /// entry goes.
+    fn probe(&mut self, k: Key, now: Instant, access: Access, blocks: Blocks) -> bool {
+        let first = Probe {
+            at: now,
+            run: access.run,
+            seen: blocks,
+            admit: false,
+        };
+        match self.probation.get_mut(&k) {
+            Some(p) if now.saturating_duration_since(p.at) > self.window => {
+                self.probation.insert(k, first);
+                false
+            }
+            Some(p)
+                if p.admit
+                    || (p.run != access.run
+                        && now.saturating_duration_since(p.at) >= CORRELATED
+                        && overlaps(&p.seen, &blocks)) =>
+            {
+                self.probation.remove(&k);
+                true
+            }
+            Some(p) => {
+                for (s, b) in p.seen.iter_mut().zip(blocks) {
+                    *s |= b;
+                }
+                false
+            }
+            None => {
+                self.insert_probe(k, first);
+                false
+            }
+        }
+    }
+
+    fn insert_probe(&mut self, k: Key, p: Probe) {
+        self.probation.insert(k, p);
+        while self.probation.len() > PROBATION_CAPACITY {
+            self.probation.pop_oldest();
+        }
+    }
+
+    /// The fill of `chunks` of blob `id`, which a second read admitted, did
+    /// not run (`CacheSkip`): the next read of each of them within the
+    /// window admits it again, whichever access it is.
+    pub(crate) fn readmit(&mut self, id: BlobId, chunks: &[u64], now: Instant) {
+        for &c in chunks {
+            if self.is_cached(id, c) {
+                continue;
+            }
+            self.insert_probe(
+                (id, c),
+                Probe {
+                    at: now,
+                    run: 0,
+                    seen: [0; (BLOCKS / 64) as usize],
+                    admit: true,
+                },
+            );
+        }
     }
 
     /// A fill brought chunk `chunk` of blob `id` (`bytes` long) into L1 at
@@ -679,6 +743,15 @@ impl ReadCache {
             None
         }
     }
+}
+
+/// What `Tier::cache_fill` did.
+#[derive(Debug)]
+enum Fill {
+    /// It brought this many chunks into L1.
+    Done(usize),
+    /// It did not run.
+    Skipped(CacheSkip),
 }
 
 /// What `Tier::punch_cached` did with a chunk.
@@ -845,10 +918,26 @@ impl Tier {
                 "tier: {} read cache fills dropped, the queue is full",
                 dropped.len()
             );
-            let mut rc = lock(&self.read_cache);
             for j in dropped {
-                rc.done(j.id, &j.chunks);
+                self.cache_job_ended(&j, Some(CacheSkip::QueueFull));
             }
+        }
+    }
+
+    /// The job `job` ended: its chunks are no longer pending. If it did not
+    /// run (`skip`), it is counted, and the chunks a second read admitted
+    /// are admitted again by their next read (`ReadCache::readmit`).
+    fn cache_job_ended(&self, job: &CacheJob, skip: Option<CacheSkip>) {
+        let now = self.episode_now();
+        {
+            let mut rc = lock(&self.read_cache);
+            rc.done(job.id, &job.chunks);
+            if skip.is_some() && job.class == Class::Reused {
+                rc.readmit(job.id, &job.chunks, now);
+            }
+        }
+        if let (Some(s), Some(m)) = (skip, &self.metrics) {
+            m.read_cache_skipped(job.rule, s);
         }
     }
 
@@ -856,10 +945,21 @@ impl Tier {
     /// went over the budget.
     pub(crate) fn run_cache_job(&self, job: CacheJob) {
         let r = self.cache_fill(&job);
-        lock(&self.read_cache).done(job.id, &job.chunks);
+        let skip = match r {
+            Ok(Fill::Skipped(s)) => Some(s),
+            _ => None,
+        };
+        self.cache_job_ended(&job, skip);
         match r {
-            Ok(0) => {}
-            Ok(_) => {
+            Ok(Fill::Skipped(s)) => {
+                debug!(
+                    "tier: cache fill of blob {} skipped ({})",
+                    job.id,
+                    s.as_str()
+                );
+            }
+            Ok(Fill::Done(0)) => {}
+            Ok(Fill::Done(_)) => {
                 self.trim_read_cache();
             }
             Err(Error::NotFound) => debug!("tier: blob {} gone before its cache fill", job.id),
@@ -884,10 +984,12 @@ impl Tier {
     /// whole, or leaves their punched chunks out). Under the claim, once
     /// the blob passed those checks, readers of the blob do not wait for
     /// it (`BusyEntry::reads_ok`): the blob is clean, so L2 is current.
-    fn cache_fill(&self, job: &CacheJob) -> Result<usize> {
+    /// `Fill::Skipped` for a fill that did not run for lack of room or a
+    /// busy claim.
+    fn cache_fill(&self, job: &CacheJob) -> Result<Fill> {
         let id = job.id;
         if !self.cache_on() || self.stopping() || self.open_count(id).writers > 0 {
-            return Ok(0);
+            return Ok(Fill::Done(0));
         }
         let cell = self.chunk_cell(id)?;
         let pick = |st: &ChunkState| -> Vec<u64> {
@@ -913,7 +1015,7 @@ impl Tier {
                 .sum()
         };
         if bytes == 0 {
-            return Ok(0);
+            return Ok(Fill::Done(0));
         }
         let _inflight = {
             let _serial = self.lock_reserving();
@@ -925,22 +1027,21 @@ impl Tier {
                 .saturating_add(waiting);
             if !self.fits(need)? {
                 debug!("tier: no room in L1 for {bytes} bytes of read cache of blob {id}");
-                return Ok(0);
+                return Ok(Fill::Skipped(CacheSkip::NoRoom));
             }
             crate::CowInflight::new(self, bytes)
         };
         // Never waits for the claim: a fetch worker that waits holds up the
         // fetches and fills that need one. The chunks are read from L2
-        // until a later read queues them again.
+        // until their next read queues them again.
         let Some(claim) = self.try_claim(id) else {
-            debug!("tier: cache fill of blob {id} skipped, the blob is busy");
-            return Ok(0);
+            return Ok(Fill::Skipped(CacheSkip::Busy));
         };
         if !self.repair_one(id) {
-            return Ok(0);
+            return Ok(Fill::Done(0));
         }
         if self.meta.blob(id)?.is_pinned() {
-            return Ok(0);
+            return Ok(Fill::Done(0));
         }
         self.allow_reads(&claim);
         self.persist_unsaved(&cell)?;
@@ -949,14 +1050,14 @@ impl Tier {
             (pick(&st), !st.map.l1.any(), st.map.size)
         };
         if missing.is_empty() {
-            return Ok(0);
+            return Ok(Fill::Done(0));
         }
         let mut created = false;
         if empty {
             if cell.lock().map.dirty.any() {
                 // A dirty chunk is in L1, whatever its bit says (see
                 // `start_fetch`): never touch the file under it.
-                return Ok(0);
+                return Ok(Fill::Done(0));
             }
             // An existing L1 file without any chunk (an eviction whose
             // delete failed, a fill that brought nothing, or a commit of
@@ -971,6 +1072,16 @@ impl Tier {
             }
         }
         let mut done = BTreeSet::new();
+        // Handles that read the blob from L2 move to its L1 file as soon as
+        // it has a chunk, not only once the fill ends: a handle opened by
+        // blob id must not read L2 while the file it would use has data.
+        let mut moved = !empty;
+        let mut marked = |_: u64| {
+            if !moved {
+                moved = true;
+                self.fetch_gen.fetch_add(1, Ordering::SeqCst);
+            }
+        };
         let r = self.l1.open(id, true).and_then(|l1| {
             self.fill_chunks_into(
                 &cell,
@@ -983,6 +1094,7 @@ impl Tier {
                         .collect()
                 },
                 &mut done,
+                &mut marked,
             )
         });
         // Only the chunks this fill copied, and that no write made dirty
@@ -999,8 +1111,11 @@ impl Tier {
                 .collect()
         };
         if empty {
+            // Under the claim the bits stay; the cell lock is never taken
+            // under the retry list (a leaf).
+            let any = cell.lock().map.l1.any();
             let mut retry = lock(&self.evict_retry);
-            if cell.lock().map.l1.any() {
+            if any {
                 // The file is in use now.
                 retry.remove(&id);
             } else {
@@ -1010,7 +1125,7 @@ impl Tier {
             }
         }
         if filled.is_empty() {
-            return r.map(|_| 0);
+            return r.map(|_| Fill::Done(0));
         }
         cell.cached.store(true, Ordering::SeqCst);
         {
@@ -1019,10 +1134,6 @@ impl Tier {
             for &(i, n) in &filled {
                 rc.added(job, i, n, wall);
             }
-        }
-        if empty {
-            // Handles that read the blob from L2 move to its L1 file.
-            self.fetch_gen.fetch_add(1, Ordering::SeqCst);
         }
         let n = filled.len();
         let bytes: u64 = filled.iter().map(|&(_, b)| b).sum();
@@ -1037,7 +1148,7 @@ impl Tier {
             job.class,
             if created { ", new file" } else { "" }
         );
-        r.map(|_| n)
+        r.map(|_| Fill::Done(n))
     }
 
     /// Creates a committed L1 file of blob `id` that is `size` bytes long
@@ -1421,7 +1532,7 @@ mod tests {
     fn reads_of_other_parts_of_a_chunk_do_not_admit_it() {
         let mut c = rc();
         let t0 = Instant::now();
-        let k = 64 << 10;
+        let k = 16 << 10;
         // One reader takes the chunk in pieces of 100 KiB, slowly, each
         // read another run (a shared handle that other readers use in
         // between): no piece reads bytes read before.
@@ -1452,25 +1563,43 @@ mod tests {
         assert_eq!(n.jobs.len(), 1);
     }
 
+    /// The blocks `bits`.
+    fn blocks(bits: &[u64]) -> Blocks {
+        let mut m = [0; 4];
+        for &b in bits {
+            m[(b / 64) as usize] |= 1 << (b % 64);
+        }
+        m
+    }
+
     #[test]
     fn touches_know_their_blocks() {
-        let k = 64 << 10;
-        assert_eq!(Touch::new(0, 0, 2 * k, C, false).blocks, 0b11);
+        let k = 16 << 10;
+        assert_eq!(C / BLOCKS, k);
+        assert_eq!(Touch::new(0, 0, 2 * k, C, false).blocks, blocks(&[0, 1]));
         // The edges of a read do not count.
-        assert_eq!(Touch::new(0, k / 2, 3 * k + 1, C, false).blocks, 0b110);
+        assert_eq!(
+            Touch::new(0, k / 2, 3 * k + 1, C, false).blocks,
+            blocks(&[1, 2])
+        );
         // A read that covers no block whole counts the one it starts in.
         assert_eq!(
             Touch::new(0, 5 * k + 7, 5 * k + 100, C, false).blocks,
-            1 << 5
+            blocks(&[5])
         );
         assert_eq!(
             Touch::new(0, 3 * k + 7, 4 * k + 100, C, false).blocks,
-            1 << 3
+            blocks(&[3])
         );
-        assert_eq!(Touch::new(0, 0, C, C, false).blocks, u64::MAX);
+        // Across the words of the set.
+        assert_eq!(
+            Touch::new(0, 63 * k, 66 * k, C, false).blocks,
+            blocks(&[63, 64, 65])
+        );
+        assert_eq!(Touch::new(0, 0, C, C, false).blocks, [u64::MAX; 4]);
         // A short last chunk: blocks of the geometry's chunk size.
         let t = Touch::new(9, 0, 1000, C, false);
-        assert_eq!(t.blocks, 1);
+        assert_eq!(t.blocks, blocks(&[0]));
         assert_eq!(t.bytes, 1000);
     }
 
@@ -1538,8 +1667,14 @@ mod tests {
         assert_eq!(c.class_of(ID, 1), Some(Class::Ahead));
         let skip: HashSet<Key> = [(ID, 3)].into_iter().collect();
         assert_eq!(c.victim(Class::Ahead, &skip), Some((ID, 2)));
-        // Another access: reused.
+        // A read of another access: a first access, still read ahead.
         note(&mut c, t0, acc(9), &[hit(2)], &[]);
+        assert_eq!(c.class_of(ID, 2), Some(Class::Ahead));
+        // The same access again: still read ahead.
+        note(&mut c, t0, acc(9), &[hit(2)], &[]);
+        assert_eq!(c.class_of(ID, 2), Some(Class::Ahead));
+        // A second access: reused.
+        note(&mut c, t0 + CORRELATED, acc(11), &[hit(2)], &[]);
         assert_eq!(c.class_of(ID, 2), Some(Class::Reused));
         assert_eq!(c.bytes(Class::Reused), 3 * C);
         // LRU: 5 is oldest; a hit on 5 makes 6 the oldest.
@@ -1551,6 +1686,120 @@ mod tests {
         c.forget_blob(ID);
         assert_eq!(c.total(), 0);
         assert_eq!(c.chunks_of(ID), 0);
+    }
+
+    #[test]
+    fn sequential_hits_leave_admitted_chunks_in_place() {
+        let mut c = rc();
+        let reused = CacheJob {
+            id: ID,
+            chunks: vec![5, 6],
+            class: Class::Reused,
+            run: 3,
+            rule: RuleLabel::DEFAULT,
+        };
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        c.added(&reused, 5, C, old);
+        c.added(&reused, 6, C, old);
+        let none = HashSet::new();
+        let seq = Access {
+            run: 7,
+            sequential: true,
+            ahead: true,
+        };
+        let t0 = Instant::now();
+        let n = note(&mut c, t0, seq, &[hit(5)], &[]);
+        assert_eq!(n.hit, 4096);
+        assert_eq!(c.victim(Class::Reused, &none), Some((ID, 5)));
+        let before = old + Duration::from_secs(1);
+        assert_eq!(c.victim_before(before, &none), Some((ID, 5)));
+        note(&mut c, t0, acc(8), &[hit(5)], &[]);
+        assert_eq!(c.victim(Class::Reused, &none), Some((ID, 6)));
+    }
+
+    #[test]
+    fn a_skipped_fill_admits_on_the_next_read() {
+        let mut c = rc();
+        let t0 = Instant::now();
+        note(&mut c, t0, acc(1), &[miss(3)], &[]);
+        let n = note(&mut c, t0 + CORRELATED, acc(2), &[miss(3)], &[]);
+        assert_eq!(n.jobs[0].chunks, vec![3]);
+        // The fill did not run.
+        c.done(ID, &[3]);
+        c.readmit(ID, &[3], t0 + CORRELATED);
+        // Not sequential reads: they never admit.
+        let seq = Access {
+            run: 4,
+            sequential: true,
+            ahead: false,
+        };
+        assert!(note(&mut c, t0, seq, &[miss(3)], &[]).jobs.is_empty());
+        // Any other read does, at once and of any block.
+        let n = note(
+            &mut c,
+            t0 + CORRELATED,
+            acc(2),
+            &[Touch::new(3, 0, 4096, C, false)],
+            &[],
+        );
+        assert_eq!(n.jobs.len(), 1);
+        assert_eq!(n.jobs[0].chunks, vec![3]);
+        c.done(ID, &[3]);
+        // Once only.
+        let n = note(&mut c, t0 + CORRELATED, acc(2), &[miss(3)], &[]);
+        assert!(n.jobs.is_empty());
+    }
+
+    /// Notes a read of `n` bytes at `off` of blob `ID`, none of it in L1.
+    fn note_range(c: &mut ReadCache, at: Instant, a: Access, off: u64, n: u64) -> Noted {
+        let mut touches = Vec::new();
+        let mut pos = off;
+        while pos < off + n {
+            let i = pos / C;
+            let to = (off + n).min((i + 1) * C);
+            touches.push(Touch::new(i, pos - i * C, to - i * C, C, false));
+            pos = to;
+        }
+        note(c, at, a, &touches, &[])
+    }
+
+    #[test]
+    fn twenty_readers_through_one_handle_admit_nothing() {
+        let mut c = rc();
+        let mut t = SeqTrack::default();
+        let mut next = 0;
+        let mut new_run = || {
+            next += 1;
+            next
+        };
+        const READERS: u64 = 20;
+        const REQ: u64 = 16 << 10;
+        const CHECK: u64 = 128 << 10;
+        // Each reader reads 8 MiB of a region of its own, 16 KiB at a
+        // time; the readers take turns every 20 ms, so each of them reads
+        // a chunk over more than a minute. A check of the whole file reads
+        // it from its start, 128 KiB after each round of the readers.
+        let mut offs: Vec<u64> = (0..READERS).map(|r| (1 << 30) + r * (64 << 20)).collect();
+        let mut check = 0;
+        let mut check_runs = HashSet::new();
+        let mut now = Instant::now();
+        for _ in 0..(8 << 20) / REQ {
+            for (r, off) in offs.iter_mut().enumerate() {
+                now += Duration::from_millis(20);
+                let a = t.note(*off, REQ, now, &mut new_run);
+                let n = note_range(&mut c, now, a, *off, REQ);
+                assert!(n.jobs.is_empty(), "reader {r} at {off}");
+                *off += REQ;
+            }
+            let a = t.note(check, CHECK, now, &mut new_run);
+            check_runs.insert(a.run);
+            check += CHECK;
+            assert_eq!(a.sequential, check >= SEQ_TRIGGER, "check at {check}");
+            let n = note_range(&mut c, now, a, check - CHECK, CHECK);
+            assert!(n.jobs.is_empty(), "check at {check}");
+        }
+        assert_eq!(check_runs.len(), 1, "the check is one run");
+        assert!(c.pending.is_empty());
     }
 
     #[test]

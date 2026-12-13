@@ -1423,11 +1423,12 @@ impl Tier {
         claim: Option<&Claim<'_>>,
         pick: impl Fn(&ChunkState) -> Vec<u64>,
     ) -> Result<Filled> {
-        self.fill_chunks_into(cell, l1, claim, pick, &mut BTreeSet::new())
+        self.fill_chunks_into(cell, l1, claim, pick, &mut BTreeSet::new(), &mut |_| {})
     }
 
     /// `fill_chunks` that adds each chunk it copied (and marked in L1) to
-    /// `done`, also when it fails after some of them.
+    /// `done`, also when it fails after some of them, and calls `marked`
+    /// with each such chunk once its bit is set (holding the cell lock).
     pub(crate) fn fill_chunks_into(
         &self,
         cell: &ChunkCell,
@@ -1435,6 +1436,7 @@ impl Tier {
         claim: Option<&Claim<'_>>,
         pick: impl Fn(&ChunkState) -> Vec<u64>,
         done: &mut BTreeSet<u64>,
+        marked: &mut dyn FnMut(u64),
     ) -> Result<Filled> {
         let me = std::thread::current().id();
         done.clear();
@@ -1495,6 +1497,7 @@ impl Tier {
             }
             cell.set_holes(&st);
             done.insert(i);
+            marked(i);
         }
     }
 

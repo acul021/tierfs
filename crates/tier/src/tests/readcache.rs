@@ -252,7 +252,11 @@ fn a_sequential_reader_gets_chunks_ahead_and_a_random_one_does_not() {
         lock(&e.tier.read_cache).victim(Class::Ahead, &none),
         Some((ID, 5))
     );
-    // Another access of the chunk reuses it.
+    // A read of another access is a first access of the chunk, a second
+    // one reuses it.
+    touch(&e, &r, &big, &[5]);
+    assert_eq!(class(&e, ID, 5), Some(Class::Ahead));
+    later(&e);
     touch(&e, &r, &big, &[5]);
     assert_eq!(class(&e, ID, 5), Some(Class::Reused));
 }
@@ -584,9 +588,17 @@ fn files_pinned_with_upload_early_are_not_cached() {
     assert!(read_range(&h, 0, data.len()) == data);
 }
 
+/// The fills of the read cache that did not run for `reason`.
+fn skipped(m: &Metrics, reason: &str) -> u64 {
+    value(
+        m,
+        &format!("tierfs_read_cache_skipped_fills_total{{reason=\"{reason}\",rule=\"default\"}}"),
+    )
+}
+
 #[test]
 fn a_fill_never_waits_for_a_busy_claim() {
-    let (e, _m) = cache_env(64 * C, 0, 1 << 40);
+    let (e, m) = cache_env(64 * C, 0, 1 << 40);
     let data = evicted_file(&e, INO, ID, 3 * CU, 16);
     let h = e.tier.open_ino(INO, false).expect("open");
     let claim = e.tier.try_claim(ID).expect("claim");
@@ -594,23 +606,99 @@ fn a_fill_never_waits_for_a_busy_claim() {
     cache_chunks(&e, &h, &data, &[1]);
     assert!(!e.l1.has(ID));
     assert!(lock(&e.tier.read_cache).pending.is_empty());
+    assert_eq!(skipped(&m, "busy"), 1);
     drop(claim);
-    // Later accesses queue the chunk again.
-    cache_chunks(&e, &h, &data, &[1]);
+    // The admission stays: the next read queues the chunk again.
+    touch(&e, &h, &data, &[1]);
     assert_eq!(l1_bits(&e, ID), vec![false, true, false]);
+    assert_eq!(value(&m, "tierfs_read_cache_admitted_chunks_total"), 1);
 }
 
 #[test]
 fn a_fill_leaves_the_room_that_writes_wait_for() {
-    let (e, _m) = cache_env(64 * C, 0, 100 * C);
+    let (e, m) = cache_env(64 * C, 0, 100 * C);
     let data = evicted_file(&e, INO, ID, 3 * CU, 17);
     let h = e.tier.open_ino(INO, false).expect("open");
     e.tier.space_needed.store(100 * C, Ordering::SeqCst);
     cache_chunks(&e, &h, &data, &[1]);
     assert!(!e.l1.has(ID));
+    assert_eq!(skipped(&m, "no_room"), 1);
     e.tier.space_needed.store(0, Ordering::SeqCst);
-    cache_chunks(&e, &h, &data, &[1]);
+    touch(&e, &h, &data, &[1]);
     assert_eq!(l1_bits(&e, ID), vec![false, true, false]);
+}
+
+#[test]
+fn a_fill_dropped_from_a_full_queue_is_admitted_again() {
+    let (e, m) = cache_env(64 * C, 0, 1 << 40);
+    let data = evicted_file(&e, INO, ID, 3 * CU, 28);
+    let h = e.tier.open_ino(INO, false).expect("open");
+    let filler = || CacheJob {
+        id: BlobId(0x77),
+        chunks: vec![],
+        class: Class::Ahead,
+        run: 1,
+        rule: RuleLabel::DEFAULT,
+    };
+    {
+        let mut q = lock(&e.tier.fetch);
+        for _ in 0..crate::readcache::MAX_JOBS {
+            q.cache.push_back(filler());
+        }
+    }
+    let first = |c| {
+        let off = c * C + C / 2;
+        read_range(&h, off, 4096);
+    };
+    first(1);
+    later(&e);
+    first(1);
+    later(&e);
+    assert_eq!(skipped(&m, "queue_full"), 1);
+    assert!(lock(&e.tier.read_cache).pending.is_empty());
+    lock(&e.tier.fetch).cache.clear();
+    touch(&e, &h, &data, &[1]);
+    assert_eq!(l1_bits(&e, ID), vec![false, true, false]);
+}
+
+#[test]
+fn handles_move_to_the_l1_file_once_its_first_chunk_is_in() {
+    let (e, _m) = cache_env(64 * C, 0, 1 << 40);
+    let data = evicted_file(&e, INO, ID, 3 * CU, 29);
+    let h = e.tier.open_ino(INO, false).expect("open");
+    let gen = e.tier.fetch_gen.load(Ordering::SeqCst);
+    // A fill of chunks 0 and 1 into a new L1 file, held in its reads of
+    // L2 until chunk 0 is in L1.
+    let (mut started, mut resume) = e.l2.arm_gate(ID);
+    let tier = Arc::clone(&e.tier);
+    let fill = std::thread::spawn(move || {
+        tier.run_cache_job(CacheJob {
+            id: ID,
+            chunks: vec![0, 1],
+            class: Class::Reused,
+            run: 1,
+            rule: RuleLabel::DEFAULT,
+        });
+    });
+    started
+        .recv_timeout(Duration::from_secs(30))
+        .expect("fill reads L2");
+    while !e.meta.map(ID).l1.get(0) {
+        assert_eq!(e.tier.fetch_gen.load(Ordering::SeqCst), gen);
+        let (s, r) = e.l2.arm_gate(ID);
+        resume.send(()).unwrap();
+        s.recv_timeout(Duration::from_secs(30))
+            .expect("fill reads L2");
+        (started, resume) = (s, r);
+    }
+    // Chunk 0 is in, chunk 1 is being copied.
+    assert!(!e.meta.map(ID).l1.get(1));
+    assert!(e.tier.fetch_gen.load(Ordering::SeqCst) > gen);
+    drop(started);
+    resume.send(()).unwrap();
+    fill.join().unwrap();
+    assert_eq!(l1_bits(&e, ID), vec![true, true, false]);
+    assert!(read_range(&h, 0, data.len()) == data);
 }
 
 #[test]
@@ -707,6 +795,35 @@ fn whole_file(e: &Env, ino: Ino, id: BlobId, len: usize, seed: u8) {
     e.l2.put(id, &data);
     e.meta.add_blob(id, len as u64, true, true, false, 0);
     e.meta.add_inode(ino, id, Policy::Tiered);
+}
+
+#[test]
+fn the_first_stage_pages_to_the_end_of_the_candidates() {
+    let (e, _m) = cache_env(64 * C, 0, 1 << 40);
+    e.tier.evict_batch.store(1, Ordering::SeqCst);
+    // More blobs left to the read cache than 64 batches, all older than a
+    // whole blob.
+    let n = 70u64;
+    for i in 0..n {
+        let id = BlobId(0x1000 + u128::from(i));
+        let ino = 0x1000 + i;
+        let data = evicted_file(&e, ino, id, 4096, 30);
+        let h = e.tier.open_ino(ino, false).expect("open");
+        for _ in 0..2 {
+            assert!(read_range(&h, 0, 4096) == data);
+            e.tier.test_fetch_pass().expect("fetch pass");
+            later(&e);
+        }
+        assert!(e.tier.cache_only(id), "blob {i} cached");
+        set_access(&e, id, t(i));
+    }
+    let w = BlobId(0x60);
+    whole_file(&e, 6, w, CU, 31);
+    set_access(&e, w, t(n + 1));
+    let free = e.l1.space().unwrap().free;
+    assert_eq!(e.tier.evict_to(free + 1, free + 1, 0).unwrap(), 1);
+    assert!(!e.l1.has(w), "the whole blob went");
+    assert_eq!(e.tier.cache_bytes(), n * 4096, "the cached chunks stay");
 }
 
 #[test]

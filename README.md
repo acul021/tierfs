@@ -135,19 +135,23 @@ A read of a file whose blob is not in L1 is served from L2 by range
   copied into the file's L1 copy in the background (a sparse file if there
   was none). Reads of the same region within a second, and the reads of
   one sequential pass, count as one access. Reads of other parts of the
-  chunk do not count: tierfs notes which 64 KiB blocks of a chunk were
-  read.
+  chunk do not count: tierfs notes which 16 KiB blocks of a chunk were
+  read. If the copy cannot run at that moment (the file is busy, L1 has
+  no room, or too many copies wait), the next read of the chunk starts
+  it again.
 - A run of reads that has read 16 MiB in a row is a sequential reader. A
-  handle follows up to eight such runs at once, so readers that share
+  handle follows up to 32 runs at once, so up to 32 readers that share
   one open file each keep their own. A sequential reader keeps nothing in
   L1 by itself; instead `prefetch_chunks` chunks are read into L1 ahead
   of it, from the second chunk after its read on, into a budget of their
   own (a sixteenth of `read_cache_max`, at most 256 MiB). A chunk it has
-  read is the first to leave L1 again. A reader that reads three chunks
-  in a row from L2 before their copy into L1 is done is faster than the
-  read-ahead, which would only read the chunks twice from L2: it gets
-  none for 30 seconds. So a stream or a check of a whole file does not
-  push the chunks other readers keep reading out of the cache.
+  read is the first to leave L1 again. A chunk read ahead joins the
+  chunks that are read again only when other readers read it twice. A
+  reader that reads three chunks in a row from L2 before their copy into
+  L1 is done is faster than the read-ahead, which would only read the
+  chunks twice from L2: it gets none for 30 seconds. A sequential reader also leaves the LRU order of
+  the chunks it passes alone. So a stream or a check of a whole file does
+  not push the chunks other readers keep reading out of the cache.
 - The cache holds at most `read_cache_max`. Over its budget, and when L1
   runs low on space, cached chunks are punched out of L1 again, least
   recently read first. They are clean copies of L2: nothing is uploaded,
@@ -343,6 +347,11 @@ The read cache, with a `rule` label:
 - `tierfs_read_cache_admitted_chunks_total`: chunks a second read brought
   into the cache; `tierfs_read_cache_evicted_chunks_total`: cached chunks
   that left L1 again (over the budget or for space).
+- `tierfs_read_cache_skipped_fills_total{reason}`: copies into the cache
+  that did not run: `busy` (another job held the file), `no_room` (L1
+  would drop below `min_free`), `queue_full` (too many copies waited). A
+  steady rise of `no_room` means the read cache competes with writes for
+  L1.
 - `tierfs_prefetch_bytes_total`: bytes read ahead of sequential readers,
   and `tierfs_prefetch_hit_bytes_total` the bytes reads then took from
   them.
@@ -640,12 +649,21 @@ do it in a maintenance window:
    tierfs.service` and `findmnt --source tierfs`.
 5. Start the applications again.
 
-The release that adds the read cache changes a default: `whole_fetch`
-is `false`, so reads of evicted files no longer bring whole files back
-into L1 by the episode rules. Chunks that are read again stay in L1
-instead, in a read cache of up to 10 % of the L1 filesystem
-(`read_cache_max`). Set `whole_fetch = true` for the old behaviour, and
-`read_cache_max = 0` to turn the cache off.
+**Upgrading to 0.4.0 changes how reads use L1.** 0.4.0 adds the read
+cache (see "Fetches and eviction") and changes a default:
+
+- `whole_fetch` now defaults to `false`. Reads of evicted files no longer
+  bring whole files back into L1 by the episode rules (`episode_gap`,
+  `admit_window`, `admit_bytes`). Set `whole_fetch = true` in `[tiering]`
+  for the behaviour of 0.3.x.
+- Chunks that are read again stay in L1 instead, in a read cache of up to
+  10 % of the L1 filesystem. New keys in `[tiering]`: `read_cache_max`
+  (default `"10%"`, `0` turns the cache off), `read_cache_window`
+  (default `1h`) and `prefetch_chunks` (default `4`). The cache needs an
+  L1 filesystem that can punch holes; without it the cache turns itself
+  off.
+- New metrics: `tierfs_read_cache_*` and `tierfs_prefetch_*` (see
+  "Metrics").
 
 A version that changes the schema of the metadata database migrates it on
 its first start, and the previous binary refuses the migrated database.

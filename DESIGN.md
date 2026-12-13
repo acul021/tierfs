@@ -547,7 +547,7 @@ holes. A chunk enters the cache in one of two ways:
 
 - On its second read. A read of a chunk that is not in L1 is served from
   L2 and noted in a probation map of 65,536 chunks at most (the least
-  recently noted go first), with the 64 KiB blocks of the chunk (1/64
+  recently noted go first), with the 16 KiB blocks of the chunk (1/256
   of the chunk size) that reads took. A later read of the chunk admits
   it if it is another access: another run of reads (below), at least 1
   second after the first read (reads closer together are one access, as
@@ -556,10 +556,15 @@ holes. A chunk enters the cache in one of two ways:
   taken before. A read that covers no block whole counts the block it
   starts in. The blocks at the edges of a read do not count, since a
   read that goes on where the last one ended starts in that one's last
-  block. So readers that each read a chunk once admit nothing, however
-  slowly they read it and also when a client sends the reads of many
-  readers through one shared open file.
-- Read ahead. Each handle follows up to 8 runs of reads at once: a read
+  block. So readers that each read a chunk once, in reads of 16 KiB or
+  more, admit nothing, however slowly they read it and also when a
+  client sends the reads of up to 32 readers through one shared open
+  file in turns (each keeps its run, below). If the fill that an
+  admission queued does not run (another job holds the blob's claim, no
+  room, or a full queue, see below), the chunk goes back into the
+  probation map marked as admitted: its next read that is not sequential
+  queues it again, whichever access it is.
+- Read ahead. Each handle follows up to 32 runs of reads at once: a read
   that starts within 1 MiB of the end of a run and reads past it, or
   comes within a second of the run's last read, continues the run whose
   end is nearest; any other read starts a new one, in place of the run
@@ -570,8 +575,10 @@ holes. A chunk enters the cache in one of two ways:
   are not in L1, starting at the second chunk after the read: the fill
   of a chunk has the time the reader takes for a whole chunk. A chunk
   read ahead counts as reused, and moves to the admitted part, when
-  another access reads it; when its own run reads it, it moves to the
-  front of the LRU order, since it is used. A run that reads three
+  reads of other runs that are not sequential access it twice, counted
+  in the probation map like a chunk not in L1; when its own run reads it,
+  it moves to the front of the LRU order, since it is used. Sequential
+  reads that hit admitted chunks leave their LRU order alone. A run that reads three
   chunks in a row from L2 while their fill is still queued or running is
   as fast as the read-ahead, which would only read its chunks from L2
   twice: it gets no read-ahead for 30 seconds, then tries again. A hit
@@ -592,14 +599,17 @@ nothing is uploaded, and the invariants of [Chunks](#chunks) hold. The
 fill never evicts anything and never waits: it skips the chunks if L1
 would drop below `min_free` (the writes that wait for space count as
 used), if another job holds the blob's claim (the chunks are read from
-L2 until a later read queues them again), if a writer is registered, or
-if a pinned inode uses the blob. The pin thread brings a pinned blob
+L2 until their next read queues them again), if a writer is registered,
+or if a pinned inode uses the blob. `tierfs_read_cache_skipped_fills_total`
+counts the fills skipped for the claim, for room, and those dropped
+because more than 256 fills waited. The pin thread brings a pinned blob
 into L1 whole. A blob that only `upload_early` files pin is not cached
 either: the pin thread never evicts it whole, so its last cached chunk
 could never leave L1. Readers of the blob read L2 while the fill holds
 the blob's claim: L2 is current, so they need not wait for it as they
-wait for an eviction. A new L1 file moves the handles that read the
-blob from L2 to it.
+wait for an eviction. When a fill puts the first chunk into an L1 file
+that had none, the handles that read the blob from L2 move to that file
+at once, before the fill ends.
 
 A sixteenth of the budget, at most 256 MiB, is for chunks read ahead,
 but at least `prefetch_chunks + 1` chunks if that is at most a quarter
@@ -623,7 +633,8 @@ misses of the cache, like reads of the chunks that the second eviction
 stage left in L1. An L1 file that holds no chunk at all (a fill
 that copied nothing, a failed delete) goes into the evictor's list of
 deletes to retry. The list lives in memory, so the evictor lists L1 once
-when it starts and adds the files of blobs that have neither an `l1` nor
+after its first pass (so the listing does not hold up an eviction at
+start) and adds the files of blobs that have neither an `l1` nor
 a dirty bit and are not in L1. Before such a delete the blob's eviction
 counter moves, so open handles drop the file.
 
@@ -664,8 +675,9 @@ fetched back, rewritten and uploaded again opens the new L2 copy on its next
 read.
 
 The first stage skips a blob whose chunks in L1 are all in the read cache,
-and asks for the next candidates past the blobs it skipped, up to 64
-batches of 1,024 in one pass. Before it evicts a blob, the cached chunks
+and asks for the candidates in batches of 1,024, each batch after the
+last candidate of the one before (by last access, then id), to the end
+of the list if it must. Before it evicts a blob, the cached chunks
 that no read hit since the blob's last access leave L1 first. If evicting
 whole blobs does not reach `target_free`, the other cached chunks leave
 L1 next, those read ahead first, each part least recently used first (see
@@ -849,7 +861,9 @@ read cache counts the bytes reads took from cached chunks
 (`tierfs_read_cache_hit_bytes_total`) and from L2
 (`tierfs_read_cache_miss_bytes_total`), the chunks a second read admitted
 (`tierfs_read_cache_admitted_chunks_total`) and the cached chunks that
-left L1 again (`tierfs_read_cache_evicted_chunks_total`), and the bytes
+left L1 again (`tierfs_read_cache_evicted_chunks_total`), the fills
+that did not run (`tierfs_read_cache_skipped_fills_total`, label
+`reason`), and the bytes
 read ahead (`tierfs_prefetch_bytes_total`) and read from such chunks
 (`tierfs_prefetch_hit_bytes_total`); the gauges `tierfs_read_cache_bytes`
 and `tierfs_read_cache_budget_bytes` have no rule. The
@@ -1162,20 +1176,21 @@ The draft has these known gaps, collected from the crate docs:
   worker makes afterwards.
 - A crash between the creation of a sparse L1 file for the read cache and
   the bit of its first chunk leaves a file that the metadata does not
-  know. The evictor deletes it when it starts (it lists L1 then), unless
+  know. The evictor deletes it after its first pass (it lists L1 then), unless
   a fill of the blob uses it first; a fetch replaces it.
 - The read cache needs the bytes of a chunk to be read again to admit
   it. Two readers that each read different halves of a chunk once admit
   nothing, and a reader that re-reads a chunk only in reads that cover
-  no 64 KiB block whole and start in different blocks admits nothing
+  no 16 KiB block whole and start in different blocks admits nothing
   either.
 - Without hole punching on L1, the read cache turns itself off after the
   first failed punch; the chunks it kept leave with their blobs.
 - The read cache tells a sequential reader by 16 MiB of contiguous reads
-  of one handle (in one of up to 8 runs per handle). A reader that reads
+  of one handle (in one of up to 32 runs per handle). A reader that reads
   16 MiB or more of one region at a time and then moves elsewhere gets
-  chunks read ahead it does not need. More than 8 readers that share one
-  handle push each other's runs out and never count as sequential.
+  chunks read ahead it does not need. More than 32 readers that share one
+  handle push each other's runs out and never count as sequential; their
+  reads of less than 16 KiB can then count as second accesses.
 - Since 0.3.0 (schema version 3) the metadata keeps no digest of the
   chunks in L2, only their slot `data` bits. Reads and `tierfs fsck` find
   slots of L2 that lost their data (holes), not stale or foreign bytes in

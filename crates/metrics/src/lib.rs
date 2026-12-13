@@ -187,8 +187,13 @@
 //!   cached chunks punched out of L1 again (over the budget or for space).
 //!   `prefetch_bytes_total{rule}` counts the bytes read ahead for
 //!   sequential readers, `prefetch_hit_bytes_total{rule}` the bytes reads
-//!   then took from such chunks. The gauges `read_cache_bytes` and
-//!   `read_cache_budget_bytes` compare the cache with its budget.
+//!   then took from such chunks. `read_cache_skipped_fills_total{reason,
+//!   rule}` counts fills of the cache that did not run: `busy` (another
+//!   job held the blob), `no_room` (L1 would drop below `min_free`),
+//!   `queue_full` (more fills waited than the queue holds). A chunk that a
+//!   second read admitted and whose fill did not run is admitted by its
+//!   next read. The gauges `read_cache_bytes` and `read_cache_budget_bytes`
+//!   compare the cache with its budget.
 
 mod coverage;
 mod server;
@@ -483,6 +488,31 @@ pub enum Admission {
     DeniedSize,
 }
 
+/// Why a fill of the read cache did not run: the values of the `reason`
+/// label of `read_cache_skipped_fills_total`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CacheSkip {
+    /// Another job held the blob's claim.
+    Busy,
+    /// L1 would drop below `min_free`.
+    NoRoom,
+    /// The queue of the fetch workers was full.
+    QueueFull,
+}
+
+impl CacheSkip {
+    /// Every reason, in declaration order.
+    pub const ALL: [CacheSkip; 3] = [CacheSkip::Busy, CacheSkip::NoRoom, CacheSkip::QueueFull];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CacheSkip::Busy => "busy",
+            CacheSkip::NoRoom => "no_room",
+            CacheSkip::QueueFull => "queue_full",
+        }
+    }
+}
+
 impl Admission {
     /// Every decision, in declaration order.
     pub const ALL: [Admission; 5] = [
@@ -761,6 +791,7 @@ pub struct Metrics {
     read_cache_miss_bytes: Family<RuleLabels, Counter>,
     read_cache_admitted_chunks: Family<RuleLabels, Counter>,
     read_cache_evicted_chunks: Family<RuleLabels, Counter>,
+    read_cache_skipped_fills: Family<ReasonRuleLabels, Counter>,
     prefetch_bytes: Family<RuleLabels, Counter>,
     prefetch_hit_bytes: Family<RuleLabels, Counter>,
     read_cache_bytes: U64Gauge,
@@ -900,6 +931,7 @@ impl Metrics {
             read_cache_miss_bytes: Family::default(),
             read_cache_admitted_chunks: Family::default(),
             read_cache_evicted_chunks: Family::default(),
+            read_cache_skipped_fills: Family::default(),
             prefetch_bytes: Family::default(),
             prefetch_hit_bytes: Family::default(),
             read_cache_bytes: U64Gauge::default(),
@@ -1022,6 +1054,14 @@ impl Metrics {
                     reason: a.as_str(),
                     rule: l.rule.clone(),
                 });
+            }
+            for s in CacheSkip::ALL {
+                let _ = self
+                    .read_cache_skipped_fills
+                    .get_or_create(&ReasonRuleLabels {
+                        reason: s.as_str(),
+                        rule: l.rule.clone(),
+                    });
             }
             for origin in Origin::ALL {
                 let origin = origin.as_str();
@@ -1287,6 +1327,11 @@ impl Metrics {
             "read_cache_evicted_chunks",
             "Chunks of the read cache punched out of L1 again, by rule",
             self.read_cache_evicted_chunks.clone(),
+        );
+        r.register(
+            "read_cache_skipped_fills",
+            "Fills of the read cache that did not run, by reason (busy: another job held the blob, no_room: L1 would drop below min_free, queue_full: the queue of fills was full) and rule",
+            self.read_cache_skipped_fills.clone(),
         );
         r.register(
             "prefetch_bytes",
@@ -1633,6 +1678,16 @@ impl Metrics {
     pub fn read_cache_evicted(&self, rule: RuleLabel) {
         self.read_cache_evicted_chunks
             .get_or_create(&self.rule_labels(rule))
+            .inc();
+    }
+
+    /// A fill of the read cache of a blob with rule `rule` did not run.
+    pub fn read_cache_skipped(&self, rule: RuleLabel, reason: CacheSkip) {
+        self.read_cache_skipped_fills
+            .get_or_create(&ReasonRuleLabels {
+                reason: reason.as_str(),
+                rule: self.rule_name(rule).to_string(),
+            })
             .inc();
     }
 

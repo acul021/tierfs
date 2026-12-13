@@ -83,6 +83,13 @@ fn fresh_exposition_has_all_series() {
     ] {
         assert_series(&t, name, "0");
     }
+    for s in CacheSkip::ALL {
+        let series = format!(
+            "tierfs_read_cache_skipped_fills_total{{reason=\"{}\",rule=\"default\"}}",
+            s.as_str()
+        );
+        assert_series(&t, &series, "0");
+    }
     for a in Admission::ALL {
         let series = format!(
             "tierfs_fetch_admissions_total{{reason=\"{}\",rule=\"default\"}}",
@@ -949,6 +956,9 @@ fn read_cache_series() {
     m.read_cache_filled(rule_a, 2, 0);
     m.read_cache_filled(RuleLabel::DEFAULT, 0, 4 * MIB);
     m.read_cache_evicted(rule_a);
+    m.read_cache_skipped(rule_a, CacheSkip::Busy);
+    m.read_cache_skipped(rule_a, CacheSkip::Busy);
+    m.read_cache_skipped(RuleLabel::DEFAULT, CacheSkip::QueueFull);
     m.set_read_cache(8 * MIB, 64 * MIB);
     let t = text(&m);
     let a = m.rule_name(rule_a).to_string();
@@ -962,6 +972,21 @@ fn read_cache_series() {
         &t,
         "tierfs_prefetch_bytes_total{rule=\"default\"}",
         &(4 * MIB).to_string(),
+    );
+    assert_series(
+        &t,
+        &format!("tierfs_read_cache_skipped_fills_total{{reason=\"busy\",rule=\"{a}\"}}"),
+        "2",
+    );
+    assert_series(
+        &t,
+        &format!("tierfs_read_cache_skipped_fills_total{{reason=\"no_room\",rule=\"{a}\"}}"),
+        "0",
+    );
+    assert_series(
+        &t,
+        "tierfs_read_cache_skipped_fills_total{reason=\"queue_full\",rule=\"default\"}",
+        "1",
     );
     assert_series(&t, "tierfs_read_cache_bytes", &(8 * MIB).to_string());
     assert_series(

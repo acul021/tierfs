@@ -74,8 +74,10 @@
 //! and goes into a bounded probation map. Its second read admits it, if
 //! that read is another access (another run of reads of a handle, at
 //! least `readcache::CORRELATED` after the first read, within
-//! `read_cache.window`, and a read of bytes read before, as the 64 KiB
-//! blocks of the probation entry tell). Reads of a sequential run (16 MiB
+//! `read_cache.window`, and a read of bytes read before, as the 16 KiB
+//! blocks of the probation entry tell). A fill that did not run (a busy
+//! claim, no room, a full queue) marks the chunk in the probation map, so
+//! its next read admits it again (`ReadCache::readmit`). Reads of a sequential run (16 MiB
 //! of contiguous reads of a handle; a handle follows several runs at
 //! once) never admit a chunk: they get `read_cache.prefetch_chunks`
 //! chunks read ahead instead, from the second chunk after the read on.
@@ -97,8 +99,9 @@
 //! with `fill_chunks` (slot by slot as the bits say, so a slot with data
 //! that reads as a hole fails as everywhere), and sets their `l1` bits
 //! with the cheap commit, after the data is synced. The chunks stay
-//! clean; nothing is uploaded. A new L1 file bumps `fetch_gen`, so handles
-//! that read the blob from L2 move to it.
+//! clean; nothing is uploaded. The first chunk marked in an L1 file
+//! without chunks bumps `fetch_gen` at once, so handles that read the blob
+//! from L2 move to the file before the fill ends.
 //!
 //! Cached chunks are punched out of L1 again (`punch_cached`, like the
 //! second eviction stage: under the claim and the cell's `punch` lock, the
