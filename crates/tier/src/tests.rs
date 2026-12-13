@@ -67,6 +67,9 @@ struct Shared {
     sparse: AtomicBool,
     /// The next read-only `open` fails (once).
     fail_ro_open: AtomicBool,
+    /// Opens with `open_random`, and plain read-only opens.
+    random_opens: AtomicUsize,
+    plain_opens: AtomicUsize,
 }
 
 /// Removes `a..b` from the holes `m`, splitting the ones it cuts.
@@ -125,6 +128,8 @@ impl MemStore {
                 set_lens: AtomicUsize::new(0),
                 sparse: AtomicBool::new(false),
                 fail_ro_open: AtomicBool::new(false),
+                random_opens: AtomicUsize::new(0),
+                plain_opens: AtomicUsize::new(0),
             }),
         })
     }
@@ -327,6 +332,9 @@ impl BlobStore for MemStore {
         if !writable && self.s.fail_ro_open.swap(false, Ordering::SeqCst) {
             return Err(Error::Other("injected open failure".into()));
         }
+        if !writable {
+            self.s.plain_opens.fetch_add(1, Ordering::SeqCst);
+        }
         let data = lock(&self.s.committed)
             .get(&id)
             .cloned()
@@ -337,6 +345,12 @@ impl BlobStore for MemStore {
             s: Arc::clone(&self.s),
             writable,
         }))
+    }
+    fn open_random(&self, id: BlobId) -> Result<Box<dyn BlobFile>> {
+        let f = self.open(id, false)?;
+        self.s.plain_opens.fetch_sub(1, Ordering::SeqCst);
+        self.s.random_opens.fetch_add(1, Ordering::SeqCst);
+        Ok(f)
     }
     fn create(&self, id: BlobId) -> Result<Box<dyn BlobFile>> {
         let data: Data = Arc::new(Mutex::new(Vec::new()));

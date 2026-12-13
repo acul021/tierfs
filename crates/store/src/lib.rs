@@ -27,6 +27,15 @@
 //! device id. When the root is a subdirectory of the mount, it usually does
 //! not exist after an unmount, and the check fails with `Error::NotFound`.
 //!
+//! # Readahead
+//!
+//! [`LocalDirStore::with_random_reads`] makes `open_random` advise
+//! `POSIX_FADV_RANDOM` on the file: the kernel then reads only the bytes a
+//! read asks for. The tier engine opens L2 blobs that way for handles that
+//! read them directly, since a network filesystem client may read several
+//! MiB ahead of each scattered read. `open` gives no advice, so a copy
+//! that reads a blob in order keeps the client's readahead.
+//!
 //! # CIFS caveats
 //!
 //! SMB servers may refuse to replace, rename or unlink a file that some
@@ -55,7 +64,7 @@ pub struct LocalDirStore {
     root: PathBuf,
     /// Device id of the root when the store was opened.
     root_dev: u64,
-    /// Read-only opens advise the kernel against readahead (see the crate
+    /// `open_random` advises the kernel against readahead (see the crate
     /// docs, "Readahead").
     random_reads: bool,
 }
@@ -77,9 +86,10 @@ impl LocalDirStore {
         })
     }
 
-    /// With `on`, blobs opened for reading only get
+    /// With `on`, blobs opened with `open_random` get
     /// `posix_fadvise(POSIX_FADV_RANDOM)`, which turns off the kernel's
-    /// readahead for them (see the crate docs, "Readahead").
+    /// readahead for them. `open` advises nothing, so copies that read a
+    /// blob in order keep the readahead of a network filesystem client.
     pub fn with_random_reads(mut self, on: bool) -> Self {
         self.random_reads = on;
         self
@@ -236,7 +246,12 @@ impl BlobStore for LocalDirStore {
             .write(writable)
             .open(self.blob_path(id))
             .map_err(io_err)?;
-        if self.random_reads && !writable {
+        Ok(Box::new(LocalBlobFile { file }))
+    }
+
+    fn open_random(&self, id: BlobId) -> Result<Box<dyn BlobFile>> {
+        let file = File::open(self.blob_path(id)).map_err(io_err)?;
+        if self.random_reads {
             advise_random(&file);
         }
         Ok(Box::new(LocalBlobFile { file }))
@@ -732,10 +747,11 @@ mod tests {
         let (_d, s) = store();
         let s = s.with_random_reads(true);
         put(&s, id(7), b"random access");
-        let f = s.open(id(7), false).unwrap();
+        let f = s.open_random(id(7)).unwrap();
         let mut buf = [0u8; 6];
         assert_eq!(f.read_at(&mut buf, 7).unwrap(), 6);
         assert_eq!(&buf, b"access");
+        assert!(matches!(s.open_random(id(8)), Err(Error::NotFound)));
         // Opened for writing, nothing is advised and writes work.
         let w = s.open(id(7), true).unwrap();
         w.write_at(b"R", 0).unwrap();

@@ -257,8 +257,10 @@ fn mount_state(before: Result<Probe>, after: Result<Probe>) -> (bool, Option<Str
 
 /// Opens the store of one layer, removes its leftover temporary blobs, and
 /// wraps it in `EncryptedStore` if configured.
-/// The store of a layer. `random_reads` turns off the kernel's readahead
-/// for blobs opened for reading (L2: the engine sizes its reads itself).
+///
+/// With `random_reads` (L2), blobs that handles read directly are opened
+/// without the kernel's readahead (`BlobStore::open_random`); copies keep
+/// it.
 fn layer_store(
     name: &str,
     path: &Path,

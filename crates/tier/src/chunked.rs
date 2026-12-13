@@ -416,7 +416,7 @@ impl MixedFile {
             .upgrade()
             .ok_or_else(|| Error::Other("tier engine dropped".into()))?;
         let l2 = tier.l2.as_ref().ok_or(Error::NotFound)?;
-        let f: Arc<dyn BlobFile> = Arc::from(l2.open(self.cell.id, false)?);
+        let f: Arc<dyn BlobFile> = Arc::from(l2.open_random(self.cell.id)?);
         *g = Some(Arc::clone(&f));
         Ok(f)
     }
@@ -1129,11 +1129,12 @@ impl Tier {
     }
 
     /// The L2 file of blob `id` for a handle that reads it directly
-    /// (`L2File`).
+    /// (`L2File`), opened for scattered reads (`BlobStore::open_random`):
+    /// the handle's reads are what L2 sees.
     pub(crate) fn open_l2_for_handle(&self, id: BlobId) -> Result<Arc<dyn BlobFile>> {
         let l2 = self.l2.as_ref().ok_or(Error::NotFound)?;
         let cell = self.chunk_cell(id)?;
-        let file: Arc<dyn BlobFile> = Arc::from(l2.open(id, false)?);
+        let file: Arc<dyn BlobFile> = Arc::from(l2.open_random(id)?);
         Ok(Arc::new(L2File {
             tier: self.this.clone(),
             cell,

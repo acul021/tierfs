@@ -192,6 +192,10 @@ const SALT_LEN: usize = 16;
 const HDR_SLOT_OFF: u64 = 32;
 const HDR_SLOT_LEN: usize = NONCE_LEN + 16 + TAG_LEN;
 const CHUNK: usize = CHUNK_SIZE as usize;
+/// Most chunks one read of the inner file covers: a read of plaintext
+/// reads the ciphertext of up to this many chunks with one call (4 MiB),
+/// so a store on a network filesystem gets one request, not one per chunk.
+const READ_BATCH: u64 = 64;
 
 /// A 256-bit XChaCha20-Poly1305 key.
 pub type KeyBytes = [u8; 32];
@@ -632,12 +636,18 @@ impl<S: BlobStore> EncryptedStore<S> {
     }
 }
 
-impl<S: BlobStore> BlobStore for EncryptedStore<S> {
-    fn open(&self, id: BlobId, writable: bool) -> Result<Box<dyn BlobFile>> {
+impl<S: BlobStore> EncryptedStore<S> {
+    /// Opens committed blob `id` with the inner file that `open_inner`
+    /// opens.
+    fn open_with(
+        &self,
+        id: BlobId,
+        open_inner: impl Fn() -> Result<Box<dyn BlobFile>>,
+    ) -> Result<Box<dyn BlobFile>> {
         let key = (id, false);
         for attempt in 0..OPEN_TRIES {
             let start = self.wait_idle(self.lock()?, &[key])?.counter;
-            let inner = self.inner.open(id, writable)?;
+            let inner = open_inner()?;
             // Only the salt is taken from this read. The length is loaded
             // later under the shared write lock, so a writer that is busy on
             // another handle right now cannot leave a stale cache behind.
@@ -679,6 +689,19 @@ impl<S: BlobStore> BlobStore for EncryptedStore<S> {
         Err(Error::Other(format!(
             "blob {id}: open kept racing with replacements of the blob"
         )))
+    }
+}
+
+impl<S: BlobStore> BlobStore for EncryptedStore<S> {
+    fn open(&self, id: BlobId, writable: bool) -> Result<Box<dyn BlobFile>> {
+        self.open_with(id, || self.inner.open(id, writable))
+    }
+
+    /// The inner file comes from `inner.open_random`: the plaintext reads
+    /// of the caller, each one read of the inner file, are what the inner
+    /// store sees.
+    fn open_random(&self, id: BlobId) -> Result<Box<dyn BlobFile>> {
+        self.open_with(id, || self.inner.open_random(id))
     }
 
     fn create(&self, id: BlobId) -> Result<Box<dyn BlobFile>> {
@@ -925,27 +948,43 @@ impl EncryptedFile {
     /// plaintext). Only valid for chunks inside `st.hdr.len`.
     fn read_chunk(&self, i: u64, st: &State, out: &mut [u8]) -> Result<Stored> {
         out.fill(0);
+        let stored = self.stored_frame(i, st)?;
+        let mut frame = vec![0u8; stored];
+        if read_full(&*self.inner, &mut frame, slot_off(i)?)? < stored {
+            return Err(self.corrupt(&format!("chunk {i} is truncated")));
+        }
+        if let Some(plain) = self.open_frame(i, st, &mut frame)? {
+            out[..plain.len()].copy_from_slice(plain);
+            return Ok(Stored::Data);
+        }
+        Ok(Stored::Hole)
+    }
+
+    /// The bytes stored for chunk `i` (a whole slot, or less for the chunk
+    /// that is physically last). Fails if the inner file ends before it.
+    fn stored_frame(&self, i: u64, st: &State) -> Result<usize> {
         let off = slot_off(i)?;
         if off >= st.inner_len {
             return Err(self.corrupt(&format!("chunk {i} is missing")));
         }
-        let stored = (st.inner_len - off).min(SLOT_SIZE) as usize;
-        let mut frame = vec![0u8; stored];
-        if read_full(&*self.inner, &mut frame, off)? < stored {
-            return Err(self.corrupt(&format!("chunk {i} is truncated")));
-        }
+        Ok((st.inner_len - off).min(SLOT_SIZE) as usize)
+    }
+
+    /// Decrypts the stored `frame` of chunk `i` in place. `None` for a
+    /// hole (all zeros), else the plaintext, which covers at least the
+    /// bytes of the chunk inside the blob length.
+    fn open_frame<'a>(&self, i: u64, st: &State, frame: &'a mut [u8]) -> Result<Option<&'a [u8]>> {
         if frame.iter().all(|&b| b == 0) {
-            return Ok(Stored::Hole);
+            return Ok(None);
         }
         let plain = self
             .codec
-            .open(&chunk_aad(&st.hdr.salt, self.id, i), &mut frame)
+            .open(&chunk_aad(&st.hdr.salt, self.id, i), frame)
             .ok_or_else(|| self.corrupt(&format!("chunk {i} failed authentication")))?;
         if (plain.len() as u64) < bytes_in_chunk(i, st.hdr.len) {
             return Err(self.corrupt(&format!("chunk {i} is shorter than the blob length")));
         }
-        out[..plain.len()].copy_from_slice(plain);
-        Ok(Stored::Data)
+        Ok(Some(plain))
     }
 
     /// Encrypts and writes chunk `i`, and records the new inner length.
@@ -997,16 +1036,37 @@ impl BlobFile for EncryptedFile {
                 return Ok(0);
             }
             let want = (buf.len() as u64).min(len - offset) as usize;
-            let mut chunk = vec![0u8; CHUNK];
+            let last = (offset + want as u64 - 1) / CHUNK_SIZE;
+            // The ciphertext of up to `READ_BATCH` chunks in one read, then
+            // chunk by chunk out of it.
+            let mut frames = Vec::new();
             let mut done = 0;
-            while done < want {
-                let pos = offset + done as u64;
-                let i = pos / CHUNK_SIZE;
-                let within = (pos % CHUNK_SIZE) as usize;
-                let n = (want - done).min(CHUNK - within);
-                self.read_chunk(i, st, &mut chunk)?;
-                buf[done..done + n].copy_from_slice(&chunk[within..within + n]);
-                done += n;
+            let mut first = offset / CHUNK_SIZE;
+            while first <= last {
+                let count = (last - first + 1).min(READ_BATCH);
+                let start = slot_off(first)?;
+                let end = start
+                    + (count - 1) * SLOT_SIZE
+                    + self.stored_frame(first + count - 1, st)? as u64;
+                frames.resize((end - start) as usize, 0);
+                let got = read_full(&*self.inner, &mut frames, start)?;
+                for i in first..first + count {
+                    let at = ((i - first) * SLOT_SIZE) as usize;
+                    let stored = self.stored_frame(i, st)?;
+                    if got < at + stored {
+                        return Err(self.corrupt(&format!("chunk {i} is truncated")));
+                    }
+                    let pos = offset + done as u64;
+                    let within = (pos % CHUNK_SIZE) as usize;
+                    let n = (want - done).min(CHUNK - within);
+                    let out = &mut buf[done..done + n];
+                    match self.open_frame(i, st, &mut frames[at..at + stored])? {
+                        Some(plain) => out.copy_from_slice(&plain[within..within + n]),
+                        None => out.fill(0),
+                    }
+                    done += n;
+                }
+                first += count;
             }
             Ok(want)
         })

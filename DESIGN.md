@@ -29,13 +29,19 @@ fails instead of filling the local disk. While running, the store checks the
 device id of its root before it creates or commits a blob, so an unmount
 during operation gives I/O errors instead of local writes.
 
-The L2 store opens blobs for reading with `posix_fadvise(RANDOM)`: the
-kernel reads what a read asks for and no more. tierfs sizes its reads from
-L2 itself: the range of a read-through (whole 64 KiB slots with
-encryption), 1 MiB pieces of a copy into L1, and the chunks read ahead for
-a sequential reader (see [Read cache](#read-cache)). The readahead of a
-network filesystem client is often several MiB, and with scattered reads
-it moved a multiple of the bytes tierfs asked for.
+An open handle that reads a blob from L2 opens it with
+`posix_fadvise(RANDOM)` (`BlobStore::open_random`): the kernel reads what
+a read asks for and no more. The readahead of a network filesystem
+client is often several MiB, and with scattered reads it moved a
+multiple of the bytes tierfs asked for. Such a handle reads the range
+of each read (with encryption, the whole 64 KiB chunks around it), and
+the read cache reads the chunks ahead of a sequential reader itself
+(see [Read cache](#read-cache)). Copies that read a blob in order
+(fetches and fills of L1) open it without the advice and
+keep the client's readahead. They read in pieces of 1 MiB. With
+encryption, a read of a range reads the ciphertext of up to 64 chunks
+(4 MiB) with one read of the L2 file and then decrypts chunk by chunk,
+so a 1 MiB piece is one request to the server, not 16.
 
 ## Policies and prefix rules
 

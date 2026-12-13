@@ -239,6 +239,13 @@ pub trait BlobFile: Send + Sync {
 pub trait BlobStore: Send + Sync {
     /// Opens a committed blob. Error::NotFound if absent.
     fn open(&self, id: BlobId, writable: bool) -> Result<Box<dyn BlobFile>>;
+    /// Opens a committed blob for reading at scattered offsets, in reads
+    /// that the caller sizes itself: a store may turn off the kernel's
+    /// readahead for it. Copies that read a blob in order use `open`. The
+    /// default is `open(id, false)`.
+    fn open_random(&self, id: BlobId) -> Result<Box<dyn BlobFile>> {
+        self.open(id, false)
+    }
     /// Creates an empty temporary blob for `id`, replacing an earlier
     /// uncommitted one.
     fn create(&self, id: BlobId) -> Result<Box<dyn BlobFile>>;

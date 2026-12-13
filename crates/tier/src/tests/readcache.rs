@@ -618,3 +618,25 @@ fn the_evictor_deletes_l1_files_without_chunks_at_start() {
     let h = e.tier.open_ino(INO, false).expect("open");
     assert!(read_range(&h, 0, data.len()) == data);
 }
+
+#[test]
+fn only_reads_of_handles_open_l2_for_scattered_reads() {
+    let (e, _m) = cache_env(64 * C, 0, 1 << 40);
+    let data = evicted_file(&e, INO, ID, 3 * CU, 21);
+    let h = e.tier.open_ino(INO, false).expect("open");
+    touch(&e, &h, &data, &[1]);
+    assert!(e.l2.s.random_opens.load(Ordering::SeqCst) >= 1);
+    let random = e.l2.s.random_opens.load(Ordering::SeqCst);
+    let plain = e.l2.s.plain_opens.load(Ordering::SeqCst);
+    // The fill copies with a plain open: the store keeps its readahead.
+    later(&e);
+    touch(&e, &h, &data, &[1]);
+    assert_eq!(l1_bits(&e, ID), vec![false, true, false]);
+    assert!(e.l2.s.plain_opens.load(Ordering::SeqCst) > plain);
+    assert_eq!(e.l2.s.random_opens.load(Ordering::SeqCst), random);
+    // So does a whole fetch.
+    let plain = e.l2.s.plain_opens.load(Ordering::SeqCst);
+    e.tier.ensure_l1(ID).unwrap();
+    assert!(e.l2.s.plain_opens.load(Ordering::SeqCst) > plain);
+    assert_eq!(e.l2.s.random_opens.load(Ordering::SeqCst), random);
+}

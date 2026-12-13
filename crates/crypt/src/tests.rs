@@ -22,6 +22,8 @@ struct MemStore {
     fail_after_swap: Arc<std::sync::atomic::AtomicBool>,
     /// When set, the next delete fails and leaves the blob in place.
     fail_delete: Arc<std::sync::atomic::AtomicBool>,
+    /// Reads of committed files opened with `open_random`.
+    random_reads: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 fn run_hook(slot: &Mutex<Option<Hook>>) {
@@ -62,10 +64,15 @@ struct MemState {
 struct MemFile {
     data: Arc<Mutex<Vec<u8>>>,
     writable: bool,
+    /// Counts the reads (a file opened with `open_random`).
+    reads: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl BlobFile for MemFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
+        if let Some(r) = &self.reads {
+            r.fetch_add(1, Ordering::SeqCst);
+        }
         let data = self.data.lock().unwrap();
         let off = offset as usize;
         if off >= data.len() {
@@ -146,7 +153,26 @@ impl BlobStore for MemStore {
         if let Some(hook) = hook {
             hook();
         }
-        Ok(Box::new(MemFile { data, writable }))
+        Ok(Box::new(MemFile {
+            data,
+            writable,
+            reads: None,
+        }))
+    }
+    fn open_random(&self, id: BlobId) -> Result<Box<dyn BlobFile>> {
+        let data = self
+            .state
+            .lock()
+            .unwrap()
+            .committed
+            .get(&id)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        Ok(Box::new(MemFile {
+            data,
+            writable: false,
+            reads: Some(Arc::clone(&self.random_reads)),
+        }))
     }
     fn create(&self, id: BlobId) -> Result<Box<dyn BlobFile>> {
         let data = Arc::new(Mutex::new(Vec::new()));
@@ -155,6 +181,7 @@ impl BlobStore for MemStore {
         Ok(Box::new(MemFile {
             data,
             writable: true,
+            reads: None,
         }))
     }
     fn commit(&self, id: BlobId) -> Result<()> {
@@ -1408,4 +1435,44 @@ fn piecewise_upload_out_of_order_while_growing() {
         }
         old_len = len;
     }
+}
+
+/// A read of many chunks reads their ciphertext with one read of the inner
+/// file per `READ_BATCH` chunks, not one per chunk, and decrypts each.
+#[test]
+fn a_read_of_many_chunks_is_one_read_of_the_inner_file() {
+    let (mem, enc) = setup();
+    let id = BlobId(91);
+    let mut data: Vec<u8> = (0..(70 * C + 1000)).map(|i| (i % 251) as u8 | 1).collect();
+    // A hole in the middle reads as zeros.
+    data[3 * C..4 * C].fill(0);
+    let f = enc.create(id).unwrap();
+    f.write_at(&data[..3 * C], 0).unwrap();
+    f.write_at(&data[4 * C..], 4 * C as u64).unwrap();
+    f.sync().unwrap();
+    drop(f);
+    enc.commit(id).unwrap();
+    let r = enc.open_random(id).unwrap();
+    // The first read loads the header.
+    r.read_at(&mut [0u8; 1], 0).unwrap();
+    let n0 = mem.random_reads.load(Ordering::SeqCst);
+    // 1 MiB from the middle of chunk 2: 17 chunks, one read.
+    let off = 2 * C + 100;
+    let mut buf = vec![0u8; 1 << 20];
+    assert_eq!(r.read_at(&mut buf, off as u64).unwrap(), buf.len());
+    assert!(buf == data[off..off + buf.len()]);
+    assert_eq!(mem.random_reads.load(Ordering::SeqCst) - n0, 1);
+    // The whole blob: 71 chunks, two reads, and a short last chunk.
+    let n0 = mem.random_reads.load(Ordering::SeqCst);
+    let mut all = vec![0u8; data.len() + 10];
+    assert_eq!(r.read_at(&mut all, 0).unwrap(), data.len());
+    assert!(all[..data.len()] == data[..]);
+    assert_eq!(mem.random_reads.load(Ordering::SeqCst) - n0, 2);
+    // A tampered chunk inside the range fails the read.
+    let mut raw = mem.raw(id);
+    let at = (HEADER_SIZE + 5 * SLOT_SIZE + 40) as usize;
+    raw[at] ^= 1;
+    mem.set_raw(id, raw);
+    let r = enc.open(id, false).unwrap();
+    assert!(r.read_at(&mut buf, 0).is_err());
 }
