@@ -27,7 +27,11 @@
 #      chunks of the early file are punched out of L1, and it still reads
 #      back intact. A truncate of the evicted file to its current size
 #      fetches nothing. Remount with room and check that a long read
-#      fetches the tiered file back
+#      fetches the tiered file back (both with whole_fetch = true)
+#   5c. read cache (whole_fetch off, the default): scattered reads of an
+#      evicted file keep its chunks in L1 after the second access, so a
+#      third pass reads nothing from L2; a sequential pass over a larger
+#      file gets chunks read ahead and does not push them out
 #   6. SIGTERM while a file is open: the mount is detached lazily and the
 #      daemon exits once the file is closed
 #   7. fsck after the final unmount
@@ -97,7 +101,10 @@ mkdir -p "$MNT" "$L1" "$L2"
 head -c 32 /dev/urandom >"$WORK/l2.key"
 chmod 600 "$WORK/l2.key"
 
-# $1: min_free, $2: target_free, $3: admit_bytes (default 64M)
+# $1: min_free, $2: target_free, $3: admit_bytes (default 64M). Lines in
+# $TOP_EXTRA go to the top level, lines in $TIERING_EXTRA to [tiering].
+TOP_EXTRA=""
+TIERING_EXTRA=""
 write_config() {
     MIN_FREE=$1
     TARGET_FREE=$2
@@ -107,6 +114,7 @@ mountpoint = "$MNT"
 db = "$WORK/meta.sqlite"
 default_policy = "tiered"
 metrics_listen = "127.0.0.1:$PORT"
+$TOP_EXTRA
 
 [l1]
 path = "$L1"
@@ -125,6 +133,7 @@ fetch_workers = 1
 evict_interval = "1s"
 admit_bytes = "$ADMIT_BYTES"
 chunk_quiet = "1s"
+$TIERING_EXTRA
 
 [[rule]]
 path = "/staging"
@@ -362,6 +371,7 @@ rm "$MNT/inbox/t" "$MNT/archive/t" "$WORK/t.ref"
 stop
 
 say "5. force eviction, read back from L2"
+TIERING_EXTRA='whole_fetch = true'
 write_config 1000T 1000T 1M
 start
 wait_for '[ ! -f "$L1BLOB" ]'
@@ -419,6 +429,73 @@ admitted=$(metric tierfs_fetch_admissions_total 'reason="bytes",rule="archive"')
 [ "${admitted:-0}" -ge 1 ] || fail "expected a fetch admitted by bytes, got ${admitted:-none}"
 cmp -s "$L1BLOB" "$WORK/a.ref" || fail "fetched L1 copy differs"
 echo "fetched $SIZE_A bytes back into L1, labelled rule=\"archive\""
+# A larger file for the sequential pass of 5c.
+head -c $((48 << 20)) /dev/urandom >"$WORK/s.ref"
+SUM_S=$(sha256sum <"$WORK/s.ref" | cut -d' ' -f1)
+cp "$WORK/s.ref" "$MNT/staging/s"
+blobs_before=$(metric tierfs_upload_blobs_total 'rule="archive"')
+mv "$MNT/staging/s" "$MNT/archive/s"
+wait_for '[ "$(metric tierfs_upload_blobs_total "rule=\"archive\"")" -gt "${blobs_before:-0}" ] 2>/dev/null' 120
+stop
+
+say "5c. read cache: scattered reads hit L1 after the second access"
+TIERING_EXTRA=""
+write_config 1000T 1000T
+start
+wait_for '[ ! -f "$L1BLOB" ]'
+wait_for '[ "$(find "$L1/blobs" -type f -size $((48 << 10))k | wc -l)" -eq 0 ]'
+stop
+# The defaults (no whole fetches, read cache on), with a small budget: 48
+# MiB for chunks read a second time, 16 MiB for chunks read ahead. Without
+# keep_cache every open drops the kernel's page cache of the file, so each
+# pass reaches tierfs.
+TOP_EXTRA='keep_cache = false'
+TIERING_EXTRA=$'read_cache_max = "64M"\nprefetch_chunks = 1'
+write_config 0 0
+start
+hits() { metric tierfs_read_cache_hit_bytes_total 'rule="archive"'; }
+misses() { metric tierfs_read_cache_miss_bytes_total 'rule="archive"'; }
+admitted() { metric tierfs_read_cache_admitted_chunks_total 'rule="archive"'; }
+# 64 KiB from the middle of each 4 MiB chunk of a, each read a new open.
+scattered() {
+    local blk
+    for blk in 24 88; do
+        dd if="$MNT/archive/a" bs=64K skip="$blk" count=1 status=none |
+            cmp -s - <(dd if="$WORK/a.ref" bs=64K skip="$blk" count=1 status=none) ||
+            fail "scattered read at block $blk differs"
+    done
+}
+scattered
+[ ! -f "$L1BLOB" ] || fail "a first read kept the file in L1"
+[ "$(admitted)" -eq 0 ] || fail "a first read admitted chunks"
+# Reads within a second of the first ones count as the same access.
+sleep 1.5
+scattered
+wait_for '[ "$(admitted)" -ge 2 ] 2>/dev/null'
+[ -f "$L1BLOB" ] || fail "no L1 file for the cached chunks"
+alloc=$(( $(stat -c '%b * %B' "$L1BLOB") ))
+[ "$alloc" -le $((9 << 20)) ] || fail "L1 file of a holds $alloc bytes"
+echo "two chunks admitted after the second pass, L1 file holds $alloc bytes"
+hits0=$(hits)
+miss0=$(misses)
+scattered
+[ "$(hits)" -gt "$hits0" ] || fail "third pass: no read cache hits"
+[ "$(misses)" -eq "$miss0" ] || fail "third pass read $(( $(misses) - miss0 )) bytes from L2"
+echo "third pass: $(( $(hits) - hits0 )) bytes from the read cache, none from L2"
+# One sequential pass over 48 MiB: it admits nothing and gets chunks read
+# ahead, which stay in their own budget.
+GOT=$(sha256sum <"$MNT/archive/s" | cut -d' ' -f1)
+[ "$GOT" = "$SUM_S" ] || fail "sequential pass: got $GOT, want $SUM_S"
+wait_for '[ "$(metric tierfs_prefetch_bytes_total "rule=\"archive\"")" -gt 0 ] 2>/dev/null'
+[ "$(admitted)" -eq 2 ] || fail "the sequential pass admitted chunks: $(admitted)"
+echo "sequential pass: $(metric tierfs_prefetch_bytes_total 'rule="archive"') bytes read ahead, $(metric tierfs_prefetch_hit_bytes_total 'rule="archive"') of them read"
+hits0=$(hits)
+miss0=$(misses)
+scattered
+[ "$(hits)" -gt "$hits0" ] || fail "after the sequential pass: no read cache hits"
+[ "$(misses)" -eq "$miss0" ] || fail "the sequential pass pushed the hot chunks out of L1"
+echo "the hot chunks are still in L1 after the sequential pass"
+cmp -s "$MNT/archive/a" "$WORK/a.ref" || fail "a differs"
 
 say "6. SIGTERM with a file still open detaches lazily"
 exec 3<"$MNT/staging/r"

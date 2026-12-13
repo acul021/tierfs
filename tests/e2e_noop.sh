@@ -120,7 +120,9 @@ upload_delay = "$2"
 upload_workers = 1
 fetch_workers = 1
 evict_interval = "1s"
-# Reads of evicted files are served from L2 and never admitted.
+# Reads of evicted files are served from L2 and never admitted. No whole
+# fetches on reads and the read cache on (the defaults): one read of a
+# chunk keeps nothing in L1.
 episode_gap = "1s"
 admit_window = "1s"
 admit_bytes = "1000T"
