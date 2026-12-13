@@ -958,15 +958,14 @@ impl Tier {
                 // `start_fetch`): never touch the file under it.
                 return Ok(0);
             }
-            if self.l1.exists(id)? {
-                // An L1 file without any chunk: an eviction whose delete
-                // failed, a fill that brought nothing, or a commit of bits
-                // that a crash lost. Handles may still have it open (and a
-                // writable state hands it to its next writer), so it is
-                // reused in place, never replaced: none of its bytes counts.
-                let f = self.l1.open(id, true)?;
-                f.set_len(size)?;
-            } else {
+            // An existing L1 file without any chunk (an eviction whose
+            // delete failed, a fill that brought nothing, or a commit of
+            // bits that a crash lost) is reused in place, never replaced:
+            // handles may still have it open, and a writable state hands it
+            // to its next writer. None of its bytes counts. Its length
+            // stays: a writer that registered since may have changed it,
+            // and the copies write whole chunks.
+            if !self.l1.exists(id)? {
                 self.create_sparse_l1(id, size)?;
                 created = true;
             }
