@@ -4,8 +4,9 @@
 //! points and evictions.
 
 use super::*;
-use crate::readcache::{Class, CORRELATED};
+use crate::readcache::{CacheJob, Class, CORRELATED};
 use tierfs_metrics::Metrics;
+use tierfs_metrics::RuleLabel;
 
 const C: u64 = tierfs_core::CHUNK_SIZE;
 const CU: usize = C as usize;
@@ -460,4 +461,160 @@ fn a_reader_that_overtakes_its_read_ahead_gets_no_more() {
     }
     assert_eq!(e.tier.test_fetch_pass().unwrap(), 0, "no more read-ahead");
     assert_eq!(e.meta.map(ID).l1.count_ones(), 2);
+}
+
+#[test]
+fn the_second_stage_keeps_the_last_chunk_of_a_sparse_file() {
+    let (e, _m) = cache_env(64 * C, 0, 1 << 40);
+    let data = evicted_file(&e, INO, ID, 3 * CU, 13);
+    e.meta.set_early(INO, true);
+    let h = e.tier.open_ino(INO, false).expect("open");
+    cache_chunks(&e, &h, &data, &[1]);
+    assert_eq!(l1_bits(&e, ID), vec![false, true, false]);
+    // Chunk 1 is uploaded and not the last chunk of the blob, but the only
+    // one in L1: punched, it would leave a committed file without chunks.
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).expect("punch"), 0);
+    assert_eq!(l1_bits(&e, ID), vec![false, true, false]);
+    // Another chunk joins the same file; the handle reads both.
+    cache_chunks(&e, &h, &data, &[0]);
+    assert_eq!(l1_bits(&e, ID), vec![true, true, false]);
+    assert!(read_range(&h, 0, data.len()) == data);
+    // With two chunks in L1 one of them may go.
+    assert_eq!(e.tier.punch_pass(u64::MAX, 0).expect("punch"), 1);
+    assert_eq!(e.meta.map(ID).l1.count_ones(), 1);
+    assert!(read_range(&h, 0, data.len()) == data);
+}
+
+#[test]
+fn a_fill_reuses_an_l1_file_without_chunks() {
+    let (e, _m) = cache_env(64 * C, 0, 1 << 40);
+    let mut data = evicted_file(&e, INO, ID, 3 * CU, 14);
+    let h = e.tier.open_ino(INO, false).expect("open");
+    cache_chunks(&e, &h, &data, &[1]);
+    // A writer writes into the cached chunk; its state keeps the L1 file
+    // open for writing after the writer is gone (the reader holds it).
+    let w = e.tier.open_ino(INO, true).expect("open writer");
+    w.write_at(b"first", C + 7).expect("write");
+    data[CU + 7..CU + 12].copy_from_slice(b"first");
+    drop(w);
+    e.tier.test_upload_pass().unwrap();
+    e.tier.sync_pending(tierfs_metrics::SyncReason::Fsync, true);
+    assert!(e.l2.get(ID).unwrap() == data);
+    // The file loses its only chunk bit (a commit that a crash lost, or a
+    // punch): a committed L1 file without any chunk.
+    e.tier.change_cell(ID, |m| m.l1.set(1, false)).unwrap();
+    assert!(e.l1.has(ID));
+    // A fill of another chunk keeps that file instead of putting a new
+    // one in its place: the open state still reads and writes it.
+    cache_chunks(&e, &h, &data, &[0]);
+    assert_eq!(l1_bits(&e, ID), vec![true, false, false]);
+    assert!(read_range(&h, 0, data.len()) == data);
+    let w = e.tier.open_ino(INO, true).expect("open writer");
+    w.write_at(b"second", 11).expect("write");
+    data[11..17].copy_from_slice(b"second");
+    drop(w);
+    e.tier.test_upload_pass().unwrap();
+    e.tier.sync_pending(tierfs_metrics::SyncReason::Fsync, true);
+    assert!(e.l2.get(ID).unwrap() == data, "the write reached L2");
+    let fresh = e.tier.open_ino(INO, false).expect("open");
+    assert!(read_range(&fresh, 0, data.len()) == data);
+    assert!(read_range(&h, 0, data.len()) == data);
+}
+
+#[test]
+fn files_pinned_with_upload_early_are_not_cached() {
+    let (e, _m) = cache_env(64 * C, 0, 1 << 40);
+    let data = evicted_file(&e, INO, ID, 3 * CU, 15);
+    e.meta.set_early(INO, true);
+    e.meta.set_policy(INO, Policy::Pinned);
+    let h = e.tier.open_ino(INO, false).expect("open");
+    cache_chunks(&e, &h, &data, &[1]);
+    assert!(!e.l1.has(ID));
+    assert_eq!(e.tier.cache_bytes(), 0);
+    assert!(read_range(&h, 0, data.len()) == data);
+}
+
+#[test]
+fn a_fill_never_waits_for_a_busy_claim() {
+    let (e, _m) = cache_env(64 * C, 0, 1 << 40);
+    let data = evicted_file(&e, INO, ID, 3 * CU, 16);
+    let h = e.tier.open_ino(INO, false).expect("open");
+    let claim = e.tier.try_claim(ID).expect("claim");
+    // The fill finds the claim taken and drops its job at once.
+    cache_chunks(&e, &h, &data, &[1]);
+    assert!(!e.l1.has(ID));
+    assert!(lock(&e.tier.read_cache).pending.is_empty());
+    drop(claim);
+    // Later accesses queue the chunk again.
+    cache_chunks(&e, &h, &data, &[1]);
+    assert_eq!(l1_bits(&e, ID), vec![false, true, false]);
+}
+
+#[test]
+fn a_fill_leaves_the_room_that_writes_wait_for() {
+    let (e, _m) = cache_env(64 * C, 0, 100 * C);
+    let data = evicted_file(&e, INO, ID, 3 * CU, 17);
+    let h = e.tier.open_ino(INO, false).expect("open");
+    e.tier.space_needed.store(100 * C, Ordering::SeqCst);
+    cache_chunks(&e, &h, &data, &[1]);
+    assert!(!e.l1.has(ID));
+    e.tier.space_needed.store(0, Ordering::SeqCst);
+    cache_chunks(&e, &h, &data, &[1]);
+    assert_eq!(l1_bits(&e, ID), vec![false, true, false]);
+}
+
+#[test]
+fn a_fill_counts_only_the_chunks_it_copied() {
+    let (e, _m) = cache_env(64 * C, 0, 1 << 40);
+    let mut data = evicted_file(&e, INO, ID, 4 * CU, 18);
+    let h = e.tier.open_ino(INO, false).expect("open");
+    cache_chunks(&e, &h, &data, &[3]);
+    // A fill of chunks 0 and 1 stops in its read of chunk 0 from L2.
+    let (started, resume) = e.l2.arm_gate(ID);
+    let tier = Arc::clone(&e.tier);
+    let fill = std::thread::spawn(move || {
+        tier.run_cache_job(CacheJob {
+            id: ID,
+            chunks: vec![0, 1],
+            class: Class::Reused,
+            run: 1,
+            rule: RuleLabel::DEFAULT,
+        });
+    });
+    started.recv().unwrap();
+    // Meanwhile a write brings chunk 1 into L1 itself and dirties it.
+    let w = e.tier.open_ino(INO, true).expect("open writer");
+    w.write_at(b"meanwhile", C + 5).expect("write");
+    data[CU + 5..CU + 14].copy_from_slice(b"meanwhile");
+    resume.send(()).unwrap();
+    fill.join().unwrap();
+    drop(w);
+    assert_eq!(l1_bits(&e, ID), vec![true, true, false, true]);
+    assert_eq!(class(&e, ID, 0), Some(Class::Reused));
+    assert_eq!(class(&e, ID, 1), None, "written, not cached");
+    assert_eq!(e.tier.cache_bytes(), 2 * C);
+    assert!(read_range(&h, 0, data.len()) == data);
+}
+
+#[test]
+fn the_evictor_deletes_l1_files_without_chunks_at_start() {
+    let (e, _m) = cache_env(64 * C, 0, 1 << 40);
+    // A sparse file of the read cache whose bits a crash lost.
+    let data = evicted_file(&e, INO, ID, 3 * CU, 19);
+    e.l1.put(ID, &data);
+    // A blob in L1 with no bytes: no chunk, and still in L1.
+    e.meta.add_blob(ID2, 0, true, true, false, 0);
+    e.meta.add_inode(INO2, ID2, Policy::Tiered);
+    e.l1.put(ID2, &[]);
+    // A blob with chunks in L1.
+    let other = BlobId(0x5e);
+    e.meta.add_blob(other, C, true, true, false, 0);
+    e.meta.add_inode(5, other, Policy::Tiered);
+    e.l1.put(other, &pattern(CU, 20));
+    e.tier.test_sweep_empty_l1();
+    assert!(!e.l1.has(ID), "deleted");
+    assert!(e.l1.has(ID2));
+    assert!(e.l1.has(other));
+    let h = e.tier.open_ino(INO, false).expect("open");
+    assert!(read_range(&h, 0, data.len()) == data);
 }

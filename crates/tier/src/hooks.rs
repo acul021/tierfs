@@ -19,6 +19,14 @@ impl Tier {
         self.evict_to(u64::MAX, u64::MAX, 0)
     }
 
+    /// The sweep of L1 files without any chunk that the evictor runs when
+    /// it starts, and the deletes it queues.
+    #[doc(hidden)]
+    pub fn test_sweep_empty_l1(&self) {
+        self.sweep_empty_l1();
+        self.retry_evict_deletes();
+    }
+
     /// Runs the queued fetches and fills, those of the read cache included
     /// (the work of the fetch workers), in this thread until the queue is
     /// empty. Returns how many it ran.

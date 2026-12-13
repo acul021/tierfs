@@ -83,11 +83,13 @@
 //!
 //! The admitted and read-ahead chunks go to a fetch worker as a job
 //! (`FetchQueue::cache`, after the fetches). The fill (`cache_fill`)
-//! never evicts: it skips the chunks if L1 would drop below `min_free`,
-//! a fetch holds the blob, a writer is registered, or a pinned inode
-//! (other than one that only `upload_early` pins) uses the blob. Under the
-//! blob's claim, which readers need not wait for (`BusyEntry::reads_ok`),
-//! it creates a sparse L1 file if the blob has none, copies the chunks
+//! never evicts and never waits: it skips the chunks if L1 would drop
+//! below `min_free` (with `space_needed` counted as used), the blob's
+//! claim is busy, a writer is registered, or a pinned inode uses the
+//! blob (`upload_early` or not). Under the blob's claim, which readers
+//! need not wait for once the checks passed (`BusyEntry::reads_ok`), it
+//! creates a sparse L1 file if the blob has none, or reuses an L1 file
+//! without any chunk in place (handles may have it open), copies the chunks
 //! with `fill_chunks` (slot by slot as the bits say, so a slot with data
 //! that reads as a hole fails as everywhere), and sets their `l1` bits
 //! with the cheap commit, after the data is synced. The chunks stay
@@ -458,8 +460,8 @@
 //! punches uploaded clean chunks out of L1 files (`BlobFile::punch_hole`):
 //! blobs by their last access, and within a blob the oldest upload first.
 //! A chunk is punched only if it is in L1 and L2, not dirty, has no write
-//! in progress, is not being brought back, and is not the last chunk of
-//! the blob. The evictor holds the blob's claim and the cell's `punch` lock
+//! in progress, is not being brought back, and is neither the last chunk
+//! of the blob nor its only chunk in L1. The evictor holds the blob's claim and the cell's `punch` lock
 //! exclusively (it skips a blob that is being read), clears the `l1` bit in
 //! the metadata, checks `MetaStore::punch_allowed` again (sets the bit back
 //! and stops if it fails), and then punches. The punched bytes below the blob's
@@ -517,10 +519,10 @@
 //! truncation's hold comes before the state lock (or is taken under it
 //! without waiting for another hold); a fill holds no
 //! state lock and waits for no claim while it runs, and a fill under a
-//! claim waits for no hold. A fill of the read cache waits for the blob's
-//! claim holding nothing (`claim_for_fill`, like `fill_l1`); its punches
-//! take the claim and the `punch` lock like the second stage, and only
-//! try them.
+//! claim waits for no hold. A fill of the read cache only tries the
+//! blob's claim (`try_claim`) and drops its job if the claim is busy; its
+//! punches take the claim and the `punch` lock like the second stage, and
+//! only try them.
 //!
 //! # Metrics
 //!
@@ -4193,6 +4195,7 @@ impl Tier {
     }
 
     fn evict_loop(&self) {
+        self.sweep_empty_l1();
         while !self.stopping() {
             if let Err(e) = self.evict_pass() {
                 warn!("tier: eviction pass failed: {e}");
@@ -4867,6 +4870,45 @@ impl Tier {
         }
     }
 
+    /// Queues the L1 files that hold no chunk for deletion
+    /// (`retry_evict_deletes`): blobs that are not in L1 and have neither an
+    /// `l1` nor a dirty bit, but an L1 file. A crash leaves such files: a
+    /// failed delete after an eviction (the retry list lives in memory), or
+    /// a sparse file of the read cache whose chunk bits were not committed
+    /// yet. While the engine runs, every such file goes into the list when
+    /// it comes about. Runs once, when the evictor starts: it lists L1 and
+    /// reads the state of each blob there.
+    fn sweep_empty_l1(&self) {
+        let ids = match self.l1.list() {
+            Ok(ids) => ids,
+            Err(e) => {
+                warn!("tier: listing L1 for files without chunks failed: {e}");
+                return;
+            }
+        };
+        let mut found = Vec::new();
+        for id in ids {
+            if self.stopping() {
+                return;
+            }
+            let empty = match (self.meta.blob(id), self.meta.chunks(id)) {
+                (Ok(st), Ok(map)) => !st.in_l1 && !map.l1.any() && !map.dirty.any(),
+                // Orphans are fsck's.
+                _ => false,
+            };
+            if empty {
+                found.push(id);
+            }
+        }
+        if !found.is_empty() {
+            info!(
+                "tier: {} L1 files without any chunk in L1, deleting them",
+                found.len()
+            );
+            lock(&self.evict_retry).extend(found);
+        }
+    }
+
     /// Retries L1 deletes that failed after eviction. Skips a blob that has
     /// any chunk in L1 again (fetched back, or brought back chunk by chunk
     /// and then partly punched): its L1 file is in use then. A committed
@@ -4892,6 +4934,14 @@ impl Tier {
                 }
             };
             if stale {
+                // A writer may write into the file (it marks a chunk dirty
+                // first): keep it for a later pass.
+                if self.open_count(id).writers > 0 {
+                    continue;
+                }
+                // Open states drop the file before their next use, so no
+                // writable state hands the deleted file to a writer.
+                self.bump_evicted(id);
                 if let Err(e) = self.l1.delete(id) {
                     warn!("tier: retry of L1 delete of {id} failed: {e}");
                     continue;

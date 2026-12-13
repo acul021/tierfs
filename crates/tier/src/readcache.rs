@@ -272,7 +272,7 @@ pub(crate) struct ReadCache {
     bytes: [u64; 2],
     blobs: HashMap<BlobId, BlobEntry>,
     /// Chunks queued for a fill or being filled.
-    pending: HashSet<Key>,
+    pub(crate) pending: HashSet<Key>,
 }
 
 impl ReadCache {
@@ -681,18 +681,21 @@ impl Tier {
 
     /// Copies the chunks of `job` that are clean, in L2 and not in L1 from
     /// L2 into the blob's L1 file and marks them in L1 (`fill_chunks`,
-    /// which reads L2 slot by slot as the bits say), creating a sparse L1
-    /// file if the blob has none. The chunks stay clean: L2 has the same
-    /// bytes. Returns the number of chunks it brought in.
+    /// which reads L2 slot by slot as the bits say). A blob without any
+    /// chunk in L1 gets a sparse L1 file, or keeps the one it has: an L1
+    /// file that handles may still have open is never replaced. The chunks
+    /// stay clean: L2 has the same bytes. Returns the number of chunks it
+    /// brought in.
     ///
-    /// Never evicts: it skips the fill if L1 would drop below `min_free`
-    /// (checked under `reserving`, with the bytes counted as in flight
-    /// until the copy ends, like a fill), if a fetch holds the blob's claim,
-    /// if a writer is registered, or if a pinned inode uses the blob (the
-    /// pin thread brings those into L1 whole). It waits for the claim of
-    /// another job like `fill_l1` (`claim_for_fill`), holding nothing.
-    /// Under the claim, readers of the blob do not wait for it
-    /// (`BusyEntry::reads_ok`): the blob is clean, so L2 is current.
+    /// Never evicts and never waits: it skips the fill if L1 would drop
+    /// below `min_free` with the writes that wait for space counted as
+    /// used (checked under `reserving`, with the bytes counted as in
+    /// flight until the copy ends, like a fill), if any job holds the
+    /// blob's claim (`try_claim`), if a writer is registered, or if a
+    /// pinned inode uses the blob (the pin thread brings those into L1
+    /// whole, or leaves their punched chunks out). Under the claim, once
+    /// the blob passed those checks, readers of the blob do not wait for
+    /// it (`BusyEntry::reads_ok`): the blob is clean, so L2 is current.
     fn cache_fill(&self, job: &CacheJob) -> Result<usize> {
         let id = job.id;
         if !self.cache_on() || self.stopping() || self.open_count(id).writers > 0 {
@@ -726,71 +729,100 @@ impl Tier {
         }
         let _inflight = {
             let _serial = self.lock_reserving();
-            if !self.fits(bytes.saturating_add(self.fetch_outstanding()))? {
+            // Writes that wait for space count as used: the cache never
+            // takes the room they wait for.
+            let waiting = self.space_needed.load(Ordering::SeqCst);
+            let need = bytes
+                .saturating_add(self.fetch_outstanding())
+                .saturating_add(waiting);
+            if !self.fits(need)? {
                 debug!("tier: no room in L1 for {bytes} bytes of read cache of blob {id}");
                 return Ok(0);
             }
             crate::CowInflight::new(self, bytes)
         };
-        // Waits for another job of the blob (another fill, a sync point),
-        // like `fill_l1`; none of them waits for a fetch worker. A fetch
-        // brings the blob into L1 whole anyway.
-        let Some(claim) = self.claim_for_fill(id)? else {
+        // Never waits for the claim: a fetch worker that waits holds up the
+        // fetches and fills that need one. The chunks are read from L2
+        // until a later read queues them again.
+        let Some(claim) = self.try_claim(id) else {
+            debug!("tier: cache fill of blob {id} skipped, the blob is busy");
             return Ok(0);
         };
-        self.allow_reads(&claim);
         if !self.repair_one(id) {
             return Ok(0);
         }
-        let bs = self.meta.blob(id)?;
-        if bs.is_pinned() && !self.meta.punch_allowed(id)? {
+        if self.meta.blob(id)?.is_pinned() {
             return Ok(0);
         }
+        self.allow_reads(&claim);
         self.persist_unsaved(&cell)?;
-        let (missing, create, size) = {
+        let (missing, empty, size) = {
             let st = cell.lock();
             (pick(&st), !st.map.l1.any(), st.map.size)
         };
         if missing.is_empty() {
             return Ok(0);
         }
-        if create {
+        let mut created = false;
+        if empty {
             if cell.lock().map.dirty.any() {
                 // A dirty chunk is in L1, whatever its bit says (see
-                // `start_fetch`): never put a new file over it.
+                // `start_fetch`): never touch the file under it.
                 return Ok(0);
             }
-            self.create_sparse_l1(id, size)?;
-            // The commit replaced a file whose delete after an eviction
-            // failed.
-            lock(&self.evict_retry).remove(&id);
+            if self.l1.exists(id)? {
+                // An L1 file without any chunk: an eviction whose delete
+                // failed, a fill that brought nothing, or a commit of bits
+                // that a crash lost. Handles may still have it open (and a
+                // writable state hands it to its next writer), so it is
+                // reused in place, never replaced: none of its bytes counts.
+                let f = self.l1.open(id, true)?;
+                f.set_len(size)?;
+            } else {
+                self.create_sparse_l1(id, size)?;
+                created = true;
+            }
         }
+        let mut done = BTreeSet::new();
         let r = self.l1.open(id, true).and_then(|l1| {
-            self.fill_chunks(&cell, &*l1, Some(&claim), |st| {
-                pick(st)
-                    .into_iter()
-                    .filter(|i| missing.contains(i))
-                    .collect()
-            })
+            self.fill_chunks_into(
+                &cell,
+                &*l1,
+                Some(&claim),
+                |st| {
+                    pick(st)
+                        .into_iter()
+                        .filter(|i| missing.contains(i))
+                        .collect()
+                },
+                &mut done,
+            )
         });
+        // Only the chunks this fill copied, and that no write made dirty
+        // since, are cached chunks.
         let filled: Vec<(u64, u64)> = {
             let st = cell.lock();
-            missing
-                .iter()
+            done.iter()
                 .copied()
-                .filter(|&i| i < st.map.count() && st.map.l1.get(i))
+                .filter(|&i| i < st.map.count() && st.map.l1.get(i) && !st.map.dirty.get(i))
                 .map(|i| {
                     let (a, b) = st.map.chunk_range(i);
                     (i, b - a)
                 })
                 .collect()
         };
-        if filled.is_empty() {
-            if create {
-                // A file without any chunk: no state opens it, and the
-                // evictor deletes it.
-                lock(&self.evict_retry).insert(id);
+        if empty {
+            let mut retry = lock(&self.evict_retry);
+            if cell.lock().map.l1.any() {
+                // The file is in use now.
+                retry.remove(&id);
+            } else {
+                // A file without any chunk: the evictor deletes it
+                // (`retry_evict_deletes`).
+                retry.insert(id);
             }
+        }
+        if filled.is_empty() {
             return r.map(|_| 0);
         }
         cell.cached.store(true, Ordering::SeqCst);
@@ -800,7 +832,7 @@ impl Tier {
                 rc.added(job, i, n);
             }
         }
-        if create {
+        if empty {
             // Handles that read the blob from L2 move to its L1 file.
             self.fetch_gen.fetch_add(1, Ordering::SeqCst);
         }
@@ -813,8 +845,9 @@ impl Tier {
             }
         }
         debug!(
-            "tier: read cache took {n} chunks of blob {id} into L1 ({:?})",
-            job.class
+            "tier: read cache took {n} chunks of blob {id} into L1 ({:?}{})",
+            job.class,
+            if created { ", new file" } else { "" }
         );
         r.map(|_| n)
     }
@@ -921,10 +954,11 @@ impl Tier {
         punched
     }
 
-    /// Blob `id` may keep cached chunks: no pinned inode uses it, or only
-    /// such that let its uploaded chunks leave L1 (`punch_allowed`).
+    /// Blob `id` may keep cached chunks: no pinned inode uses it. Not even
+    /// one with `upload_early`: the pin thread never evicts such a blob
+    /// whole, so its last cached chunk could never leave L1.
     fn cache_allowed(&self, id: BlobId) -> Result<bool> {
-        Ok(!self.meta.blob(id)?.is_pinned() || self.meta.punch_allowed(id)?)
+        Ok(!self.meta.blob(id)?.is_pinned())
     }
 
     /// Takes the cached chunk `key` out of L1, like the second eviction

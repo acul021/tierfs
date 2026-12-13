@@ -560,19 +560,27 @@ holes. A chunk enters the cache in one of two ways:
 
 A fetch worker copies the chunks into the blob's L1 file, after the
 fetches that wait. It creates a sparse L1 file if the blob has none
-(a committed file of the blob's length without data). The copy reads L2
+(a committed file of the blob's length without data). If the blob has
+an L1 file without any chunk in L1 (a failed delete after an eviction,
+or chunk bits that a crash lost), the fill uses that file in place:
+handles may still have it open, and a new file in its place would leave
+their reads and writes on the old one. The copy reads L2
 slot by slot as the bits say, like every read from L2, so a slot with
 data that reads as a hole fails and nothing of it reaches L1. The chunks
 get their `l1` bit after their bytes are synced, with the cheap commit
 (a lost bit only means a read from L2). They stay clean and in L2:
 nothing is uploaded, and the invariants of [Chunks](#chunks) hold. The
-fill never evicts anything: it skips the chunks if L1 would drop below
-`min_free`, if a fetch holds the blob, if a writer is registered, or if a
-pinned inode uses the blob (the pin thread brings those into L1 whole;
-a blob that only `upload_early` files pin is cached like a tiered one).
-Readers of the blob read L2 while the fill holds the blob's claim: L2 is
-current, so they need not wait for it as they wait for an eviction. A new
-L1 file moves the handles that read the blob from L2 to it.
+fill never evicts anything and never waits: it skips the chunks if L1
+would drop below `min_free` (the writes that wait for space count as
+used), if another job holds the blob's claim (the chunks are read from
+L2 until a later read queues them again), if a writer is registered, or
+if a pinned inode uses the blob. The pin thread brings a pinned blob
+into L1 whole. A blob that only `upload_early` files pin is not cached
+either: the pin thread never evicts it whole, so its last cached chunk
+could never leave L1. Readers of the blob read L2 while the fill holds
+the blob's claim: L2 is current, so they need not wait for it as they
+wait for an eviction. A new L1 file moves the handles that read the
+blob from L2 to it.
 
 A quarter of the budget is for chunks read ahead (none without
 `prefetch_chunks`), the rest for admitted chunks. Each part has an LRU
@@ -590,7 +598,12 @@ its blob like other data, once uploaded.
 
 The LRU order lives in memory only. After a restart the cached chunks are
 plain chunks of blobs that are partly in L1, and the first eviction stage
-evicts those blobs whole.
+evicts those blobs whole. An L1 file that holds no chunk at all (a fill
+that copied nothing, a failed delete) goes into the evictor's list of
+deletes to retry. The list lives in memory, so the evictor lists L1 once
+when it starts and adds the files of blobs that have neither an `l1` nor
+a dirty bit and are not in L1. Before such a delete the blob's eviction
+counter moves, so open handles drop the file.
 
 ## Eviction
 
@@ -635,8 +648,10 @@ leave L1 next, those read ahead first, each part least recently used first
 
 If that does not reach `target_free` either, a second stage
 punches uploaded chunks out of the L1 files that stay: chunks that are in
-L1 and L2, not dirty, with no write in progress, and not the last chunk of
-the blob. It takes blobs by their last access, oldest first, and within a
+L1 and L2, not dirty, with no write in progress, not the last chunk of
+the blob, and not the only chunk of the blob in L1 (a sparse file of the
+read cache may lack the last chunk; without any chunk its file would
+stay in L1 for nothing). It takes blobs by their last access, oldest first, and within a
 blob the chunk uploaded first. It only punches blobs that a file with
 `upload_early` uses, and skips those that a pinned file without the option
 uses. For each chunk it clears the `l1` bit in the metadata first,

@@ -1422,8 +1422,21 @@ impl Tier {
         claim: Option<&Claim<'_>>,
         pick: impl Fn(&ChunkState) -> Vec<u64>,
     ) -> Result<Filled> {
+        self.fill_chunks_into(cell, l1, claim, pick, &mut BTreeSet::new())
+    }
+
+    /// `fill_chunks` that adds each chunk it copied (and marked in L1) to
+    /// `done`, also when it fails after some of them.
+    pub(crate) fn fill_chunks_into(
+        &self,
+        cell: &ChunkCell,
+        l1: &dyn BlobFile,
+        claim: Option<&Claim<'_>>,
+        pick: impl Fn(&ChunkState) -> Vec<u64>,
+        done: &mut BTreeSet<u64>,
+    ) -> Result<Filled> {
         let me = std::thread::current().id();
-        let mut done: BTreeSet<u64> = BTreeSet::new();
+        done.clear();
         let check = || claim.map_or(Ok(()), |c| c.check());
         loop {
             // A delete or a shutdown ends a fill under a claim before the
@@ -2429,6 +2442,15 @@ impl Tier {
                 let m = st.mem[k as usize];
                 if !st.map.punchable(k) || m.writing > 0 || m.filling {
                     continue;
+                }
+                // The last chunk in L1 stays: a committed L1 file without
+                // any chunk would still be open in handles, and a cache
+                // fill must never put a new file in its place. A blob
+                // whose last chunk is not in L1 (a sparse file of the read
+                // cache) leaves L1 whole, through the first stage or the
+                // read cache.
+                if st.map.l1.count_ones() <= 1 {
+                    break;
                 }
                 let (a, b) = st.map.chunk_range(k);
                 // A hole in L1 (never written) frees nothing; punched, it would
