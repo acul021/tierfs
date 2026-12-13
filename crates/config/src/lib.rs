@@ -22,9 +22,16 @@
 //!   `admit_window = "30m"`, `admit_bytes = "64M"`,
 //!   `max_fetch_fraction = 0.25`, `chunk_quiet = "45s"`,
 //!   `sync_max_bytes = "1G"`, `sync_max_age = "10m"`,
-//!   `write_wait_timeout = "3m"`. `episode_gap`, `admit_window`,
-//!   `admit_bytes` and `max_fetch_fraction` steer when a read of a blob that
-//!   is not in L1 fetches the whole blob (see [`TieringConfig`]).
+//!   `write_wait_timeout = "3m"`, `whole_fetch = false`,
+//!   `read_cache_max = "10%"`, `read_cache_window = "1h"`,
+//!   `prefetch_chunks = 2`. `whole_fetch` turns on the fetch of whole
+//!   blobs on reads; `episode_gap`, `admit_window`, `admit_bytes` and
+//!   `max_fetch_fraction` steer when a read of a blob that is not in L1
+//!   then fetches the whole blob (see [`TieringConfig`]). The read cache
+//!   keys say how many bytes of L1 the chunks that reads bring in may take
+//!   (bytes, or a percentage of the L1 filesystem; 0 turns the cache off),
+//!   how long a first read of a chunk counts toward its admission, and how
+//!   many chunks a sequential reader gets ahead (0: none).
 //!   `episode_gap` must be greater than 0, `admit_window` at least
 //!   `episode_gap`, and `max_fetch_fraction` in (0, 1]. `chunk_quiet`
 //!   must be greater than 0. `sync_max_bytes` and `sync_max_age` bound the
@@ -109,14 +116,26 @@ pub struct L2Config {
     pub key_file: Option<PathBuf>,
 }
 
+/// The size of the read cache: bytes, or a fraction of the L1
+/// filesystem's total size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CacheSize {
+    Bytes(u64),
+    /// In [0, 1].
+    Fraction(f64),
+}
+
 /// Timing, worker counts and fetch admission of the tier engine.
 ///
-/// A read of a blob that is not in L1 is served from L2 by range. It starts
-/// a fetch of the whole blob into L1 only if the blob was read in two
-/// episodes (runs of reads with gaps shorter than `episode_gap`) within
-/// `admit_window`, or more than `admit_bytes` in one episode, and only if
-/// the blob fits into the free L1 space above `min_free` and is at most
-/// `max_fetch_fraction` of the L1 filesystem. Writes always fetch.
+/// A read of a blob that is not in L1 is served from L2 by range. The
+/// chunks it reads may stay in L1 as a read cache (`read_cache_max`, see
+/// the tier engine's docs). With `whole_fetch`, it starts a fetch of the
+/// whole blob into L1 if the blob was read in two episodes (runs of reads
+/// with gaps shorter than `episode_gap`) within `admit_window`, or more
+/// than `admit_bytes` in one episode, and only if the blob fits into the
+/// free L1 space above `min_free` and is at most `max_fetch_fraction` of
+/// the L1 filesystem. Blobs that a pinned file uses are fetched whole
+/// either way. Writes always fetch.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TieringConfig {
     /// A blob is uploaded once it was not written for this long.
@@ -146,7 +165,21 @@ pub struct TieringConfig {
     pub sync_max_age: Duration,
     /// How long a write waits for L1 space before it fails.
     pub write_wait_timeout: Duration,
+    /// Reads may fetch whole blobs by the episode and byte rules above.
+    /// Off: only blobs that a pinned file uses are fetched whole on reads.
+    pub whole_fetch: bool,
+    /// L1 space for the chunks that reads keep there. 0 turns the read
+    /// cache and the read-ahead of sequential readers off.
+    pub read_cache_max: CacheSize,
+    /// A second read of a chunk admits it into the read cache only within
+    /// this time after the first.
+    pub read_cache_window: Duration,
+    /// Chunks a sequential reader gets ahead of its reads. 0: none.
+    pub prefetch_chunks: u32,
 }
+
+/// Largest `prefetch_chunks` accepted.
+pub const MAX_PREFETCH_CHUNKS: u32 = 64;
 
 impl Default for TieringConfig {
     fn default() -> Self {
@@ -163,6 +196,10 @@ impl Default for TieringConfig {
             sync_max_bytes: 1 << 30,
             sync_max_age: Duration::from_secs(10 * 60),
             write_wait_timeout: Duration::from_secs(180),
+            whole_fetch: false,
+            read_cache_max: CacheSize::Fraction(0.1),
+            read_cache_window: Duration::from_secs(3600),
+            prefetch_chunks: 2,
         }
     }
 }
@@ -406,6 +443,10 @@ struct RawTiering {
     sync_max_bytes: Option<RawSize>,
     sync_max_age: Option<String>,
     write_wait_timeout: Option<String>,
+    whole_fetch: Option<bool>,
+    read_cache_max: Option<RawSize>,
+    read_cache_window: Option<String>,
+    prefetch_chunks: Option<u32>,
 }
 
 /// A TOML float or integer.
@@ -465,6 +506,24 @@ impl RawSize {
             RawSize::Bytes(n) => Ok(*n),
             RawSize::Text(s) => parse_size(s).map_err(|m| invalid(format!("{key}: {m}"))),
         }
+    }
+
+    /// A size, or a percentage (`"10%"`, at most 100) as a fraction.
+    fn to_cache_size(&self, key: &str) -> Result<CacheSize> {
+        if let RawSize::Text(s) = self {
+            if let Some(p) = s.trim().strip_suffix('%') {
+                let v: f64 = p.trim().parse().map_err(|_| {
+                    invalid(format!("{key}: bad percentage {s:?}: expected a number"))
+                })?;
+                if !(0.0..=100.0).contains(&v) {
+                    return Err(invalid(format!(
+                        "{key}: percentage {s:?} must be between 0 and 100"
+                    )));
+                }
+                return Ok(CacheSize::Fraction(v / 100.0));
+            }
+        }
+        self.to_bytes(key).map(CacheSize::Bytes)
     }
 }
 
@@ -647,6 +706,27 @@ impl RawConfig {
                     // wait histogram ends there too.
                     return Err(invalid("tiering.write_wait_timeout must be at most 15m"));
                 }
+                let whole_fetch = raw.whole_fetch.unwrap_or(defaults.whole_fetch);
+                let read_cache_max = raw
+                    .read_cache_max
+                    .map(|s| s.to_cache_size("tiering.read_cache_max"))
+                    .transpose()?
+                    .unwrap_or(defaults.read_cache_max);
+                let read_cache_window = match raw.read_cache_window {
+                    Some(s) => parse_duration(&s)
+                        .map_err(|m| invalid(format!("tiering.read_cache_window: {m}")))?,
+                    None => defaults.read_cache_window,
+                };
+                if read_cache_window.is_zero() {
+                    return Err(invalid("tiering.read_cache_window must be greater than 0"));
+                }
+                let prefetch_chunks = raw.prefetch_chunks.unwrap_or(defaults.prefetch_chunks);
+                if prefetch_chunks > MAX_PREFETCH_CHUNKS {
+                    return Err(invalid(format!(
+                        "tiering.prefetch_chunks ({prefetch_chunks}) must be at most \
+                         {MAX_PREFETCH_CHUNKS}"
+                    )));
+                }
                 TieringConfig {
                     upload_delay,
                     upload_workers,
@@ -660,6 +740,10 @@ impl RawConfig {
                     sync_max_bytes,
                     sync_max_age,
                     write_wait_timeout,
+                    whole_fetch,
+                    read_cache_max,
+                    read_cache_window,
+                    prefetch_chunks,
                 }
             }
         };
@@ -1081,6 +1165,44 @@ path = "/srv/tierfs/l1"
             &example_with("max_fetch_fraction = 0.25", "chunk_quiet = \"x\""),
             "chunk_quiet",
         );
+        let c = parse(&example_with(
+            "max_fetch_fraction = 0.25",
+            "max_fetch_fraction = 0.25\nwhole_fetch = true\nread_cache_max = \"25%\"\n\
+             read_cache_window = \"10m\"\nprefetch_chunks = 0",
+        ))
+        .unwrap();
+        assert!(c.tiering.whole_fetch);
+        assert_eq!(c.tiering.read_cache_max, CacheSize::Fraction(0.25));
+        assert_eq!(c.tiering.read_cache_window, Duration::from_secs(600));
+        assert_eq!(c.tiering.prefetch_chunks, 0);
+        for (v, want) in [
+            ("\"2G\"", CacheSize::Bytes(2 << 30)),
+            ("0", CacheSize::Bytes(0)),
+            ("\"0%\"", CacheSize::Fraction(0.0)),
+        ] {
+            let c = parse(&example_with(
+                "max_fetch_fraction = 0.25",
+                &format!("max_fetch_fraction = 0.25\nread_cache_max = {v}"),
+            ))
+            .unwrap();
+            assert_eq!(c.tiering.read_cache_max, want, "{v}");
+        }
+        assert_invalid(
+            &example_with("max_fetch_fraction = 0.25", "read_cache_max = \"101%\""),
+            "read_cache_max",
+        );
+        assert_invalid(
+            &example_with("max_fetch_fraction = 0.25", "read_cache_max = \"x%\""),
+            "read_cache_max",
+        );
+        assert_invalid(
+            &example_with("max_fetch_fraction = 0.25", "read_cache_window = \"0s\""),
+            "read_cache_window must be greater than 0",
+        );
+        assert_invalid(
+            &example_with("max_fetch_fraction = 0.25", "prefetch_chunks = 65"),
+            "prefetch_chunks",
+        );
         assert_invalid(
             &example_with("max_fetch_fraction = 0.25", "write_wait_timeout = \"1d\""),
             "write_wait_timeout",
@@ -1159,6 +1281,10 @@ path = "/srv/tierfs/l1"
                 sync_max_bytes: 1 << 30,
                 sync_max_age: Duration::from_secs(600),
                 write_wait_timeout: Duration::from_secs(180),
+                whole_fetch: false,
+                read_cache_max: CacheSize::Fraction(0.1),
+                read_cache_window: Duration::from_secs(3600),
+                prefetch_chunks: 2,
             }
         );
         let rules: Vec<_> = c
