@@ -19,23 +19,19 @@ impl Tier {
         self.evict_to(u64::MAX, u64::MAX, 0)
     }
 
-    /// Runs the queued fetches and fills (the work of the fetch workers)
-    /// in this thread until the queue is empty. Returns how many it ran.
+    /// Runs the queued fetches and fills, those of the read cache included
+    /// (the work of the fetch workers), in this thread until the queue is
+    /// empty. Returns how many it ran.
     #[doc(hidden)]
     pub fn test_fetch_pass(&self) -> Result<usize> {
         let mut n = 0;
         loop {
-            let id = {
-                let mut q = lock(&self.fetch);
-                match q.queue.pop_front() {
-                    Some(id) => {
-                        q.queued.remove(&id);
-                        id
-                    }
-                    None => return Ok(n),
-                }
-            };
-            self.background_fetch(id)?;
+            let work = lock(&self.fetch).next_work();
+            match work {
+                Some(crate::FetchWork::Fetch(id)) => self.background_fetch(id)?,
+                Some(crate::FetchWork::Cache(job)) => self.run_cache_job(job),
+                None => return Ok(n),
+            }
             n += 1;
         }
     }

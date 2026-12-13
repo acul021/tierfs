@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tierfs_core::*;
 use tierfs_meta::SqliteMeta;
 use tierfs_store::LocalDirStore;
-use tierfs_tier::{Tier, TierConfig};
+use tierfs_tier::{ReadCacheConfig, Tier, TierConfig};
 
 use crate::fakes::Prefixes;
 use crate::TierFs;
@@ -257,6 +257,8 @@ fn env() -> Env {
         sync_max_bytes: 1 << 30,
         sync_max_age: Duration::from_secs(600),
         write_wait_timeout: Duration::from_secs(5),
+        whole_fetch: true,
+        read_cache: ReadCacheConfig::OFF,
     };
     let tier = Tier::new(meta.clone(), l1.clone(), Some(l2.clone()), cfg);
     tier.start().unwrap();
@@ -714,6 +716,8 @@ fn many_open_files_do_not_fill_a_small_l1() {
         sync_max_bytes: 1 << 30,
         sync_max_age: Duration::from_secs(600),
         write_wait_timeout: Duration::from_secs(5),
+        whole_fetch: true,
+        read_cache: ReadCacheConfig::OFF,
     };
     let metrics = Arc::new(tierfs_metrics::Metrics::new());
     let tier = Tier::with_metrics(
@@ -857,6 +861,8 @@ fn early_upload_while_open_then_move_to_a_tiered_path() {
         sync_max_bytes: 1 << 30,
         sync_max_age: Duration::from_secs(600),
         write_wait_timeout: Duration::from_secs(5),
+        whole_fetch: true,
+        read_cache: ReadCacheConfig::OFF,
     };
     let tier = Tier::new(meta.clone(), l1.clone(), Some(l2.clone()), cfg);
     tier.start().unwrap();

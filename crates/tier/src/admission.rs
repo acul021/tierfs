@@ -13,6 +13,8 @@
 //!   at the blob size, so with `admit_bytes = 0` the first read admits.
 //! - A blob that a pinned inode uses is admitted on its first read (reason
 //!   `Pinned`).
+//! - Without `whole` (`TierConfig::whole_fetch` off), only the last rule
+//!   applies: the read cache keeps the chunks that are read again instead.
 //!
 //! The space checks come after this, in the engine. A blob they deny is not
 //! asked about again for `episode_gap` (`Episodes::denied`), so a long
@@ -34,6 +36,9 @@ pub(crate) struct AdmitRule {
     pub episode_gap: Duration,
     pub admit_window: Duration,
     pub admit_bytes: u64,
+    /// The episode and byte rules apply (`TierConfig::whole_fetch`). Off,
+    /// only pinned blobs are admitted.
+    pub whole: bool,
 }
 
 /// Why a read admitted its blob.
@@ -154,6 +159,8 @@ impl Episodes {
         e.tick = tick;
         let mut admit = if e.info.pinned {
             Some(Reason::Pinned)
+        } else if !rule.whole {
+            None
         } else if second {
             Some(Reason::Episodes)
         } else if e.bytes > rule.admit_bytes {
@@ -186,6 +193,11 @@ impl Episodes {
         if let Some(e) = self.map.get_mut(&id) {
             e.retry_after = Some(now + self.rule.episode_gap);
         }
+    }
+
+    /// The rule label of the reads of `id`, if the map has the blob.
+    pub(crate) fn rule_of(&self, id: BlobId) -> Option<RuleLabel> {
+        self.map.get(&id).map(|e| e.info.rule)
     }
 
     #[cfg(test)]
@@ -231,6 +243,7 @@ mod tests {
                 episode_gap: GAP,
                 admit_window: WINDOW,
                 admit_bytes: 64 * MIB,
+                whole: true,
             },
             capacity,
         )
@@ -320,6 +333,7 @@ mod tests {
                 episode_gap: GAP,
                 admit_window: WINDOW,
                 admit_bytes: 100,
+                whole: true,
             },
             10,
         );
@@ -365,6 +379,33 @@ mod tests {
         assert_eq!(read(&mut e, id, t2, 0, MIB), None);
         let t3 = t0 + GAP + Duration::from_secs(1);
         assert_eq!(read(&mut e, id, t3, 0, MIB), Some(Reason::Bytes));
+    }
+
+    #[test]
+    fn without_whole_fetches_only_pinned_blobs_are_admitted() {
+        let mut e = Episodes::new(
+            AdmitRule {
+                whole: false,
+                ..eps(1).rule
+            },
+            10,
+        );
+        let t0 = Instant::now();
+        assert_eq!(read(&mut e, 1, t0, 0, 65 * MIB), None);
+        assert_eq!(read(&mut e, 1, t0 + GAP, 0, 4096), None);
+        let id = BlobId(2);
+        assert_eq!(e.note(id, t0, 0, 1, None), Note::NeedInfo);
+        let pinned = BlobInfo {
+            pinned: true,
+            ..info(1 << 30)
+        };
+        assert!(matches!(
+            e.note(id, t0, 0, 1, Some(pinned)),
+            Note::Done {
+                admit: Some(Reason::Pinned),
+                ..
+            }
+        ));
     }
 
     #[test]

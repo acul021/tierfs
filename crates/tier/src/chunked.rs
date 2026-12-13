@@ -277,6 +277,11 @@ pub(crate) struct ChunkCell {
     pub(crate) uncounted: AtomicBool,
     /// The time the per-slot write times count from (`ChunkCell::ms`).
     pub(crate) epoch: Instant,
+    /// The read cache may have chunks of the blob (set when a fill took
+    /// some, or when the cell was loaded while it had some; cleared when
+    /// the blob left L1). While it is clear and every chunk is in L1, a
+    /// read skips the read cache.
+    pub(crate) cached: AtomicBool,
 }
 
 impl ChunkCell {
@@ -293,7 +298,7 @@ impl ChunkCell {
         ms.max(1)
     }
 
-    fn set_holes(&self, st: &ChunkState) {
+    pub(crate) fn set_holes(&self, st: &ChunkState) {
         self.holes.store(st.map.holes(), Ordering::SeqCst);
     }
 
@@ -719,7 +724,7 @@ fn touched_chunks(map: &ChunkMap, start: u64, end: u64, new_size: Option<u64>) -
 }
 
 /// What `fill_chunks` did, with the number of chunks it copied.
-enum Filled {
+pub(crate) enum Filled {
     /// Every chunk the pick chose is in L1.
     Done(usize),
     /// Stopped for a length change of another thread (only with a claim).
@@ -770,6 +775,7 @@ impl Tier {
                 self.cells_gen.load(Ordering::SeqCst)
             };
             let map = self.meta.chunks(id)?;
+            let cached = lock(&self.read_cache).chunks_of(id) > 0;
             let loaded_last_write = self
                 .meta
                 .blob(id)
@@ -828,6 +834,7 @@ impl Tier {
                 early: AtomicBool::new(false),
                 uncounted: AtomicBool::new(false),
                 epoch: Instant::now(),
+                cached: AtomicBool::new(cached),
             });
             if table.len() >= CELL_PRUNE_AT {
                 // A cell with unsaved bits stays until they are written,
@@ -1408,7 +1415,7 @@ impl Tier {
     /// waits. It gives up when the claim is cancelled or the engine stops:
     /// checked before every chunk, at every 1 MiB piece of a chunk copy, and
     /// in its wait for another thread's chunk copy.
-    fn fill_chunks(
+    pub(crate) fn fill_chunks(
         &self,
         cell: &ChunkCell,
         l1: &dyn BlobFile,
@@ -1535,6 +1542,9 @@ impl Tier {
             self.fetch_gen.fetch_add(1, Ordering::SeqCst);
             info!("tier: brought {n} chunks of blob {id} back into L1");
         }
+        // The blob is whole in L1 now: whole-blob data, which the first
+        // eviction stage evicts, not chunks of the read cache.
+        self.cache_forget_blob(id);
         Ok(true)
     }
 
@@ -2486,6 +2496,7 @@ impl Tier {
                 drop(st);
                 freed = true;
                 *punched += 1;
+                self.cache_forget(id, k);
                 if let Some(m) = &self.metrics {
                     m.chunk_punched(id);
                 }

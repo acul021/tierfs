@@ -44,14 +44,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use log::{error, info, warn};
-use tierfs_config::Config;
+use tierfs_config::{CacheSize, Config};
 use tierfs_core::{BlobStore, Error, MetaStore, PolicyResolver, Result, ROOT_INO};
 use tierfs_crypt::{load_key, EncryptedStore};
 use tierfs_fuse::{mount_config, TierFs};
 use tierfs_meta::SqliteMeta;
 use tierfs_metrics::{Metrics, MetricsConfig, RuleMatcher};
 use tierfs_store::LocalDirStore;
-use tierfs_tier::{Tier, TierConfig};
+use tierfs_tier::{CacheMax, ReadCacheConfig, Tier, TierConfig};
 
 const DEFAULT_CONFIG: &str = "/etc/tierfs/config.toml";
 /// FUSE worker threads. Several, so that a read waiting on L2 does not
@@ -664,6 +664,15 @@ fn run_mount(config: &Path) -> Result<()> {
         sync_max_bytes: cfg.tiering.sync_max_bytes,
         sync_max_age: cfg.tiering.sync_max_age,
         write_wait_timeout: cfg.tiering.write_wait_timeout,
+        whole_fetch: cfg.tiering.whole_fetch,
+        read_cache: ReadCacheConfig {
+            max: match cfg.tiering.read_cache_max {
+                CacheSize::Bytes(n) => CacheMax::Bytes(n),
+                CacheSize::Fraction(f) => CacheMax::Fraction(f),
+            },
+            window: cfg.tiering.read_cache_window,
+            prefetch_chunks: cfg.tiering.prefetch_chunks,
+        },
     };
     let tier = Tier::with_metrics(
         meta_dyn.clone(),

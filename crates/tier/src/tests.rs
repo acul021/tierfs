@@ -1001,6 +1001,10 @@ fn cfg() -> TierConfig {
         sync_max_bytes: 1 << 30,
         sync_max_age: Duration::from_secs(600),
         write_wait_timeout: Duration::from_secs(5),
+        // Whole fetches as before the read cache; the read cache tests
+        // turn the cache on.
+        whole_fetch: true,
+        read_cache: ReadCacheConfig::OFF,
     }
 }
 

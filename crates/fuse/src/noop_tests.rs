@@ -22,7 +22,7 @@ use tierfs_core::*;
 use tierfs_meta::SqliteMeta;
 use tierfs_metrics::Metrics;
 use tierfs_store::LocalDirStore;
-use tierfs_tier::{Tier, TierConfig};
+use tierfs_tier::{ReadCacheConfig, Tier, TierConfig};
 
 use crate::TierFs;
 
@@ -154,6 +154,10 @@ fn setup(state: State) -> Fx {
         sync_max_bytes: 1 << 30,
         sync_max_age: Duration::from_secs(600),
         write_wait_timeout: Duration::from_secs(5),
+        // The defaults of the daemon: no whole fetches on reads, and the
+        // read cache on. One read of a chunk keeps nothing in L1.
+        whole_fetch: false,
+        read_cache: ReadCacheConfig::default(),
     };
     let metrics = Arc::new(Metrics::new());
     let tier = Tier::with_metrics(

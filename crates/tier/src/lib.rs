@@ -508,9 +508,11 @@ mod admission;
 mod chunked;
 #[cfg(any(test, feature = "test-hooks"))]
 mod hooks;
+mod readcache;
 
 use admission::{AdmitRule, BlobInfo, Episodes, Note, Reason};
 use chunked::ChunkCell;
+use readcache::{CacheJob, ReadCache, SeqTrack};
 
 /// Buffer size for whole-blob copies (upload, fetch, copy on write).
 const COPY_BUF: usize = 1 << 20;
@@ -651,6 +653,56 @@ pub struct TierConfig {
     pub sync_max_age: Duration,
     /// How long a write waits for L1 space before it fails.
     pub write_wait_timeout: Duration,
+    /// Reads fetch whole blobs by the episode and byte rules
+    /// (`episode_gap`, `admit_window`, `admit_bytes`). Off: only blobs that
+    /// a pinned inode uses are fetched whole on reads.
+    pub whole_fetch: bool,
+    /// The read cache: chunks that reads keep in L1 (see "Read cache" in
+    /// the crate docs).
+    pub read_cache: ReadCacheConfig,
+}
+
+/// How much L1 the read cache may take.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CacheMax {
+    Bytes(u64),
+    /// A fraction of the total size of the L1 filesystem, in [0, 1].
+    Fraction(f64),
+}
+
+/// Tuning of the read cache (see "Read cache" in the crate docs).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReadCacheConfig {
+    /// L1 space for the cached chunks: three quarters for chunks a second
+    /// read admitted, one quarter for chunks read ahead. 0 turns the cache
+    /// and the read-ahead off.
+    pub max: CacheMax,
+    /// A second read of a chunk admits it only within this time after the
+    /// first one.
+    pub window: Duration,
+    /// Chunks read ahead of a sequential reader. 0: none.
+    pub prefetch_chunks: u32,
+}
+
+impl ReadCacheConfig {
+    /// No read cache and no read-ahead: reads from L2 leave nothing in L1.
+    pub const OFF: ReadCacheConfig = ReadCacheConfig {
+        max: CacheMax::Bytes(0),
+        window: Duration::from_secs(3600),
+        prefetch_chunks: 0,
+    };
+}
+
+impl Default for ReadCacheConfig {
+    /// A tenth of the L1 filesystem, a window of one hour, two chunks of
+    /// read-ahead.
+    fn default() -> Self {
+        ReadCacheConfig {
+            max: CacheMax::Fraction(0.1),
+            window: Duration::from_secs(3600),
+            prefetch_chunks: 2,
+        }
+    }
 }
 
 /// What a whole-blob upload (`Tier::upload_one`) did.
@@ -739,10 +791,32 @@ struct SpaceCache {
     l2_failing: bool,
 }
 
+/// A job of the fetch workers.
+enum FetchWork {
+    /// A fetch or a fill of a whole blob (`background_fetch`).
+    Fetch(BlobId),
+    /// A fill of the read cache.
+    Cache(CacheJob),
+}
+
+impl FetchQueue {
+    /// The next job: fetches first.
+    fn next_work(&mut self) -> Option<FetchWork> {
+        if let Some(id) = self.queue.pop_front() {
+            self.queued.remove(&id);
+            return Some(FetchWork::Fetch(id));
+        }
+        self.cache.pop_front().map(FetchWork::Cache)
+    }
+}
+
 #[derive(Default)]
 struct FetchQueue {
     queue: VecDeque<BlobId>,
     queued: HashSet<BlobId>,
+    /// Fills of the read cache. The fetch workers take them when no fetch
+    /// waits.
+    cache: VecDeque<CacheJob>,
 }
 
 /// State shared by all handles of one inode (or owned by a single handle
@@ -901,6 +975,10 @@ pub struct Tier {
     /// Read episodes of blobs read from L2, for the admission of
     /// whole-blob fetches. A leaf lock, only taken on the L2 read path.
     episodes: Mutex<Episodes>,
+    /// The read cache (module `readcache`). A leaf lock.
+    read_cache: Mutex<ReadCache>,
+    /// The last id given to a run of reads (`SeqTrack`).
+    runs: AtomicU64,
     /// Added to the clock of the episode map (tests only).
     #[cfg(test)]
     clock_skew: AtomicU64,
@@ -1495,6 +1573,10 @@ struct BusyEntry {
     /// an eviction once the claim is released. Its release bumps
     /// `sync_gen`.
     synced: bool,
+    /// The holder leaves L2 current (a fill of the read cache): readers
+    /// that find the blob out of L1 read L2 at once instead of waiting
+    /// for the claim (`non_fetch_claim_held`).
+    reads_ok: bool,
 }
 
 /// Why a read admits its blob, from `Tier::note_read`.
@@ -1528,6 +1610,8 @@ struct L2Read {
     /// The rule label for the read metrics of a read the coverage tracker
     /// does not cover (a direct L2 read without a fetch).
     rule: Option<RuleLabel>,
+    /// Served through a whole-blob fetch: the read cache leaves it alone.
+    fetched: bool,
 }
 
 /// What `Tier::fetch_or_start` found.
@@ -1608,9 +1692,11 @@ impl Tier {
                 episode_gap: cfg.episode_gap,
                 admit_window: cfg.admit_window,
                 admit_bytes: cfg.admit_bytes,
+                whole: cfg.whole_fetch,
             },
             EPISODE_CAPACITY,
         ));
+        let window = cfg.read_cache.window;
         Arc::new_cyclic(|this| Tier {
             this: this.clone(),
             meta,
@@ -1629,6 +1715,8 @@ impl Tier {
             repair: Mutex::new(HashMap::new()),
             fetch_gen: AtomicU64::new(0),
             episodes,
+            read_cache: Mutex::new(ReadCache::new(window)),
+            runs: AtomicU64::new(0),
             #[cfg(test)]
             clock_skew: AtomicU64::new(0),
             metrics,
@@ -2467,6 +2555,12 @@ impl Tier {
         }
         m.set_open_handles(self.open_handles());
         m.set_unsynced_bytes(self.unsynced_total.load(Ordering::SeqCst));
+        let (reused, ahead) = if self.cache_on() {
+            self.cache_budgets()
+        } else {
+            (0, 0)
+        };
+        m.set_read_cache(self.cache_bytes(), reused + ahead);
         m.update_resident_gauges();
     }
 
@@ -2521,6 +2615,7 @@ impl Tier {
             write,
             writer: AtomicBool::new(false),
             last_access: Mutex::new(Instant::now()),
+            seq: Mutex::new(SeqTrack::default()),
         };
         drop(handle.ready(false)?);
         if let Err(e) = self.meta.record_access(id, SystemTime::now()) {
@@ -2909,6 +3004,7 @@ impl Tier {
             }
         }
         lock(&self.evict_retry).remove(&id);
+        self.cache_forget_blob(id);
         if let Some(m) = &self.metrics {
             m.forget(id);
         }
@@ -2926,6 +3022,7 @@ impl Tier {
                 fetch: None,
                 starting: false,
                 synced: false,
+                reads_ok: false,
             },
         );
         Claim {
@@ -2977,6 +3074,18 @@ impl Tier {
             return None;
         }
         Some(self.new_claim(&mut busy, id))
+    }
+
+    /// Readers need not wait for `claim` (see `BusyEntry::reads_ok`).
+    fn allow_reads(&self, claim: &Claim<'_>) {
+        let mut busy = lock(&self.busy);
+        if let Some(e) = busy.get_mut(&claim.id) {
+            if Arc::ptr_eq(&e.cancel, &claim.cancel) {
+                e.reads_ok = true;
+            }
+        }
+        drop(busy);
+        self.busy_cv.notify_all();
     }
 
     /// The claim of `id` for a fill (`fill_l1`): waits for the holder
@@ -3128,13 +3237,27 @@ impl Tier {
     fn non_fetch_claim_held(&self, id: BlobId) -> bool {
         lock(&self.busy)
             .get(&id)
-            .is_some_and(|e| e.fetch.is_none() && !e.starting)
+            .is_some_and(|e| e.fetch.is_none() && !e.starting && !e.reads_ok)
     }
 
     /// Waits until the claim of `id` is released or turns into a fetch.
     fn wait_claim_change(&self, id: BlobId) {
+        self.wait_claim(id, false)
+    }
+
+    /// A reader's `wait_claim_change`: it also ends when the claim lets
+    /// readers through (`BusyEntry::reads_ok`).
+    fn wait_claim_for_read(&self, id: BlobId) {
+        self.wait_claim(id, true)
+    }
+
+    fn wait_claim(&self, id: BlobId, read: bool) {
         let mut busy = lock(&self.busy);
-        while busy.get(&id).is_some_and(|e| e.fetch.is_none()) && !self.stopping() {
+        while busy
+            .get(&id)
+            .is_some_and(|e| e.fetch.is_none() && !(read && e.reads_ok))
+            && !self.stopping()
+        {
             busy = self
                 .busy_cv
                 .wait_timeout(busy, FETCH_WAIT)
@@ -3723,7 +3846,9 @@ impl Tier {
                 }
                 self.fetch_gen.fetch_add(1, Ordering::SeqCst);
                 // In L1 now, whoever started the fetch: forget its episodes.
+                // Its chunks are whole-blob data, none of them cached.
                 lock(&self.episodes).admitted(id);
+                self.cache_forget_blob(id);
                 // The commit replaced an L1 file whose delete failed after
                 // an earlier eviction: nothing is left to delete.
                 lock(&self.evict_retry).remove(&id);
@@ -3797,6 +3922,7 @@ impl Tier {
             n,
             layer: Layer::L2,
             rule,
+            fetched: false,
         }))
     }
 
@@ -3824,6 +3950,7 @@ impl Tier {
                     n,
                     layer,
                     rule: None,
+                    fetched: true,
                 }));
             }
             Ok(None) => {
@@ -3850,6 +3977,7 @@ impl Tier {
             n,
             layer: Layer::L2,
             rule: None,
+            fetched: true,
         }))
     }
 
@@ -3893,22 +4021,31 @@ impl Tier {
 
     fn fetch_loop(&self) {
         loop {
-            let id = {
+            let work = {
                 let mut q = lock(&self.fetch);
                 loop {
                     if self.stopping() {
                         return;
                     }
-                    if let Some(id) = q.queue.pop_front() {
-                        q.queued.remove(&id);
-                        break id;
+                    if let Some(w) = q.next_work() {
+                        break w;
                     }
                     q = self.fetch_cv.wait(q).unwrap_or_else(|e| e.into_inner());
                 }
             };
-            if let Err(e) = self.background_fetch(id) {
-                warn!("tier: background fetch of {id} failed: {e}");
+            self.run_work(work);
+        }
+    }
+
+    /// Runs a job of the fetch workers.
+    fn run_work(&self, work: FetchWork) {
+        match work {
+            FetchWork::Fetch(id) => {
+                if let Err(e) = self.background_fetch(id) {
+                    warn!("tier: background fetch of {id} failed: {e}");
+                }
             }
+            FetchWork::Cache(job) => self.run_cache_job(job),
         }
     }
 
@@ -4394,6 +4531,8 @@ impl Tier {
         // Not in `evict_to`: `make_room` runs that under `reserving`, and a
         // delete waits for the blob's claim.
         self.retry_deletes();
+        // The read cache keeps to its budget also when nothing fills it.
+        self.trim_read_cache();
         // Writes that wait for space count as used space.
         let waiting = self.space_needed.load(Ordering::SeqCst);
         self.evict_to(self.cfg.min_free, self.cfg.target_free, waiting)
@@ -4471,6 +4610,11 @@ impl Tier {
                     debug!("tier: eviction of {} skipped, open for writing", c.id);
                     continue;
                 }
+                // Its chunks in L1 are all cached: they leave chunk by
+                // chunk, least recently read first, in the next stage.
+                if self.cache_only(c.id) {
+                    continue;
+                }
                 let Some(claim) = self.try_claim(c.id) else {
                     continue;
                 };
@@ -4490,6 +4634,11 @@ impl Tier {
         }
         if evicted > 0 {
             self.space_freed();
+        }
+        // Then the chunks of the read cache, least recently read first.
+        if free < target_i && !self.stopping() {
+            self.punch_cache_for_space(target_i, extra);
+            free = self.free_after(extra)?;
         }
         // Second stage: uploaded chunks of blobs that stay in L1.
         if free < target_i && !self.stopping() {
@@ -4567,8 +4716,10 @@ impl Tier {
             self.fetch_gen.fetch_add(1, Ordering::SeqCst);
             return Ok(false);
         }
-        // Without an L1 copy there is nothing to keep space for.
+        // Without an L1 copy there is nothing to keep space for, and no
+        // chunk of it is cached.
         self.clamp_reservation(id, 0);
+        self.cache_forget_blob(id);
         // From here on reads go to L2: the blob counts as evicted for the
         // metrics even if the delete below fails (see the crate docs).
         if let Some(m) = &self.metrics {
@@ -4750,6 +4901,8 @@ pub struct Handle {
     writer: AtomicBool,
     /// Last `record_access` by this handle.
     last_access: Mutex<Instant>,
+    /// The runs of this handle's reads, for the read cache.
+    seq: Mutex<SeqTrack>,
 }
 
 impl Handle {
@@ -4804,7 +4957,7 @@ impl Handle {
                 // holds older bytes. Wait for the claim to end and check
                 // again (see the crate docs on eviction of open blobs).
                 drop(st);
-                tier.wait_claim_change(id);
+                tier.wait_claim_for_read(id);
                 attempts -= 1;
                 continue;
             }
@@ -4858,25 +5011,33 @@ impl Handle {
     pub fn read_at(&self, buf: &mut [u8], off: u64) -> Result<usize> {
         let mut direct = false;
         loop {
-            let (file, id, on_l2) = {
+            let (file, id, on_l2, cell) = {
                 let mut st = self.ready(false)?;
                 if st.layer == Layer::L2 && !self.tier.maybe_switch_to_l1(&mut st)? {
                     let id = st.id;
                     drop(st);
-                    self.tier.wait_claim_change(id);
+                    self.tier.wait_claim_for_read(id);
                     continue;
                 }
                 let file = st.file.clone().ok_or(Error::NotFound)?;
-                (file, st.id, st.layer == Layer::L2)
+                (file, st.id, st.layer == Layer::L2, st.chunks.clone())
             };
             if !on_l2 {
                 let n = file.read_at(buf, off)?;
                 self.after_read(id, Layer::L1, off, n, None);
+                if let Some(cell) = &cell {
+                    self.cache_after_read(id, cell, off, n, None);
+                }
                 return Ok(n);
             }
             match self.tier.read_through(id, &*file, buf, off, direct)? {
                 Some(r) => {
                     self.after_read(id, r.layer, off, r.n, r.rule);
+                    if !r.fetched && r.n > 0 && self.tier.cache_on() {
+                        if let Ok(cell) = self.tier.chunk_cell(id) {
+                            self.cache_after_read(id, &cell, off, r.n, r.rule);
+                        }
+                    }
                     return Ok(r.n);
                 }
                 // The fetch ended: look for the L1 copy once, then read L2
@@ -4884,6 +5045,29 @@ impl Handle {
                 None => direct = true,
             }
         }
+    }
+
+    /// The read cache's part of a read of `n` bytes at `off` of blob `id`
+    /// (`Tier::cache_note`): the handle's run of reads, then hits, misses
+    /// and the fills they earn. One atomic check for a blob whole in L1
+    /// without cached chunks.
+    fn cache_after_read(
+        &self,
+        id: BlobId,
+        cell: &ChunkCell,
+        off: u64,
+        n: usize,
+        rule: Option<RuleLabel>,
+    ) {
+        if n == 0
+            || !self.tier.cache_on()
+            || (cell.holes.load(Ordering::SeqCst) == 0 && !cell.cached.load(Ordering::SeqCst))
+        {
+            return;
+        }
+        let now = self.tier.episode_now();
+        let access = lock(&self.seq).note(off, n as u64, now, || self.tier.next_run());
+        self.tier.cache_note(id, cell, off, n as u64, access, rule);
     }
 
     /// Metrics and the throttled `record_access` of a read. `rule` is set
