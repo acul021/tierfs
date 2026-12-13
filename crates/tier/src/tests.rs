@@ -4725,6 +4725,7 @@ fn failed_l2_reopen_fails_the_read_instead_of_serving_old_bytes() {
 
 mod chunks;
 mod noop;
+mod readcache;
 mod slots;
 mod sync;
 

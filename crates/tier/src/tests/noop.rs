@@ -92,6 +92,10 @@ fn noop_cfg(state: State) -> TierConfig {
         // cover the other case.
         admit_bytes: u64::MAX,
         admit_window: Duration::ZERO,
+        // The defaults of the daemon: no whole fetches on reads, and the
+        // read cache on. One read of a chunk keeps nothing in L1.
+        whole_fetch: false,
+        read_cache: ReadCacheConfig::default(),
         upload_delay: if state == State::Fresh {
             Duration::from_secs(3600)
         } else {

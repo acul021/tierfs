@@ -1,0 +1,433 @@
+//! Tests of the read cache: chunks that reads keep in L1, their admission
+//! on a second read, the budget and LRU order, the read-ahead of
+//! sequential readers, and how cached chunks meet writes, uploads, sync
+//! points and evictions.
+
+use super::*;
+use crate::readcache::{Class, CORRELATED};
+use tierfs_metrics::Metrics;
+
+const C: u64 = tierfs_core::CHUNK_SIZE;
+const CU: usize = C as usize;
+const INO: Ino = 3;
+const ID: BlobId = BlobId(0x5c);
+const INO2: Ino = 4;
+const ID2: BlobId = BlobId(0x5d);
+
+fn pattern(n: usize, seed: u8) -> Vec<u8> {
+    (0..n)
+        .map(|i| (i as u8).wrapping_mul(29).wrapping_add(seed) | 1)
+        .collect()
+}
+
+/// A config with the read cache on: `max` bytes, `prefetch` chunks of
+/// read-ahead, and no whole fetches on reads.
+fn cache_cfg(max: u64, prefetch: u32) -> TierConfig {
+    TierConfig {
+        whole_fetch: false,
+        read_cache: ReadCacheConfig {
+            max: CacheMax::Bytes(max),
+            window: Duration::from_secs(3600),
+            prefetch_chunks: prefetch,
+        },
+        ..cfg()
+    }
+}
+
+/// An engine with metrics whose L1 is sparse (`set_len` allocates nothing,
+/// like a real filesystem).
+fn cache_env(max: u64, prefetch: u32, l1_total: u64) -> (Env, Arc<Metrics>) {
+    let meta = Arc::new(FakeMeta::default());
+    let l1 = MemStore::new(l1_total);
+    l1.s.sparse.store(true, Ordering::SeqCst);
+    let l2 = MemStore::new(1 << 40);
+    let m = Arc::new(Metrics::new());
+    let tier = Tier::with_metrics(
+        meta.clone() as Arc<dyn MetaStore>,
+        l1.clone() as Arc<dyn BlobStore>,
+        Some(l2.clone() as Arc<dyn BlobStore>),
+        cache_cfg(max, prefetch),
+        Some(Arc::clone(&m)),
+    );
+    (Env { tier, meta, l1, l2 }, m)
+}
+
+/// A tiered file whose blob is only in L2 (evicted).
+fn evicted_file(e: &Env, ino: Ino, id: BlobId, len: usize, seed: u8) -> Vec<u8> {
+    let data = pattern(len, seed);
+    e.l2.put(id, &data);
+    e.meta.add_blob(id, len as u64, false, true, false, 0);
+    e.meta.add_inode(ino, id, Policy::Tiered);
+    data
+}
+
+fn read_range(h: &Handle, off: u64, len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    let mut done = 0;
+    while done < len {
+        let n = h
+            .read_at(&mut buf[done..], off + done as u64)
+            .expect("read");
+        if n == 0 {
+            break;
+        }
+        done += n;
+    }
+    buf.truncate(done);
+    buf
+}
+
+/// Moves the clock of the read cache on, so the next read of a chunk is
+/// another access than the last one.
+fn later(e: &Env) {
+    e.tier
+        .clock_skew
+        .fetch_add((CORRELATED * 2).as_nanos() as u64, Ordering::SeqCst);
+}
+
+/// Reads 4 KiB in the middle of each chunk of `chunks` through `h`, checks
+/// the bytes, and runs the fills the reads queued.
+fn touch(e: &Env, h: &Handle, data: &[u8], chunks: &[u64]) {
+    for &c in chunks {
+        let off = c * C + C / 2;
+        let got = read_range(h, off, 4096);
+        assert_eq!(got, data[off as usize..off as usize + 4096], "chunk {c}");
+    }
+    e.tier.test_fetch_pass().expect("fetch pass");
+}
+
+/// Two accesses of each chunk of `chunks`: they are cached afterwards.
+fn cache_chunks(e: &Env, h: &Handle, data: &[u8], chunks: &[u64]) {
+    touch(e, h, data, chunks);
+    later(e);
+    touch(e, h, data, chunks);
+    later(e);
+}
+
+fn l1_bits(e: &Env, id: BlobId) -> Vec<bool> {
+    let m = e.meta.map(id);
+    (0..m.count()).map(|i| m.l1.get(i)).collect()
+}
+
+/// The value of a series without labels, or the sum over the `rule`
+/// labels of a counter (`name` without the braces).
+fn value(m: &Metrics, name: &str) -> u64 {
+    let text = m.encode().expect("encode");
+    text.lines()
+        .filter_map(|l| {
+            let (series, v) = l.rsplit_once(' ')?;
+            (series == name || series.strip_prefix(name)?.starts_with('{')).then_some(v)
+        })
+        .map(|v| v.parse::<u64>().expect("value"))
+        .sum()
+}
+
+fn class(e: &Env, id: BlobId, chunk: u64) -> Option<Class> {
+    lock(&e.tier.read_cache).class_of(id, chunk)
+}
+
+#[test]
+fn scattered_reads_become_l1_hits_after_the_second_access() {
+    let (e, m) = cache_env(64 * C, 0, 1 << 40);
+    let data = evicted_file(&e, INO, ID, 4 * CU + 1000, 1);
+    let h = e.tier.open_ino(INO, false).expect("open");
+    // First access: served from L2, nothing in L1.
+    touch(&e, &h, &data, &[1, 3]);
+    assert!(!e.l1.has(ID), "a first read keeps nothing");
+    // The same reads again at once: the same access (correlated).
+    touch(&e, &h, &data, &[1, 3]);
+    assert!(!e.l1.has(ID));
+    // A second access later: admitted, the chunks go into a sparse L1 file.
+    later(&e);
+    touch(&e, &h, &data, &[1, 3]);
+    assert_eq!(l1_bits(&e, ID), vec![false, true, false, true, false]);
+    let map = e.meta.map(ID);
+    assert!(!map.is_dirty(), "cached chunks are clean");
+    assert!(map.in_l2());
+    assert_eq!(class(&e, ID, 1), Some(Class::Reused));
+    assert_eq!(e.l1.punched(ID), 2 * C + 1000, "only two chunks take space");
+    assert_eq!(value(&m, "tierfs_read_cache_admitted_chunks_total"), 2);
+    // From now on the chunks come from L1, whatever the handle.
+    let reads = e.l2.reads();
+    let h2 = e.tier.open_ino(INO, false).expect("open");
+    touch(&e, &h2, &data, &[1, 3]);
+    touch(&e, &h, &data, &[1, 3]);
+    assert_eq!(e.l2.reads(), reads, "served from L1");
+    assert_eq!(value(&m, "tierfs_read_cache_hit_bytes_total"), 4 * 4096);
+    // Chunks not cached still come from L2, and the whole file reads back.
+    assert_eq!(read_range(&h, 0, data.len()), data);
+    assert!(e.l2.reads() > reads);
+    assert!(value(&m, "tierfs_read_cache_miss_bytes_total") > 0);
+}
+
+#[test]
+fn a_single_sequential_pass_does_not_evict_hot_chunks() {
+    // Three chunks for reused chunks, one for chunks read ahead.
+    let (e, _m) = cache_env(4 * C, 1, 1 << 40);
+    let hot = evicted_file(&e, INO, ID, 2 * CU, 1);
+    let h = e.tier.open_ino(INO, false).expect("open");
+    cache_chunks(&e, &h, &hot, &[0, 1]);
+    assert_eq!(l1_bits(&e, ID), vec![true, true]);
+    // One pass over a file of eight chunks, in reads of 1 MiB.
+    let big = evicted_file(&e, INO2, ID2, 8 * CU, 2);
+    let s = e.tier.open_ino(INO2, false).expect("open");
+    let mut off = 0;
+    while off < big.len() {
+        let got = read_range(&s, off as u64, 1 << 20);
+        assert_eq!(got, big[off..off + (1 << 20)]);
+        off += 1 << 20;
+        e.tier.test_fetch_pass().expect("fetch pass");
+    }
+    // The hot chunks are still cached.
+    assert_eq!(l1_bits(&e, ID), vec![true, true]);
+    assert_eq!(class(&e, ID, 0), Some(Class::Reused));
+    assert_eq!(class(&e, ID, 1), Some(Class::Reused));
+    // The pass admitted nothing; what it read ahead stays in its budget.
+    let rc = lock(&e.tier.read_cache);
+    assert_eq!(rc.bytes(Class::Reused), 2 * C);
+    assert!(rc.bytes(Class::Ahead) <= C, "{}", rc.bytes(Class::Ahead));
+    drop(rc);
+    assert!((0..8).all(|c| class(&e, ID2, c) != Some(Class::Reused)));
+    // The hot chunks are still hits.
+    let reads = e.l2.reads();
+    touch(&e, &h, &hot, &[0, 1]);
+    assert_eq!(e.l2.reads(), reads);
+}
+
+#[test]
+fn a_sequential_reader_gets_chunks_ahead_and_a_random_one_does_not() {
+    let (e, m) = cache_env(64 * C, 2, 1 << 40);
+    let big = evicted_file(&e, INO, ID, 10 * CU, 3);
+    // Random 4 KiB reads all over the file, each once: no read-ahead, no
+    // fill, no L1 file.
+    let r = e.tier.open_ino(INO, false).expect("open");
+    for i in [7u64, 2, 9, 0, 5, 3, 8, 1, 6, 4] {
+        let off = i * C + 4096 * i;
+        assert_eq!(
+            read_range(&r, off, 4096),
+            big[off as usize..off as usize + 4096]
+        );
+    }
+    assert_eq!(e.tier.test_fetch_pass().expect("fetch pass"), 0);
+    assert!(!e.l1.has(ID));
+    // A sequential reader: once it read 16 MiB, the next two chunks come
+    // ahead into L1.
+    let s = e.tier.open_ino(INO, false).expect("open");
+    let mut off = 0usize;
+    while off < 4 * CU {
+        assert_eq!(
+            read_range(&s, off as u64, 1 << 20),
+            big[off..off + (1 << 20)]
+        );
+        off += 1 << 20;
+    }
+    assert_eq!(e.tier.test_fetch_pass().expect("fetch pass"), 1);
+    assert_eq!(
+        l1_bits(&e, ID),
+        vec![false, false, false, false, true, true, false, false, false, false]
+    );
+    assert_eq!(class(&e, ID, 4), Some(Class::Ahead));
+    assert_eq!(value(&m, "tierfs_prefetch_bytes_total"), 2 * C);
+    // The stream reads them from L1.
+    let reads = e.l2.reads();
+    assert_eq!(
+        read_range(&s, off as u64, 1 << 20),
+        big[off..off + (1 << 20)]
+    );
+    assert_eq!(e.l2.reads(), reads);
+    assert_eq!(value(&m, "tierfs_prefetch_hit_bytes_total"), 1 << 20);
+    // It stays a chunk read ahead: the stream itself does not reuse it.
+    assert_eq!(class(&e, ID, 4), Some(Class::Ahead));
+    // Another access of the chunk reuses it.
+    touch(&e, &r, &big, &[4]);
+    assert_eq!(class(&e, ID, 4), Some(Class::Reused));
+}
+
+#[test]
+fn the_budget_keeps_the_least_recently_used_chunks_out() {
+    // Two chunks of budget, no read-ahead.
+    let (e, m) = cache_env(2 * C, 0, 1 << 40);
+    let data = evicted_file(&e, INO, ID, 4 * CU, 4);
+    let h = e.tier.open_ino(INO, false).expect("open");
+    cache_chunks(&e, &h, &data, &[0, 1]);
+    assert_eq!(l1_bits(&e, ID), vec![true, true, false, false]);
+    // A hit on chunk 0 makes chunk 1 the least recently used.
+    touch(&e, &h, &data, &[0]);
+    cache_chunks(&e, &h, &data, &[2]);
+    assert_eq!(l1_bits(&e, ID), vec![true, false, true, false]);
+    assert_eq!(e.tier.cache_bytes(), 2 * C);
+    assert_eq!(value(&m, "tierfs_read_cache_evicted_chunks_total"), 1);
+    assert_eq!(e.l1.punched(ID), 2 * C, "chunks 1 and 3 hold no space");
+    // Chunk 1 reads back from L2.
+    let reads = e.l2.reads();
+    touch(&e, &h, &data, &[1]);
+    assert!(e.l2.reads() > reads);
+    assert_eq!(read_range(&h, 0, data.len()), data);
+    e.tier.update_gauges();
+    assert_eq!(value(&m, "tierfs_read_cache_bytes"), 2 * C);
+    assert_eq!(value(&m, "tierfs_read_cache_budget_bytes"), 2 * C);
+}
+
+#[test]
+fn space_pressure_punches_cached_chunks_and_reads_go_back_to_l2() {
+    let (e, _m) = cache_env(64 * C, 0, 100 * C);
+    let data = evicted_file(&e, INO, ID, 4 * CU, 5);
+    let h = e.tier.open_ino(INO, false).expect("open");
+    cache_chunks(&e, &h, &data, &[0, 2, 3]);
+    touch(&e, &h, &data, &[0, 3]);
+    assert_eq!(l1_bits(&e, ID), vec![true, false, true, true]);
+    // The first stage leaves the blob to the read cache, which punches its
+    // least recently read chunk: one chunk frees enough.
+    let free = e.l1.space().unwrap().free;
+    assert_eq!(e.tier.evict_to(free + 1, free + 1, 0).unwrap(), 0);
+    assert_eq!(l1_bits(&e, ID), vec![true, false, false, true]);
+    assert!(e.l1.has(ID));
+    assert_eq!(read_range(&h, 0, data.len()), data);
+    // Everything: the last chunk takes the blob out of L1 whole.
+    e.tier.test_evict_all().unwrap();
+    assert!(!e.l1.has(ID), "L1 file deleted");
+    assert_eq!(l1_bits(&e, ID), vec![false; 4]);
+    assert_eq!(e.tier.cache_bytes(), 0);
+    let reads = e.l2.reads();
+    assert_eq!(read_range(&h, 0, data.len()), data);
+    assert!(e.l2.reads() > reads);
+    assert_eq!(lock(&h.state.st).layer, Layer::L2);
+    // And it can be cached again.
+    cache_chunks(&e, &h, &data, &[1]);
+    assert_eq!(l1_bits(&e, ID), vec![false, true, false, false]);
+    assert_eq!(read_range(&h, 0, data.len()), data);
+}
+
+#[test]
+fn cached_chunks_are_never_dirty_and_never_uploaded() {
+    let (e, _m) = cache_env(64 * C, 2, 1 << 40);
+    let data = evicted_file(&e, INO, ID, 6 * CU, 6);
+    let l2_writes = count_l2_writes(&e);
+    let h = e.tier.open_ino(INO, false).expect("open");
+    cache_chunks(&e, &h, &data, &[0, 1]);
+    // And some read ahead.
+    let mut off = 0;
+    while off < 5 * CU {
+        read_range(&h, off as u64, 1 << 20);
+        off += 1 << 20;
+    }
+    e.tier.test_fetch_pass().unwrap();
+    let map = e.meta.map(ID);
+    assert!(map.l1.count_ones() >= 3, "{:?}", l1_bits(&e, ID));
+    assert!(!map.is_dirty());
+    assert!(!e.meta.state(ID).dirty);
+    e.tier.test_upload_pass().unwrap();
+    e.tier.sync_pending(tierfs_metrics::SyncReason::Fsync, true);
+    assert_eq!(l2_writes.load(Ordering::SeqCst), 0, "nothing uploaded");
+    assert_eq!(e.l2.get(ID).unwrap(), data);
+}
+
+/// Counts the data writes to L2.
+fn count_l2_writes(e: &Env) -> Arc<AtomicUsize> {
+    let n = Arc::new(AtomicUsize::new(0));
+    let n2 = Arc::clone(&n);
+    *lock(&e.l2.s.on_write) = Some(Box::new(move |_| {
+        n2.fetch_add(1, Ordering::SeqCst);
+    }));
+    n
+}
+
+#[test]
+fn a_write_into_a_cached_chunk_is_uploaded_and_synced_before_a_punch() {
+    let (e, _m) = cache_env(64 * C, 0, 1 << 40);
+    let mut data = evicted_file(&e, INO, ID, 3 * CU, 7);
+    let h = e.tier.open_ino(INO, false).expect("open");
+    cache_chunks(&e, &h, &data, &[0, 1]);
+    let w = e.tier.open_ino(INO, true).expect("open writer");
+    w.write_at(b"written", C + 10).expect("write");
+    data[CU + 10..CU + 17].copy_from_slice(b"written");
+    let map = e.meta.map(ID);
+    assert!(map.dirty.get(1), "the write makes the chunk dirty");
+    assert!(!map.dirty.get(0));
+    // A dirty chunk is not the cache's to punch, and nothing of a blob
+    // with a writer is.
+    assert_eq!(e.tier.punch_cache_for_space(i128::MAX, 0), 0);
+    drop(w);
+    assert_eq!(e.tier.punch_cache_for_space(i128::MAX, 0), 1);
+    assert_eq!(l1_bits(&e, ID), vec![false, true, false]);
+    assert_eq!(read_range(&h, 0, data.len()), data);
+    // The slots go up in place; the evictor's pass runs the sync point
+    // first, and only then the chunk may leave L1.
+    e.tier.test_upload_pass().unwrap();
+    e.tier.test_evict_all().unwrap();
+    assert!(!e.meta.map(ID).is_dirty());
+    assert_eq!(e.l2.get(ID).unwrap(), data, "the write is in L2");
+    assert!(!e.l1.has(ID));
+    assert_eq!(read_range(&h, 0, data.len()), data);
+}
+
+#[test]
+fn the_undo_of_an_eviction_keeps_the_cached_chunks() {
+    let (e, _m) = cache_env(64 * C, 0, 1 << 40);
+    let data = evicted_file(&e, INO, ID, 3 * CU, 8);
+    let h = e.tier.open_ino(INO, false).expect("open");
+    cache_chunks(&e, &h, &data, &[1]);
+    // A writer registers in the window of the whole eviction that takes
+    // the last cached chunk: the eviction undoes itself.
+    set_layers_hook(&e, |tier, id, u, phase| {
+        if phase == Phase::After && u.in_l1 == Some(false) {
+            tier.register(id, 1, 1);
+        }
+        Ok(())
+    });
+    e.tier.test_evict_all().unwrap();
+    *lock(&e.tier.layers_hook) = None;
+    let _ = e.tier.unregister(ID, 1, 1);
+    assert_eq!(l1_bits(&e, ID), vec![false, true, false]);
+    assert_eq!(class(&e, ID, 1), Some(Class::Reused));
+    let reads = e.l2.reads();
+    touch(&e, &h, &data, &[1]);
+    assert_eq!(e.l2.reads(), reads, "still served from L1");
+    // Without the writer the next pass takes it.
+    e.tier.test_evict_all().unwrap();
+    assert!(!e.l1.has(ID));
+    assert_eq!(read_range(&h, 0, data.len()), data);
+}
+
+#[test]
+fn pinned_files_are_not_cached_and_whole_fetches_skip_cached_chunks() {
+    let (e, _m) = cache_env(64 * C, 0, 1 << 40);
+    let data = evicted_file(&e, INO, ID, 3 * CU, 9);
+    let h = e.tier.open_ino(INO, false).expect("open");
+    cache_chunks(&e, &h, &data, &[2]);
+    assert_eq!(l1_bits(&e, ID), vec![false, false, true]);
+    // `ensure_l1` (a write, the pin thread) fills only the missing chunks.
+    let l2_bytes = e.l2.read_bytes();
+    e.tier.ensure_l1(ID).unwrap();
+    assert_eq!(e.l2.read_bytes() - l2_bytes, 2 * C);
+    assert!(e.meta.state(ID).in_l1);
+    assert_eq!(read_range(&h, 0, data.len()), data);
+    // A pinned file: never cached, and its chunk is not the cache's.
+    e.meta.set_policy(INO, Policy::Pinned);
+    assert_eq!(e.tier.punch_cache_for_space(i128::MAX, 0), 0);
+    assert!(e.meta.state(ID).in_l1);
+    assert_eq!(e.tier.cache_bytes(), 0);
+    let other = evicted_file(&e, INO2, ID2, 2 * CU, 10);
+    e.meta.set_policy(INO2, Policy::Pinned);
+    let p = e.tier.open_ino(INO2, false).expect("open");
+    cache_chunks(&e, &p, &other, &[0]);
+    // Fetched whole on its first read (the pin rule), never cached.
+    assert!(e.meta.state(ID2).in_l1);
+    assert!(!lock(&e.tier.read_cache).is_cached(ID2, 0));
+}
+
+#[test]
+fn a_fill_creates_no_l1_file_without_room() {
+    // L1 of 2 chunks with min_free of 1.5 chunks: no room for a chunk.
+    let mut c = cache_cfg(64 * C, 0);
+    c.min_free = C + C / 2;
+    c.target_free = c.min_free;
+    let e = env_with(c, true, 2 * C);
+    e.l1.s.sparse.store(true, Ordering::SeqCst);
+    let data = evicted_file(&e, INO, ID, 2 * CU, 11);
+    let h = e.tier.open_ino(INO, false).expect("open");
+    cache_chunks(&e, &h, &data, &[0]);
+    assert!(!e.l1.has(ID));
+    assert_eq!(e.tier.cache_bytes(), 0);
+    assert_eq!(read_range(&h, 0, data.len()), data);
+}
