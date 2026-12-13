@@ -445,8 +445,9 @@ start
 wait_for '[ ! -f "$L1BLOB" ]'
 wait_for '[ "$(find "$L1/blobs" -type f -size $((48 << 10))k | wc -l)" -eq 0 ]'
 stop
-# The defaults (no whole fetches, read cache on), with a small budget: 48
-# MiB for chunks read a second time, 16 MiB for chunks read ahead. Without
+# The defaults (no whole fetches, read cache on), with a small budget: 56
+# MiB for chunks read a second time, 8 MiB (one window of read-ahead) for
+# chunks read ahead. Without
 # keep_cache every open drops the kernel's page cache of the file, so each
 # pass reaches tierfs.
 TOP_EXTRA='keep_cache = false'
