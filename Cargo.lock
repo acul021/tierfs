@@ -902,7 +902,7 @@ dependencies = [
 
 [[package]]
 name = "tierfs-bin"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "env_logger",
  "fuser",
@@ -922,7 +922,7 @@ dependencies = [
 
 [[package]]
 name = "tierfs-config"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "tempfile",
@@ -932,14 +932,14 @@ dependencies = [
 
 [[package]]
 name = "tierfs-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "tierfs-crypt"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chacha20poly1305",
  "log",
@@ -951,7 +951,7 @@ dependencies = [
 
 [[package]]
 name = "tierfs-fuse"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "fuser",
  "libc",
@@ -966,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "tierfs-meta"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "getrandom 0.4.4",
  "rusqlite",
@@ -976,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "tierfs-metrics"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "prometheus-client",
@@ -985,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "tierfs-store"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "tempfile",
@@ -994,7 +994,7 @@ dependencies = [
 
 [[package]]
 name = "tierfs-tier"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "log",
