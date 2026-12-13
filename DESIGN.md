@@ -563,7 +563,9 @@ holes. A chunk enters the cache in one of two ways:
   admission queued does not run (another job holds the blob's claim, no
   room, or a full queue, see below), the chunk goes back into the
   probation map marked as admitted: its next read that is not sequential
-  queues it again, whichever access it is.
+  queues it again, whichever access it is, within `read_cache_window` of
+  the chunk's first read. So a fill that keeps being skipped stops being
+  queued once that window ends.
 - Read ahead. Each handle follows up to 32 runs of reads at once: a read
   that starts within 1 MiB of the end of a run and reads past it, or
   comes within a second of the run's last read, continues the run whose

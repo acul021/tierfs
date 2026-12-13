@@ -50,8 +50,9 @@ use tierfs_metrics::{CacheSkip, RuleLabel};
 use crate::chunked::{ChunkCell, ChunkState};
 use crate::{lock, CacheMax, Tier};
 
-/// Most chunks the probation map remembers. An entry costs about 130
-/// bytes.
+/// Most chunks the probation map remembers. An entry costs about 300
+/// bytes (its slot in the hash map and its key in the order): about 20 MB
+/// when the map is full.
 pub(crate) const PROBATION_CAPACITY: usize = 65_536;
 /// Reads of a chunk within this time after its first read count as the
 /// same access (correlated references, as 2Q calls them): a reader that
@@ -442,6 +443,10 @@ pub(crate) struct ReadCache {
     blobs: HashMap<BlobId, BlobEntry>,
     /// Chunks queued for a fill or being filled.
     pub(crate) pending: HashSet<Key>,
+    /// The time of the first read of each pending chunk that a second read
+    /// admitted: a readmission (`readmit`) keeps it, so the window ends
+    /// the retries of a fill that keeps being skipped.
+    admitted: HashMap<Key, Instant>,
 }
 
 impl ReadCache {
@@ -453,6 +458,7 @@ impl ReadCache {
             bytes: [0, 0],
             blobs: HashMap::new(),
             pending: HashSet::new(),
+            admitted: HashMap::new(),
         }
     }
 
@@ -502,7 +508,7 @@ impl ReadCache {
                         e.last = SystemTime::UNIX_EPOCH;
                     }
                     self.lists[1].demote(&k);
-                } else if !access.sequential && self.probe(k, now, access, t.blocks) {
+                } else if !access.sequential && self.probe(k, now, access, t.blocks).is_some() {
                     // A second access of other runs than the stream that
                     // brought it in: it is reused, not only read ahead.
                     if let Some(mut e) = self.lists[1].remove(&k) {
@@ -529,7 +535,8 @@ impl ReadCache {
             if access.sequential {
                 continue;
             }
-            if self.probe(k, now, access, t.blocks) {
+            if let Some(at) = self.probe(k, now, access, t.blocks) {
+                self.admitted.insert(k, at);
                 self.pending.insert(k);
                 admit.push(t.chunk);
             }
@@ -566,11 +573,11 @@ impl ReadCache {
     }
 
     /// Notes a read of chunk `k` that is not sequential, of the blocks
-    /// `blocks`, in the probation map. Returns true if the read is a second
-    /// access of the chunk (see the module docs), or the first read after
-    /// an admission whose fill did not run: the chunk is admitted, and its
-    /// entry goes.
-    fn probe(&mut self, k: Key, now: Instant, access: Access, blocks: Blocks) -> bool {
+    /// `blocks`, in the probation map. Returns the time of the chunk's first
+    /// read if the read is a second access of the chunk (see the module
+    /// docs), or the first read after an admission whose fill did not run:
+    /// the chunk is admitted, and its entry goes.
+    fn probe(&mut self, k: Key, now: Instant, access: Access, blocks: Blocks) -> Option<Instant> {
         let first = Probe {
             at: now,
             run: access.run,
@@ -580,7 +587,7 @@ impl ReadCache {
         match self.probation.get_mut(&k) {
             Some(p) if now.saturating_duration_since(p.at) > self.window => {
                 self.probation.insert(k, first);
-                false
+                None
             }
             Some(p)
                 if p.admit
@@ -588,18 +595,19 @@ impl ReadCache {
                         && now.saturating_duration_since(p.at) >= CORRELATED
                         && overlaps(&p.seen, &blocks)) =>
             {
+                let at = p.at;
                 self.probation.remove(&k);
-                true
+                Some(at)
             }
             Some(p) => {
                 for (s, b) in p.seen.iter_mut().zip(blocks) {
                     *s |= b;
                 }
-                false
+                None
             }
             None => {
                 self.insert_probe(k, first);
-                false
+                None
             }
         }
     }
@@ -612,17 +620,19 @@ impl ReadCache {
     }
 
     /// The fill of `chunks` of blob `id`, which a second read admitted, did
-    /// not run (`CacheSkip`): the next read of each of them within the
-    /// window admits it again, whichever access it is.
+    /// not run (`CacheSkip`): the next read of each of them admits it
+    /// again, whichever access it is, within the window from the chunk's
+    /// first read (`now` if that is unknown). Called before `done`.
     pub(crate) fn readmit(&mut self, id: BlobId, chunks: &[u64], now: Instant) {
         for &c in chunks {
             if self.is_cached(id, c) {
                 continue;
             }
+            let at = self.admitted.get(&(id, c)).copied().unwrap_or(now);
             self.insert_probe(
                 (id, c),
                 Probe {
-                    at: now,
+                    at,
                     run: 0,
                     seen: [0; (BLOCKS / 64) as usize],
                     admit: true,
@@ -658,6 +668,7 @@ impl ReadCache {
     pub(crate) fn done(&mut self, id: BlobId, chunks: &[u64]) {
         for &c in chunks {
             self.pending.remove(&(id, c));
+            self.admitted.remove(&(id, c));
         }
     }
 
@@ -931,10 +942,10 @@ impl Tier {
         let now = self.episode_now();
         {
             let mut rc = lock(&self.read_cache);
-            rc.done(job.id, &job.chunks);
             if skip.is_some() && job.class == Class::Reused {
                 rc.readmit(job.id, &job.chunks, now);
             }
+            rc.done(job.id, &job.chunks);
         }
         if let (Some(s), Some(m)) = (skip, &self.metrics) {
             m.read_cache_skipped(job.rule, s);
@@ -1747,6 +1758,37 @@ mod tests {
         c.done(ID, &[3]);
         // Once only.
         let n = note(&mut c, t0 + CORRELATED, acc(2), &[miss(3)], &[]);
+        assert!(n.jobs.is_empty());
+    }
+
+    #[test]
+    fn readmissions_end_with_the_window_of_the_first_read() {
+        let window = Duration::from_secs(10);
+        let mut c = ReadCache::new(window);
+        let t0 = Instant::now();
+        note(&mut c, t0, acc(1), &[miss(3)], &[]);
+        // Admitted, and its fill skipped again and again (no room): each
+        // read queues it again, until the window of the first read ends.
+        let mut at = t0 + CORRELATED;
+        let mut run = 2;
+        while at <= t0 + window {
+            let n = note(&mut c, at, acc(run), &[miss(3)], &[]);
+            assert_eq!(n.jobs.len(), 1, "at {:?}", at - t0);
+            c.readmit(ID, &[3], at);
+            c.done(ID, &[3]);
+            at += Duration::from_secs(1);
+            run += 1;
+        }
+        // Past the window: a first read again.
+        let n = note(&mut c, at, acc(run), &[miss(3)], &[]);
+        assert!(n.jobs.is_empty());
+        let n = note(
+            &mut c,
+            at + Duration::from_millis(10),
+            acc(run + 1),
+            &[miss(3)],
+            &[],
+        );
         assert!(n.jobs.is_empty());
     }
 
