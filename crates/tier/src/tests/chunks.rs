@@ -1855,7 +1855,13 @@ fn a_fetch_that_finds_dirty_chunks_at_its_end_is_dropped() {
 
 #[test]
 fn start_marks_dirty_chunks_in_l1_again() {
-    let e = env();
+    // No upload workers: with `upload_delay = 0` a worker may upload the
+    // dirty chunk between `start` and `shutdown` and clear its dirty bit,
+    // which is correct but not what this test checks. The evictor still
+    // runs its startup sweep and first pass.
+    let mut c = cfg();
+    c.upload_workers = 0;
+    let e = env_with(c, true, 1 << 40);
     let (_, new) = dirty_unmarked(&e, true);
     e.tier.start().expect("start");
     e.tier.shutdown();
