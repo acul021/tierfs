@@ -915,7 +915,11 @@ impl MetaStore for FakeMeta {
         v.truncate(limit);
         Ok(v)
     }
-    fn eviction_candidates(&self, limit: usize) -> Result<Vec<BlobState>> {
+    fn eviction_candidates(
+        &self,
+        after: Option<(SystemTime, BlobId)>,
+        limit: usize,
+    ) -> Result<Vec<BlobState>> {
         let s = lock(&self.s);
         let mut v: Vec<_> = s
             .blobs
@@ -924,9 +928,10 @@ impl MetaStore for FakeMeta {
                 let l1 = b.in_l1 || s.maps.get(&b.id).is_some_and(|m| m.l1.any());
                 b.pinned_refs == 0 && l1 && b.in_l2 && !b.dirty
             })
+            .filter(|b| after.is_none_or(|a| (b.last_access, b.id) > a))
             .cloned()
             .collect();
-        v.sort_by_key(|b| b.last_access);
+        v.sort_by_key(|b| (b.last_access, b.id));
         v.truncate(limit);
         Ok(v)
     }

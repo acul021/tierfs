@@ -4,7 +4,7 @@
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use tierfs_core::*;
 use tierfs_meta::SqliteMeta;
@@ -171,8 +171,12 @@ impl MetaStore for HookMeta {
     fn upload_candidates(&self, q: std::time::SystemTime, limit: usize) -> Result<Vec<BlobState>> {
         self.inner.upload_candidates(q, limit)
     }
-    fn eviction_candidates(&self, limit: usize) -> Result<Vec<BlobState>> {
-        self.inner.eviction_candidates(limit)
+    fn eviction_candidates(
+        &self,
+        after: Option<(SystemTime, BlobId)>,
+        limit: usize,
+    ) -> Result<Vec<BlobState>> {
+        self.inner.eviction_candidates(after, limit)
     }
     fn l1_bytes(&self) -> Result<u64> {
         self.inner.l1_bytes()
@@ -904,7 +908,7 @@ fn early_upload_while_open_then_move_to_a_tiered_path() {
     assert!(st.in_l2 && !st.dirty && st.pinned_refs == 0, "{st:?}");
     assert!(meta.early_upload_candidates(None, 10).unwrap().is_empty());
     assert_eq!(
-        meta.eviction_candidates(10)
+        meta.eviction_candidates(None, 10)
             .unwrap()
             .into_iter()
             .map(|b| b.id)

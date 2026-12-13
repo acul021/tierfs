@@ -471,8 +471,14 @@ pub trait MetaStore: Send + Sync {
     fn upload_candidates(&self, quiet_since: SystemTime, limit: usize) -> Result<Vec<BlobState>>;
     /// pinned_refs == 0, with every chunk or some chunks in L1 (a blob
     /// whose uploaded chunks were punched counts), in L2, not dirty; least
-    /// recently accessed first.
-    fn eviction_candidates(&self, limit: usize) -> Result<Vec<BlobState>>;
+    /// recently accessed first (by `last_access`, then id). With `after`,
+    /// only the candidates that come after that `(last_access, id)` in
+    /// this order: the next page.
+    fn eviction_candidates(
+        &self,
+        after: Option<(SystemTime, BlobId)>,
+        limit: usize,
+    ) -> Result<Vec<BlobState>>;
     /// Bytes of blobs in L1: the whole size of a blob in L1, and for a blob
     /// with punched chunks the bytes its L1 file still holds, which are the
     /// chunks with the `l1` bit and the dirty ones

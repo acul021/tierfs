@@ -754,7 +754,11 @@ impl MetaStore for MemMeta {
         Ok(vec![])
     }
 
-    fn eviction_candidates(&self, _limit: usize) -> Result<Vec<BlobState>> {
+    fn eviction_candidates(
+        &self,
+        _after: Option<(SystemTime, BlobId)>,
+        _limit: usize,
+    ) -> Result<Vec<BlobState>> {
         Ok(vec![])
     }
 

@@ -109,7 +109,8 @@
 //! first, after every fill and every eviction pass; and under space
 //! pressure, between the two eviction stages, those read ahead first. The
 //! first stage skips a blob whose chunks in L1 are all cached
-//! (`cache_only`) and pages past it; before it evicts a blob, the cached
+//! (`cache_only`) and pages past it (each batch of candidates after the
+//! last one of the batch before); before it evicts a blob, the cached
 //! chunks that no read hit since the blob's last access go
 //! (`punch_cache_before`). The last chunk of a blob in L1 takes the blob out
 //! whole (`evict_one`), so no L1 file without a chunk stays behind. A
@@ -2437,7 +2438,7 @@ impl Tier {
         }
         let whole: Vec<BlobState> = self
             .meta
-            .eviction_candidates(GAUGE_DIRTY_LIMIT)?
+            .eviction_candidates(None, GAUGE_DIRTY_LIMIT)?
             .into_iter()
             .filter(|c| self.open_count(c.id).writers == 0)
             .collect();
@@ -4207,10 +4208,17 @@ impl Tier {
     }
 
     fn evict_loop(&self) {
-        self.sweep_empty_l1();
+        let mut swept = false;
         while !self.stopping() {
             if let Err(e) = self.evict_pass() {
                 warn!("tier: eviction pass failed: {e}");
+            }
+            // After the first pass: the sweep reads the metadata of every
+            // L1 file, which must not hold up an eviction at start. The
+            // next pass deletes what it found.
+            if !swept {
+                swept = true;
+                self.sweep_empty_l1();
             }
             #[cfg(test)]
             self.evict_passes.fetch_add(1, Ordering::SeqCst);
@@ -4663,14 +4671,14 @@ impl Tier {
             let _ = self.sync_pending(tierfs_metrics::SyncReason::Evict, false);
         }
         let mut evicted = 0;
-        // The blobs the query returns first that stay (skipped or failed)
-        // come back in the next query: it asks for that many more.
+        // Batches of candidates, each after the last one of the batch
+        // before: the blobs that stay (skipped or failed) are not asked
+        // for again, and the pass goes on to the end of the list if it
+        // must.
         let batch = self.evict_batch();
-        let scan_max = 64 * batch;
-        let mut limit = batch;
+        let mut after = None;
         'rounds: loop {
-            let cands = self.meta.eviction_candidates(limit)?;
-            let mut gone = 0;
+            let cands = self.meta.eviction_candidates(after, batch)?;
             for c in &cands {
                 if free >= target_i || self.stopping() {
                     break 'rounds;
@@ -4698,21 +4706,16 @@ impl Tier {
                 match self.evict_one(&claim) {
                     Ok(true) => {
                         evicted += 1;
-                        gone += 1;
                         free = self.free_after(extra)?;
                     }
                     Ok(false) => {}
                     Err(e) => warn!("tier: eviction of {} failed: {e}", c.id),
                 }
             }
-            if cands.len() < limit {
-                break;
+            match cands.last() {
+                Some(c) if cands.len() >= batch => after = Some((c.last_access, c.id)),
+                _ => break,
             }
-            let stayed = cands.len() - gone;
-            if gone == 0 && limit >= scan_max {
-                break;
-            }
-            limit = (stayed + batch).min(scan_max.max(stayed + 1));
         }
         if evicted > 0 {
             self.space_freed();
@@ -4739,7 +4742,8 @@ impl Tier {
 
     /// The candidates the first eviction stage asks for at a time. It pages
     /// past the blobs it skips (busy, open for writing, or whose chunks in
-    /// L1 are all cached) in steps of this, up to 64 of them in one pass.
+    /// L1 are all cached) in steps of this, to the end of the list if it
+    /// must.
     fn evict_batch(&self) -> usize {
         #[cfg(test)]
         {
@@ -4920,8 +4924,8 @@ impl Tier {
     /// failed delete after an eviction (the retry list lives in memory), or
     /// a sparse file of the read cache whose chunk bits were not committed
     /// yet. While the engine runs, every such file goes into the list when
-    /// it comes about. Runs once, when the evictor starts: it lists L1 and
-    /// reads the state of each blob there.
+    /// it comes about. Runs once, after the evictor's first pass: it lists
+    /// L1 and reads the state of each blob there.
     fn sweep_empty_l1(&self) {
         let ids = match self.l1.list() {
             Ok(ids) => ids,

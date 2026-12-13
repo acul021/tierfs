@@ -2223,19 +2223,28 @@ impl MetaStore for SqliteMeta {
         })
     }
 
-    fn eviction_candidates(&self, limit: usize) -> Result<Vec<BlobState>> {
+    fn eviction_candidates(
+        &self,
+        after: Option<(SystemTime, BlobId)>,
+        limit: usize,
+    ) -> Result<Vec<BlobState>> {
         let mut c = self.conn()?;
         // LRU order needs the buffered access times.
         self.flush_access(&mut c)?;
+        let (at, id) = match after {
+            Some((t, id)) => (Some(to_ns(t)), Some(id_bytes(id).to_vec())),
+            None => (None, None),
+        };
         Self::read_tx(&mut c, |c| {
             let rows = c
                 .prepare_cached(&format!(
                     "{BLOB_SELECT}
                      WHERE (b.in_l1 = 1 OR b.l1_part = 1) AND b.in_l2 = 1 AND b.dirty = 0
                        AND NOT EXISTS (SELECT 1 FROM inodes i WHERE i.blob = b.id AND i.policy = 0)
+                       AND (?2 IS NULL OR (b.last_access, b.id) > (?2, ?3))
                      ORDER BY b.last_access, b.id LIMIT ?1"
                 ))?
-                .query_map([limit_i64(limit)], blob_from_row)?
+                .query_map(params![limit_i64(limit), at, id], blob_from_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows.into_iter().map(blob_state).collect())
         })

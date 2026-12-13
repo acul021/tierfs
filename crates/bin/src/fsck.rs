@@ -1203,7 +1203,11 @@ mod tests {
         ) -> Result<Vec<tierfs_core::BlobState>> {
             unimplemented!()
         }
-        fn eviction_candidates(&self, _: usize) -> Result<Vec<tierfs_core::BlobState>> {
+        fn eviction_candidates(
+            &self,
+            _: Option<(std::time::SystemTime, BlobId)>,
+            _: usize,
+        ) -> Result<Vec<tierfs_core::BlobState>> {
             unimplemented!()
         }
         fn l1_bytes(&self) -> Result<u64> {

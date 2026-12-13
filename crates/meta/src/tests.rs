@@ -730,18 +730,57 @@ fn eviction_candidates_query() {
     assert_eq!(m.blob(aid).unwrap().last_access, t(200));
 
     let ids = |v: Vec<BlobState>| v.into_iter().map(|b| b.id).collect::<Vec<_>>();
-    assert_eq!(ids(m.eviction_candidates(10).unwrap()), vec![bid, aid]);
-    assert_eq!(ids(m.eviction_candidates(1).unwrap()), vec![bid]);
+    assert_eq!(
+        ids(m.eviction_candidates(None, 10).unwrap()),
+        vec![bid, aid]
+    );
+    assert_eq!(ids(m.eviction_candidates(None, 1).unwrap()), vec![bid]);
 
     m.record_access(bid, t(300)).unwrap();
-    assert_eq!(ids(m.eviction_candidates(10).unwrap()), vec![aid, bid]);
+    assert_eq!(
+        ids(m.eviction_candidates(None, 10).unwrap()),
+        vec![aid, bid]
+    );
     // An older access does not move last_access back.
     m.record_access(bid, t(50)).unwrap();
-    assert_eq!(ids(m.eviction_candidates(10).unwrap()), vec![aid, bid]);
+    assert_eq!(
+        ids(m.eviction_candidates(None, 10).unwrap()),
+        vec![aid, bid]
+    );
 
     // Once the pinned original is gone, the shared blob can be evicted.
     m.unlink(ROOT_INO, os("p")).unwrap();
-    assert_eq!(ids(m.eviction_candidates(10).unwrap()), vec![pid, aid, bid]);
+    assert_eq!(
+        ids(m.eviction_candidates(None, 10).unwrap()),
+        vec![pid, aid, bid]
+    );
+    // A page after a candidate starts with the next one.
+    let all = m.eviction_candidates(None, 10).unwrap();
+    let after = |i: usize| Some((all[i].last_access, all[i].id));
+    assert_eq!(ids(m.eviction_candidates(after(0), 1).unwrap()), vec![aid]);
+    assert_eq!(ids(m.eviction_candidates(after(1), 10).unwrap()), vec![bid]);
+    assert!(m.eviction_candidates(after(2), 10).unwrap().is_empty());
+    {
+        // The same access time: the id orders them.
+        let c = m.conn().unwrap();
+        c.execute("UPDATE blobs SET last_access = 0", []).unwrap();
+    }
+    let mut sorted = vec![pid, aid, bid];
+    sorted.sort();
+    let all = m.eviction_candidates(None, 10).unwrap();
+    assert_eq!(ids(all.clone()), sorted);
+    let after = |i: usize| Some((all[i].last_access, all[i].id));
+    assert_eq!(
+        ids(m.eviction_candidates(after(0), 10).unwrap()),
+        sorted[1..]
+    );
+    assert_eq!(
+        ids(m.eviction_candidates(after(1), 1).unwrap()),
+        sorted[2..]
+    );
+    m.record_access(aid, t(200)).unwrap();
+    m.record_access(bid, t(300)).unwrap();
+    m.record_access(pid, t(10)).unwrap();
 
     // Evicted blobs are no longer candidates.
     m.update_layers(
@@ -752,7 +791,10 @@ fn eviction_candidates_query() {
         },
     )
     .unwrap();
-    assert_eq!(ids(m.eviction_candidates(10).unwrap()), vec![pid, bid]);
+    assert_eq!(
+        ids(m.eviction_candidates(None, 10).unwrap()),
+        vec![pid, bid]
+    );
 
     // A blob with punched chunks and the rest in L1 is evicted whole.
     m.record_write(aid, 2 * MB4 + 1, t(1)).unwrap();
@@ -761,19 +803,26 @@ fn eviction_candidates_query() {
     map.l1.set(0, false);
     m.write_chunks(aid, &map, None).unwrap();
     assert!(!m.blob(aid).unwrap().in_l1);
-    assert_eq!(ids(m.eviction_candidates(10).unwrap()), vec![pid, aid, bid]);
+    assert_eq!(
+        ids(m.eviction_candidates(None, 10).unwrap()),
+        vec![pid, aid, bid]
+    );
     // Not while a chunk is dirty.
     map.dirty.set(2, true);
     m.write_chunks(aid, &map, None).unwrap();
-    assert_eq!(ids(m.eviction_candidates(10).unwrap()), vec![pid, bid]);
+    assert_eq!(
+        ids(m.eviction_candidates(None, 10).unwrap()),
+        vec![pid, bid]
+    );
     // The query uses the partial index.
     let c = m.conn().unwrap();
     let plan: String = c
         .query_row(
             "EXPLAIN QUERY PLAN SELECT id FROM blobs b
              WHERE (b.in_l1 = 1 OR b.l1_part = 1) AND b.in_l2 = 1 AND b.dirty = 0
-             ORDER BY b.last_access",
-            [],
+               AND (?1 IS NULL OR (b.last_access, b.id) > (?1, ?2))
+             ORDER BY b.last_access, b.id",
+            rusqlite::params![Option::<i64>::None, Option::<Vec<u8>>::None],
             |r| r.get(3),
         )
         .unwrap();
@@ -1308,7 +1357,10 @@ fn migrates_a_version_1_database() {
         ids(m.upload_candidates(all, 10).unwrap()),
         vec![BlobId(100), BlobId(103)]
     );
-    assert_eq!(ids(m.eviction_candidates(10).unwrap()), vec![BlobId(101)]);
+    assert_eq!(
+        ids(m.eviction_candidates(None, 10).unwrap()),
+        vec![BlobId(101)]
+    );
     {
         // The eviction index of version 1 was replaced.
         let c = m.conn().unwrap();
