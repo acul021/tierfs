@@ -547,22 +547,35 @@ holes. A chunk enters the cache in one of two ways:
 
 - On its second read. A read of a chunk that is not in L1 is served from
   L2 and noted in a probation map of 65,536 chunks at most (the least
-  recently noted go first). A later read of the chunk admits it if it is
-  another access: another run of reads (below), at least 1 second after
-  the first read (reads closer together are one access, as 2Q counts
-  them), and within `read_cache_window` (default 1 hour).
-- Read ahead. Each handle follows its runs of reads: a read that starts
-  within 1 MiB of the end of the run and reads past it, or comes within a
-  second of the run's last read, continues the run; any other read
-  starts a new one. A run that read 16 MiB is sequential. Its reads never
-  admit a chunk, so one pass over a file (a stream, a check of the whole
-  file) leaves nothing in the admitted part of the cache. Instead, each of
-  its reads asks for the next `prefetch_chunks` chunks (default 2) that
-  are not in L1. Such a chunk counts as reused, and moves to the admitted
-  part, when another access reads it. A run that reads a chunk from L2
-  while the copy of that chunk into L1 is still queued or running is as
-  fast as the read-ahead: it gets no more of it, since the read-ahead
-  would only read its chunks from L2 twice.
+  recently noted go first), with the 64 KiB blocks of the chunk (1/64
+  of the chunk size) that reads took. A later read of the chunk admits
+  it if it is another access: another run of reads (below), at least 1
+  second after the first read (reads closer together are one access, as
+  2Q counts them), within `read_cache_window` (default 1 hour), and it
+  reads bytes that were read before: a block that it covers whole was
+  taken before. A read that covers no block whole counts the block it
+  starts in. The blocks at the edges of a read do not count, since a
+  read that goes on where the last one ended starts in that one's last
+  block. So readers that each read a chunk once admit nothing, however
+  slowly they read it and also when a client sends the reads of many
+  readers through one shared open file.
+- Read ahead. Each handle follows up to 8 runs of reads at once: a read
+  that starts within 1 MiB of the end of a run and reads past it, or
+  comes within a second of the run's last read, continues the run whose
+  end is nearest; any other read starts a new one, in place of the run
+  read least recently. A run that read 16 MiB is sequential. Its reads
+  never admit a chunk, so one pass over a file (a stream, a check of the
+  whole file) leaves nothing in the admitted part of the cache. Instead,
+  each of its reads asks for `prefetch_chunks` chunks (default 4) that
+  are not in L1, starting at the second chunk after the read: the fill
+  of a chunk has the time the reader takes for a whole chunk. A chunk
+  read ahead counts as reused, and moves to the admitted part, when
+  another access reads it; when its own run reads it, it moves to the
+  front of the LRU order, since it is used. A run that reads three
+  chunks in a row from L2 while their fill is still queued or running is
+  as fast as the read-ahead, which would only read its chunks from L2
+  twice: it gets no read-ahead for 30 seconds, then tries again. A hit
+  on a chunk read ahead starts the count over.
 
 A fetch worker copies the chunks into the blob's L1 file, after the
 fetches that wait. It creates a sparse L1 file if the blob has none
@@ -588,9 +601,10 @@ the blob's claim: L2 is current, so they need not wait for it as they
 wait for an eviction. A new L1 file moves the handles that read the
 blob from L2 to it.
 
-A quarter of the budget is for chunks read ahead (none without
-`prefetch_chunks`), the rest for admitted chunks. Each part has an LRU
-order by the last read that hit a chunk. After every fill and every
+A sixteenth of the budget, at most 256 MiB, is for chunks read ahead,
+but at least `prefetch_chunks + 1` chunks if that is at most a quarter
+of the budget (none without `prefetch_chunks`). The rest is for admitted
+chunks. Each part has an LRU order by the last read that hit a chunk. After every fill and every
 eviction pass, the chunks over a part's budget leave L1, least recently
 used first. A cached chunk leaves L1 the way the second eviction stage
 punches a chunk: under the blob's claim and with the cell's `punch` lock
@@ -604,7 +618,9 @@ its blob like other data, once uploaded.
 
 The LRU order lives in memory only. After a restart the cached chunks are
 plain chunks of blobs that are partly in L1, and the first eviction stage
-evicts those blobs whole. An L1 file that holds no chunk at all (a fill
+evicts those blobs whole. Reads of them count neither as hits nor as
+misses of the cache, like reads of the chunks that the second eviction
+stage left in L1. An L1 file that holds no chunk at all (a fill
 that copied nothing, a failed delete) goes into the evictor's list of
 deletes to retry. The list lives in memory, so the evictor lists L1 once
 when it starts and adds the files of blobs that have neither an `l1` nor
@@ -647,10 +663,13 @@ whichever layer has the blob. A handle that stays on L2 while the file is
 fetched back, rewritten and uploaded again opens the new L2 copy on its next
 read.
 
-The first stage skips a blob whose chunks in L1 are all in the read cache:
-if evicting whole blobs does not reach `target_free`, the cached chunks
-leave L1 next, those read ahead first, each part least recently used first
-(see [Read cache](#read-cache)).
+The first stage skips a blob whose chunks in L1 are all in the read cache,
+and asks for the next candidates past the blobs it skipped, up to 64
+batches of 1,024 in one pass. Before it evicts a blob, the cached chunks
+that no read hit since the blob's last access leave L1 first. If evicting
+whole blobs does not reach `target_free`, the other cached chunks leave
+L1 next, those read ahead first, each part least recently used first (see
+[Read cache](#read-cache)).
 
 If that does not reach `target_free` either, a second stage
 punches uploaded chunks out of the L1 files that stay: chunks that are in
@@ -1034,10 +1053,11 @@ The waits, with what the waiting thread holds:
   copies, and the end of a fetch waits for the readers inside it; they
   hold no lock while they copy. `ensure_l1` waits for a fetch it joined.
 - A fill of the read cache runs on a fetch worker. It takes `reserving`
-  for its space check only (no eviction pass), then waits for the blob's
-  claim holding nothing, like `fill_l1`, and not for the claim of a
-  fetch. Under the claim it waits like `fill_l1` (for another thread's
-  copy of a chunk) and yields to a truncation. Readers that find the blob
+  for its space check only (no eviction pass), then only tries the
+  blob's claim and drops its job if the claim is busy: a fetch worker
+  that waited would hold up the fetches and fills that others wait for.
+  Under the claim it waits like `fill_l1` (for another thread's copy of
+  a chunk) and yields to a truncation. Readers that find the blob
   out of L1 do not wait for its claim (`reads_ok`); a write waits for it
   like for any claim. The punches of cached chunks run in the eviction
   passes (also under `reserving`, in `make_room`) and after a fill: they
@@ -1142,13 +1162,20 @@ The draft has these known gaps, collected from the crate docs:
   worker makes afterwards.
 - A crash between the creation of a sparse L1 file for the read cache and
   the bit of its first chunk leaves a file that the metadata does not
-  know. The next fill or fetch of the blob replaces it, and `tierfs fsck`
-  reports it as wasted space.
+  know. The evictor deletes it when it starts (it lists L1 then), unless
+  a fill of the blob uses it first; a fetch replaces it.
+- The read cache needs the bytes of a chunk to be read again to admit
+  it. Two readers that each read different halves of a chunk once admit
+  nothing, and a reader that re-reads a chunk only in reads that cover
+  no 64 KiB block whole and start in different blocks admits nothing
+  either.
 - Without hole punching on L1, the read cache turns itself off after the
   first failed punch; the chunks it kept leave with their blobs.
 - The read cache tells a sequential reader by 16 MiB of contiguous reads
-  of one handle. A reader that reads 16 MiB or more of one region at a
-  time and then moves elsewhere gets chunks read ahead it does not need.
+  of one handle (in one of up to 8 runs per handle). A reader that reads
+  16 MiB or more of one region at a time and then moves elsewhere gets
+  chunks read ahead it does not need. More than 8 readers that share one
+  handle push each other's runs out and never count as sequential.
 - Since 0.3.0 (schema version 3) the metadata keeps no digest of the
   chunks in L2, only their slot `data` bits. Reads and `tierfs fsck` find
   slots of L2 that lost their data (holes), not stale or foreign bytes in

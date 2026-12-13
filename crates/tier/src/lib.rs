@@ -74,12 +74,16 @@
 //! and goes into a bounded probation map. Its second read admits it, if
 //! that read is another access (another run of reads of a handle, at
 //! least `readcache::CORRELATED` after the first read, within
-//! `read_cache.window`). Reads of a sequential run (16 MiB of contiguous
-//! reads of a handle) never admit a chunk: they get the next
-//! `read_cache.prefetch_chunks` chunks read ahead instead, until the run
-//! reads a chunk from L2 whose copy is still pending (`SeqTrack::outran`):
-//! for such a fast reader the read-ahead only doubles the reads from L2. A blob whole in
-//! L1 without cached chunks costs one atomic load per read here.
+//! `read_cache.window`, and a read of bytes read before, as the 64 KiB
+//! blocks of the probation entry tell). Reads of a sequential run (16 MiB
+//! of contiguous reads of a handle; a handle follows several runs at
+//! once) never admit a chunk: they get `read_cache.prefetch_chunks`
+//! chunks read ahead instead, from the second chunk after the read on.
+//! A run that reads `readcache::OUTRUNS` chunks in a row from L2 while
+//! their fill is still pending gets no read-ahead for
+//! `readcache::AHEAD_PAUSE` (`SeqTrack::feedback`): for such a fast reader
+//! the read-ahead only doubles the reads from L2. A blob whole in L1
+//! without cached chunks costs one atomic load per read here.
 //!
 //! The admitted and read-ahead chunks go to a fetch worker as a job
 //! (`FetchQueue::cache`, after the fetches). The fill (`cache_fill`)
@@ -99,12 +103,15 @@
 //! Cached chunks are punched out of L1 again (`punch_cached`, like the
 //! second eviction stage: under the claim and the cell's `punch` lock, the
 //! `l1` bit durably out first, then the check that no pinned inode uses
-//! the blob, then the hole): when a class goes over its budget (a quarter
-//! of `read_cache.max` for chunks read ahead, the rest for admitted ones),
-//! least recently used first, after every fill and every eviction pass;
-//! and under space pressure, between the two eviction stages, those read
-//! ahead first. The first stage skips a blob whose chunks in L1 are all
-//! cached (`cache_only`). The last chunk of a blob in L1 takes the blob out
+//! the blob, then the hole): when a class goes over its budget (a
+//! sixteenth of `read_cache.max` for chunks read ahead, see
+//! `cache_budgets`, the rest for admitted ones), least recently used
+//! first, after every fill and every eviction pass; and under space
+//! pressure, between the two eviction stages, those read ahead first. The
+//! first stage skips a blob whose chunks in L1 are all cached
+//! (`cache_only`) and pages past it; before it evicts a blob, the cached
+//! chunks that no read hit since the blob's last access go
+//! (`punch_cache_before`). The last chunk of a blob in L1 takes the blob out
 //! whole (`evict_one`), so no L1 file without a chunk stays behind. A
 //! chunk that was written since is no cached chunk any more: it leaves the
 //! cache's books and goes with its blob. The LRU order lives in memory: a
@@ -724,9 +731,9 @@ pub enum CacheMax {
 /// Tuning of the read cache (see "Read cache" in the crate docs).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ReadCacheConfig {
-    /// L1 space for the cached chunks: three quarters for chunks a second
-    /// read admitted, one quarter for chunks read ahead. 0 turns the cache
-    /// and the read-ahead off.
+    /// L1 space for the cached chunks: a sixteenth for chunks read ahead
+    /// (at most 256 MiB, see `Tier::cache_budgets`), the rest for chunks a
+    /// second read admitted. 0 turns the cache and the read-ahead off.
     pub max: CacheMax,
     /// A second read of a chunk admits it only within this time after the
     /// first one.
@@ -745,13 +752,13 @@ impl ReadCacheConfig {
 }
 
 impl Default for ReadCacheConfig {
-    /// A tenth of the L1 filesystem, a window of one hour, two chunks of
+    /// A tenth of the L1 filesystem, a window of one hour, four chunks of
     /// read-ahead.
     fn default() -> Self {
         ReadCacheConfig {
             max: CacheMax::Fraction(0.1),
             window: Duration::from_secs(3600),
-            prefetch_chunks: 2,
+            prefetch_chunks: 4,
         }
     }
 }
@@ -1033,6 +1040,9 @@ pub struct Tier {
     /// Added to the clock of the episode map (tests only).
     #[cfg(test)]
     clock_skew: AtomicU64,
+    /// `EVICT_BATCH` for the first eviction stage if above 0 (tests only).
+    #[cfg(test)]
+    evict_batch: AtomicUsize,
     metrics: Option<Arc<Metrics>>,
     outstanding: Mutex<Outstanding>,
     space_cache: Mutex<SpaceCache>,
@@ -1770,6 +1780,8 @@ impl Tier {
             runs: AtomicU64::new(0),
             #[cfg(test)]
             clock_skew: AtomicU64::new(0),
+            #[cfg(test)]
+            evict_batch: AtomicUsize::new(0),
             metrics,
             outstanding: Mutex::new(Outstanding::default()),
             space_cache: Mutex::new(SpaceCache::default()),
@@ -4651,9 +4663,14 @@ impl Tier {
             let _ = self.sync_pending(tierfs_metrics::SyncReason::Evict, false);
         }
         let mut evicted = 0;
+        // The blobs the query returns first that stay (skipped or failed)
+        // come back in the next query: it asks for that many more.
+        let batch = self.evict_batch();
+        let scan_max = 64 * batch;
+        let mut limit = batch;
         'rounds: loop {
-            let cands = self.meta.eviction_candidates(EVICT_BATCH)?;
-            let mut progress = false;
+            let cands = self.meta.eviction_candidates(limit)?;
+            let mut gone = 0;
             for c in &cands {
                 if free >= target_i || self.stopping() {
                     break 'rounds;
@@ -4667,22 +4684,35 @@ impl Tier {
                 if self.cache_only(c.id) {
                     continue;
                 }
+                // Cached chunks that no read hit since this blob's last
+                // access go first.
+                if self.punch_cache_before(c.last_access, target_i, extra) > 0 {
+                    free = self.free_after(extra)?;
+                    if free >= target_i {
+                        break 'rounds;
+                    }
+                }
                 let Some(claim) = self.try_claim(c.id) else {
                     continue;
                 };
                 match self.evict_one(&claim) {
                     Ok(true) => {
                         evicted += 1;
-                        progress = true;
+                        gone += 1;
                         free = self.free_after(extra)?;
                     }
                     Ok(false) => {}
                     Err(e) => warn!("tier: eviction of {} failed: {e}", c.id),
                 }
             }
-            if !progress || cands.len() < EVICT_BATCH {
+            if cands.len() < limit {
                 break;
             }
+            let stayed = cands.len() - gone;
+            if gone == 0 && limit >= scan_max {
+                break;
+            }
+            limit = (stayed + batch).min(scan_max.max(stayed + 1));
         }
         if evicted > 0 {
             self.space_freed();
@@ -4705,6 +4735,20 @@ impl Tier {
             );
         }
         Ok(evicted)
+    }
+
+    /// The candidates the first eviction stage asks for at a time. It pages
+    /// past the blobs it skips (busy, open for writing, or whose chunks in
+    /// L1 are all cached) in steps of this, up to 64 of them in one pass.
+    fn evict_batch(&self) -> usize {
+        #[cfg(test)]
+        {
+            let n = self.evict_batch.load(Ordering::SeqCst);
+            if n > 0 {
+                return n;
+            }
+        }
+        EVICT_BATCH
     }
 
     /// Drops the L1 copy of one blob. The caller holds its claim.
@@ -5166,8 +5210,9 @@ impl Handle {
         }
         let now = self.tier.episode_now();
         let access = lock(&self.seq).note(off, n as u64, now, || self.tier.next_run());
-        if self.tier.cache_note(id, cell, off, n as u64, access, rule) {
-            lock(&self.seq).outran(access.run);
+        let (outran, hit) = self.tier.cache_note(id, cell, off, n as u64, access, rule);
+        if outran.is_some() || hit {
+            lock(&self.seq).feedback(access.run, outran, hit, now);
         }
     }
 

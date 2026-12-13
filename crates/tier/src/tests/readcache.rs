@@ -4,7 +4,7 @@
 //! points and evictions.
 
 use super::*;
-use crate::readcache::{CacheJob, Class, CORRELATED};
+use crate::readcache::{CacheJob, Class, AHEAD_PAUSE, CORRELATED};
 use tierfs_metrics::Metrics;
 use tierfs_metrics::RuleLabel;
 
@@ -211,8 +211,8 @@ fn a_sequential_reader_gets_chunks_ahead_and_a_random_one_does_not() {
     }
     assert_eq!(e.tier.test_fetch_pass().expect("fetch pass"), 0);
     assert!(!e.l1.has(ID));
-    // A sequential reader: once it read 16 MiB, the next two chunks come
-    // ahead into L1.
+    // A sequential reader: once it read 16 MiB, two chunks come ahead into
+    // L1, from the one after the next chunk on.
     let s = e.tier.open_ino(INO, false).expect("open");
     let mut off = 0usize;
     while off < 4 * CU {
@@ -225,11 +225,18 @@ fn a_sequential_reader_gets_chunks_ahead_and_a_random_one_does_not() {
     assert_eq!(e.tier.test_fetch_pass().expect("fetch pass"), 1);
     assert_eq!(
         l1_bits(&e, ID),
-        vec![false, false, false, false, true, true, false, false, false, false]
+        vec![false, false, false, false, false, true, true, false, false, false]
     );
-    assert_eq!(class(&e, ID, 4), Some(Class::Ahead));
+    assert_eq!(class(&e, ID, 5), Some(Class::Ahead));
     assert_eq!(value(&m, "tierfs_prefetch_bytes_total"), 2 * C);
-    // The stream reads them from L1.
+    // Chunk 4 comes from L2; the reads of it ask for chunk 7.
+    while off < 5 * CU {
+        read_range(&s, off as u64, 1 << 20);
+        off += 1 << 20;
+    }
+    e.tier.test_fetch_pass().expect("fetch pass");
+    assert!(e.meta.map(ID).l1.get(7));
+    // The stream reads chunk 5 from L1.
     let reads = e.l2.reads();
     assert_eq!(
         read_range(&s, off as u64, 1 << 20),
@@ -237,11 +244,17 @@ fn a_sequential_reader_gets_chunks_ahead_and_a_random_one_does_not() {
     );
     assert_eq!(e.l2.reads(), reads);
     assert_eq!(value(&m, "tierfs_prefetch_hit_bytes_total"), 1 << 20);
-    // It stays a chunk read ahead: the stream itself does not reuse it.
-    assert_eq!(class(&e, ID, 4), Some(Class::Ahead));
+    // It stays a chunk read ahead: the stream itself does not reuse it,
+    // and it is the first to go.
+    assert_eq!(class(&e, ID, 5), Some(Class::Ahead));
+    let none = std::collections::HashSet::new();
+    assert_eq!(
+        lock(&e.tier.read_cache).victim(Class::Ahead, &none),
+        Some((ID, 5))
+    );
     // Another access of the chunk reuses it.
-    touch(&e, &r, &big, &[4]);
-    assert_eq!(class(&e, ID, 4), Some(Class::Reused));
+    touch(&e, &r, &big, &[5]);
+    assert_eq!(class(&e, ID, 5), Some(Class::Reused));
 }
 
 #[test]
@@ -434,9 +447,9 @@ fn a_fill_creates_no_l1_file_without_room() {
 }
 
 #[test]
-fn a_reader_that_overtakes_its_read_ahead_gets_no_more() {
+fn a_reader_that_overtakes_its_read_ahead_gets_none_for_a_while() {
     let (e, _m) = cache_env(64 * C, 2, 1 << 40);
-    let big = evicted_file(&e, INO, ID, 10 * CU, 12);
+    let big = evicted_file(&e, INO, ID, 16 * CU, 12);
     let s = e.tier.open_ino(INO, false).expect("open");
     let mut off = 0usize;
     let read_mib = |off: &mut usize| {
@@ -446,21 +459,58 @@ fn a_reader_that_overtakes_its_read_ahead_gets_no_more() {
         );
         *off += 1 << 20;
     };
-    while off < 4 * CU {
+    // No fill runs while it reads: every chunk read ahead is still pending
+    // when the reader gets there. One or two such chunks are no reason to
+    // stop.
+    while off < 7 * CU {
         read_mib(&mut off);
     }
-    // Chunks 4 and 5 are queued; the reader takes chunk 4 from L2 before
-    // their copy ran: it is faster than the read-ahead.
-    while off < 5 * CU {
+    let pending = lock(&e.tier.read_cache).pending.len();
+    assert!(pending >= 3, "{pending}");
+    // The third chunk in a row pauses the read-ahead.
+    while off < 8 * CU {
         read_mib(&mut off);
     }
-    assert_eq!(e.tier.test_fetch_pass().unwrap(), 1);
-    assert_eq!(e.meta.map(ID).l1.count_ones(), 2);
-    while off < 10 * CU {
+    let jobs = lock(&e.tier.fetch).cache.len();
+    while off < 12 * CU {
         read_mib(&mut off);
     }
-    assert_eq!(e.tier.test_fetch_pass().unwrap(), 0, "no more read-ahead");
-    assert_eq!(e.meta.map(ID).l1.count_ones(), 2);
+    assert_eq!(lock(&e.tier.fetch).cache.len(), jobs, "no more read-ahead");
+    e.tier.test_fetch_pass().unwrap();
+    // After the pause it gets chunks ahead again.
+    e.tier
+        .clock_skew
+        .fetch_add(AHEAD_PAUSE.as_nanos() as u64, Ordering::SeqCst);
+    read_mib(&mut off);
+    assert!(!lock(&e.tier.fetch).cache.is_empty());
+}
+
+/// A reader that is slower than the fills, with the fetch workers
+/// running, gets its chunks from L1. It waits for the fill of the chunk it
+/// reads next (the copies of the test stores are slow in a debug build).
+#[test]
+fn a_steady_sequential_reader_gets_prefetch_hits() {
+    let (e, m) = cache_env(64 * C, 4, 1 << 40);
+    let big = evicted_file(&e, INO, ID, 24 * CU, 22);
+    e.tier.start().expect("start");
+    let s = e.tier.open_ino(INO, false).expect("open");
+    let mut off = 0usize;
+    while off < big.len() {
+        let chunk = off as u64 / C;
+        let until = Instant::now() + Duration::from_secs(10);
+        while lock(&e.tier.read_cache).pending.contains(&(ID, chunk)) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let got = read_range(&s, off as u64, 1 << 20);
+        assert!(got == big[off..off + (1 << 20)], "at {off}");
+        off += 1 << 20;
+    }
+    e.tier.shutdown();
+    // Chunks 0 to 4 come from L2 (the run turns sequential at 16 MiB, and
+    // the read-ahead starts one chunk further), the others from L1, but
+    // for a fill that found the blob's claim taken by another one.
+    let hits = value(&m, "tierfs_prefetch_hit_bytes_total");
+    assert!(hits >= 12 * C, "{hits}");
 }
 
 #[test]
@@ -639,4 +689,87 @@ fn only_reads_of_handles_open_l2_for_scattered_reads() {
     e.tier.ensure_l1(ID).unwrap();
     assert!(e.l2.s.plain_opens.load(Ordering::SeqCst) > plain);
     assert_eq!(e.l2.s.random_opens.load(Ordering::SeqCst), random);
+}
+
+/// Sets the last access of blob `id`.
+fn set_access(e: &Env, id: BlobId, at: SystemTime) {
+    lock(&e.meta.s)
+        .blobs
+        .get_mut(&id)
+        .expect("blob")
+        .last_access = at;
+}
+
+/// A blob whole in L1 and in L2, clean, used by inode `ino`.
+fn whole_file(e: &Env, ino: Ino, id: BlobId, len: usize, seed: u8) {
+    let data = pattern(len, seed);
+    e.l1.put(id, &data);
+    e.l2.put(id, &data);
+    e.meta.add_blob(id, len as u64, true, true, false, 0);
+    e.meta.add_inode(ino, id, Policy::Tiered);
+}
+
+#[test]
+fn the_first_stage_pages_past_blobs_left_to_the_read_cache() {
+    let (e, _m) = cache_env(64 * C, 0, 1 << 40);
+    e.tier.evict_batch.store(2, Ordering::SeqCst);
+    let a = evicted_file(&e, INO, ID, 2 * CU, 23);
+    let b = evicted_file(&e, INO2, ID2, 2 * CU, 24);
+    let ha = e.tier.open_ino(INO, false).expect("open");
+    let hb = e.tier.open_ino(INO2, false).expect("open");
+    cache_chunks(&e, &ha, &a, &[0]);
+    cache_chunks(&e, &hb, &b, &[0]);
+    // The two blobs of the cache are the oldest candidates, a whole blob
+    // comes after them.
+    let w = BlobId(0x60);
+    whole_file(&e, 6, w, CU, 25);
+    set_access(&e, ID, t(0));
+    set_access(&e, ID2, t(1));
+    set_access(&e, w, t(2));
+    let free = e.l1.space().unwrap().free;
+    assert_eq!(e.tier.evict_to(free + 1, free + 1, 0).unwrap(), 1);
+    assert!(!e.l1.has(w), "the whole blob went");
+    assert_eq!(e.tier.cache_bytes(), 2 * C, "the cached chunks stay");
+}
+
+#[test]
+fn cached_chunks_read_before_a_blobs_last_access_go_first() {
+    let (e, _m) = cache_env(64 * C, 0, 1 << 40);
+    let a = evicted_file(&e, INO, ID, 2 * CU, 26);
+    let h = e.tier.open_ino(INO, false).expect("open");
+    cache_chunks(&e, &h, &a, &[0, 1]);
+    set_access(&e, ID, t(0));
+    let w = BlobId(0x60);
+    whole_file(&e, 6, w, CU, 27);
+    // A whole blob that was read after the cached chunks: they go first,
+    // and one of them frees enough.
+    set_access(&e, w, SystemTime::now() + Duration::from_secs(3600));
+    let free = e.l1.space().unwrap().free;
+    assert_eq!(e.tier.evict_to(free + 1, free + 1, 0).unwrap(), 0);
+    assert!(e.l1.has(w));
+    assert_eq!(e.tier.cache_bytes(), C);
+    // A whole blob not read since: it goes before the cached chunk.
+    set_access(&e, w, t(5));
+    let free = e.l1.space().unwrap().free;
+    assert_eq!(e.tier.evict_to(free + 1, free + 1, 0).unwrap(), 1);
+    assert!(!e.l1.has(w));
+    assert_eq!(e.tier.cache_bytes(), C);
+}
+
+#[test]
+fn the_budget_of_chunks_read_ahead_is_small_but_holds_a_window() {
+    let budgets = |max: u64, prefetch: u32| {
+        let (e, _m) = cache_env(max, prefetch, 1 << 50);
+        e.tier.cache_budgets().expect("budgets")
+    };
+    let mib = 1u64 << 20;
+    // A sixteenth.
+    assert_eq!(budgets(1 << 30, 4), ((1 << 30) - 64 * mib, 64 * mib));
+    // At most 256 MiB.
+    assert_eq!(budgets(64 << 30, 4).1, 256 * mib);
+    // At least one window of read-ahead (five chunks), if that is at most
+    // a quarter of the cache.
+    assert_eq!(budgets(160 * mib, 4).1, 5 * C);
+    assert_eq!(budgets(16 * mib, 4).1, 4 * mib);
+    assert_eq!(budgets(1 << 30, 0), (1 << 30, 0));
 }
