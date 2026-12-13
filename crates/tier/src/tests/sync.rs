@@ -597,6 +597,64 @@ fn a_busy_claim_does_not_hold_up_the_sync_point_of_another_blob() {
     drop((wa, we));
 }
 
+/// Another thread's sync point of `E` commits, and releases its claim
+/// only after the round of a write-side caller found no claim to wait for
+/// and before that round ends: the caller's own sync point of `A` lets it
+/// go, and then fails. The round made nothing clean and found no busy
+/// claim, but the caller runs the space check again and gets the room.
+#[test]
+fn a_sync_point_that_ends_during_the_round_lets_it_retry() {
+    let mut c = cfg();
+    c.write_wait_timeout = Duration::from_secs(30);
+    let (e, m) = sparse_env(c, 8 * C);
+    let (wa, we) = two_pending(&e);
+    let (at_tx, at_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let gate = Mutex::new((Some(at_tx), Some(go_rx), Some(go_tx), Some(done_rx)));
+    let hook: SyncHook = Arc::new(move |id: BlobId, step: SyncStep| {
+        let mut g = lock(&gate);
+        if id == E && step == SyncStep::Release {
+            if let (Some(tx), Some(rx)) = (g.0.take(), g.1.take()) {
+                drop(g);
+                tx.send(()).expect("send");
+                rx.recv().expect("released");
+            }
+        } else if id == A && step == SyncStep::L2 {
+            if let (Some(go), Some(done)) = (g.2.take(), g.3.take()) {
+                drop(g);
+                go.send(()).expect("go");
+                done.recv().expect("sync point of E done");
+                return Err(Error::Other("injected failure".into()));
+            }
+        }
+        Ok(())
+    });
+    *lock(&e.tier.sync_hook) = Some(hook);
+    std::thread::scope(|s| {
+        let tier = &e.tier;
+        let fsync = s.spawn(move || {
+            let r = tier.sync_point(E, SyncReason::Fsync);
+            done_tx.send(()).expect("done");
+            r
+        });
+        at_rx.recv().expect("sync point of E committed");
+        assert_eq!(dirty(&e, E), vec![false; 4]);
+        e.tier
+            .with_synced_room(|| {
+                let _serial = e.tier.lock_reserving();
+                e.tier.make_room(3 * C)
+            })
+            .expect("room after the sync point of E");
+        fsync.join().expect("fsync thread").expect("fsync");
+    });
+    assert_eq!(e.tier.room_waits.load(Ordering::SeqCst), 0, "no wait");
+    assert_eq!(syncs(&m, SyncReason::Fsync), 1);
+    assert_eq!(dirty(&e, A), vec![true; 4]);
+    assert!(e.l1.punched(E) > 0);
+    drop((wa, we));
+}
+
 /// While a busy claim keeps a write-side caller waiting, its later rounds
 /// do not run the sync point of a blob again whose sync point made
 /// nothing clean and that no write or upload changed since.

@@ -3278,7 +3278,7 @@ impl Tier {
     /// chunks it made clean until then. So a claim under which a sync
     /// point committed (`BusyEntry::synced`) counts as sync work to wait
     /// for, and a sync point that committed and released its claim while
-    /// `f` ran (`sync_gen` moved) runs `f` again at once.
+    /// `f` or the round ran (`sync_gen` moved) runs `f` again at once.
     fn with_synced_room<T>(&self, f: impl Fn() -> Result<T>) -> Result<T> {
         let mut deadline = None;
         let mut tried = HashMap::new();
@@ -3313,6 +3313,14 @@ impl Tier {
                         continue;
                     }
                     if busy.is_empty() {
+                        // A sync point may have committed and released its
+                        // claim since the check of `sync_gen` above, so
+                        // `sync_for_room` found nothing of it. The sync
+                        // points of `sync_for_room` itself also count;
+                        // `tried` keeps them from running again.
+                        if self.sync_gen.load(Ordering::SeqCst) != seen {
+                            continue;
+                        }
                         return Err(Error::NoSpace);
                     }
                     self.wait_claims_change(&busy, deadline.min(Instant::now() + FETCH_WAIT));

@@ -735,8 +735,8 @@ pub(crate) enum SyncStep {
     L1,
     /// Before the durable commit.
     Commit,
-    /// After the sync point of `sync_point`, before it releases the claim.
-    /// An error is ignored.
+    /// After the sync point, before the claim is released. Only
+    /// `sync_point` runs it; an error is ignored.
     Release,
 }
 
