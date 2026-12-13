@@ -24,14 +24,16 @@
 //!   `sync_max_bytes = "1G"`, `sync_max_age = "10m"`,
 //!   `write_wait_timeout = "3m"`, `whole_fetch = false`,
 //!   `read_cache_max = "10%"`, `read_cache_window = "1h"`,
-//!   `prefetch_chunks = 2`. `whole_fetch` turns on the fetch of whole
+//!   `prefetch_chunks = 4`. `whole_fetch` turns on the fetch of whole
 //!   blobs on reads; `episode_gap`, `admit_window`, `admit_bytes` and
 //!   `max_fetch_fraction` steer when a read of a blob that is not in L1
 //!   then fetches the whole blob (see [`TieringConfig`]). The read cache
 //!   keys say how many bytes of L1 the chunks that reads bring in may take
 //!   (bytes, or a percentage of the L1 filesystem; 0 turns the cache off),
 //!   how long a first read of a chunk counts toward its admission, and how
-//!   many chunks a sequential reader gets ahead (0: none).
+//!   many chunks a sequential reader gets ahead (0: none). A size in bytes
+//!   must be 0 or at least one chunk (4 MiB), and `read_cache_window` at
+//!   least 1s, the time within which two reads count as one access.
 //!   `episode_gap` must be greater than 0, `admit_window` at least
 //!   `episode_gap`, and `max_fetch_fraction` in (0, 1]. `chunk_quiet`
 //!   must be greater than 0. `sync_max_bytes` and `sync_max_age` bound the
@@ -199,7 +201,7 @@ impl Default for TieringConfig {
             whole_fetch: false,
             read_cache_max: CacheSize::Fraction(0.1),
             read_cache_window: Duration::from_secs(3600),
-            prefetch_chunks: 2,
+            prefetch_chunks: 4,
         }
     }
 }
@@ -712,13 +714,24 @@ impl RawConfig {
                     .map(|s| s.to_cache_size("tiering.read_cache_max"))
                     .transpose()?
                     .unwrap_or(defaults.read_cache_max);
+                if let CacheSize::Bytes(n) = read_cache_max {
+                    if n > 0 && n < tierfs_core::CHUNK_SIZE {
+                        return Err(invalid(format!(
+                            "tiering.read_cache_max ({n} bytes) must be 0 or at least one \
+                             chunk ({} bytes)",
+                            tierfs_core::CHUNK_SIZE
+                        )));
+                    }
+                }
                 let read_cache_window = match raw.read_cache_window {
                     Some(s) => parse_duration(&s)
                         .map_err(|m| invalid(format!("tiering.read_cache_window: {m}")))?,
                     None => defaults.read_cache_window,
                 };
-                if read_cache_window.is_zero() {
-                    return Err(invalid("tiering.read_cache_window must be greater than 0"));
+                if read_cache_window < Duration::from_secs(1) {
+                    // Two reads within a second are one access: a shorter
+                    // window would admit nothing.
+                    return Err(invalid("tiering.read_cache_window must be at least 1s"));
                 }
                 let prefetch_chunks = raw.prefetch_chunks.unwrap_or(defaults.prefetch_chunks);
                 if prefetch_chunks > MAX_PREFETCH_CHUNKS {
@@ -1197,8 +1210,23 @@ path = "/srv/tierfs/l1"
         );
         assert_invalid(
             &example_with("max_fetch_fraction = 0.25", "read_cache_window = \"0s\""),
-            "read_cache_window must be greater than 0",
+            "read_cache_window must be at least 1s",
         );
+        assert_invalid(
+            &example_with("max_fetch_fraction = 0.25", "read_cache_window = \"999ms\""),
+            "read_cache_window must be at least 1s",
+        );
+        assert_invalid(
+            &example_with("max_fetch_fraction = 0.25", "read_cache_max = \"1M\""),
+            "read_cache_max (1048576 bytes) must be 0 or at least one chunk",
+        );
+        let c = parse(&example_with(
+            "max_fetch_fraction = 0.25",
+            "max_fetch_fraction = 0.25\nread_cache_max = \"4M\"\nread_cache_window = \"1s\"",
+        ))
+        .unwrap();
+        assert_eq!(c.tiering.read_cache_max, CacheSize::Bytes(4 << 20));
+        assert_eq!(c.tiering.read_cache_window, Duration::from_secs(1));
         assert_invalid(
             &example_with("max_fetch_fraction = 0.25", "prefetch_chunks = 65"),
             "prefetch_chunks",
@@ -1284,7 +1312,7 @@ path = "/srv/tierfs/l1"
                 whole_fetch: false,
                 read_cache_max: CacheSize::Fraction(0.1),
                 read_cache_window: Duration::from_secs(3600),
-                prefetch_chunks: 2,
+                prefetch_chunks: 4,
             }
         );
         let rules: Vec<_> = c

@@ -68,7 +68,7 @@ evict_interval = "30s"
 # recently read first, over the budget and when L1 runs low on space.
 read_cache_max = "10%"
 read_cache_window = "1h"
-prefetch_chunks = 2
+prefetch_chunks = 4
 # With whole_fetch = true, reads also fetch whole files into L1: a file
 # read in two episodes within admit_window, or more than admit_bytes in one
 # episode. An episode is a run of reads with gaps shorter than episode_gap
