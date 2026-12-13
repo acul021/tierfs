@@ -438,7 +438,7 @@ fn a_reader_that_overtakes_its_read_ahead_gets_no_more() {
     let big = evicted_file(&e, INO, ID, 10 * CU, 12);
     let s = e.tier.open_ino(INO, false).expect("open");
     let mut off = 0usize;
-    let mut read_mib = |off: &mut usize| {
+    let read_mib = |off: &mut usize| {
         assert_eq!(
             read_range(&s, *off as u64, 1 << 20),
             big[*off..*off + (1 << 20)]
