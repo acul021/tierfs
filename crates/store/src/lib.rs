@@ -55,6 +55,9 @@ pub struct LocalDirStore {
     root: PathBuf,
     /// Device id of the root when the store was opened.
     root_dev: u64,
+    /// Read-only opens advise the kernel against readahead (see the crate
+    /// docs, "Readahead").
+    random_reads: bool,
 }
 
 impl LocalDirStore {
@@ -70,7 +73,16 @@ impl LocalDirStore {
         Ok(LocalDirStore {
             root,
             root_dev: meta.dev(),
+            random_reads: false,
         })
+    }
+
+    /// With `on`, blobs opened for reading only get
+    /// `posix_fadvise(POSIX_FADV_RANDOM)`, which turns off the kernel's
+    /// readahead for them (see the crate docs, "Readahead").
+    pub fn with_random_reads(mut self, on: bool) -> Self {
+        self.random_reads = on;
+        self
     }
 
     /// The root directory of the store.
@@ -166,6 +178,15 @@ impl LocalDirStore {
     }
 }
 
+/// Tells the kernel that `file` is read at random offsets: no readahead.
+/// Advice only, so a failure is ignored (the reads work as before).
+fn advise_random(file: &File) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: fadvise on a file descriptor that `file` owns; it changes no
+    // memory.
+    let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+}
+
 /// Returns true if `path` is a directory, false if it does not exist, and
 /// an error for anything else (a non-directory, or a failed stat such as
 /// EIO or EACCES).
@@ -215,6 +236,9 @@ impl BlobStore for LocalDirStore {
             .write(writable)
             .open(self.blob_path(id))
             .map_err(io_err)?;
+        if self.random_reads && !writable {
+            advise_random(&file);
+        }
         Ok(Box::new(LocalBlobFile { file }))
     }
 
@@ -701,6 +725,21 @@ mod tests {
         assert_eq!(read_all(&*f), b"0123");
         f.set_len(8).unwrap();
         assert_eq!(read_all(&*f), b"0123\0\0\0\0");
+    }
+
+    #[test]
+    fn random_reads_read_the_same_bytes() {
+        let (_d, s) = store();
+        let s = s.with_random_reads(true);
+        put(&s, id(7), b"random access");
+        let f = s.open(id(7), false).unwrap();
+        let mut buf = [0u8; 6];
+        assert_eq!(f.read_at(&mut buf, 7).unwrap(), 6);
+        assert_eq!(&buf, b"access");
+        // Opened for writing, nothing is advised and writes work.
+        let w = s.open(id(7), true).unwrap();
+        w.write_at(b"R", 0).unwrap();
+        assert_eq!(read_all(&*s.open(id(7), false).unwrap()), b"Random access");
     }
 
     #[test]

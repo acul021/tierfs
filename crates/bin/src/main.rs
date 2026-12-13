@@ -257,13 +257,18 @@ fn mount_state(before: Result<Probe>, after: Result<Probe>) -> (bool, Option<Str
 
 /// Opens the store of one layer, removes its leftover temporary blobs, and
 /// wraps it in `EncryptedStore` if configured.
+/// The store of a layer. `random_reads` turns off the kernel's readahead
+/// for blobs opened for reading (L2: the engine sizes its reads itself).
 fn layer_store(
     name: &str,
     path: &Path,
     encrypt: bool,
     key_file: Option<&Path>,
+    random_reads: bool,
 ) -> Result<Arc<dyn BlobStore>> {
-    let raw = LocalDirStore::new(path).map_err(|e| fsck::open_hint(&format!("{name}.path"), e))?;
+    let raw = LocalDirStore::new(path)
+        .map_err(|e| fsck::open_hint(&format!("{name}.path"), e))?
+        .with_random_reads(random_reads);
     let removed = raw.clean_tmp()?;
     if removed > 0 {
         info!("{name}: removed {removed} leftover temporary blobs");
@@ -610,6 +615,7 @@ fn run_mount(config: &Path) -> Result<()> {
         &cfg.l1.path,
         cfg.l1.encrypt,
         cfg.l1.key_file.as_deref(),
+        false,
     )?;
     let l2 = match &cfg.l2 {
         Some(c) => Some(layer_store(
@@ -617,6 +623,7 @@ fn run_mount(config: &Path) -> Result<()> {
             &c.path,
             c.encrypt,
             c.key_file.as_deref(),
+            true,
         )?),
         None => None,
     };
