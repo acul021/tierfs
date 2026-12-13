@@ -138,7 +138,8 @@ A read of a file whose blob is not in L1 is served from L2 by range
 - A handle that has read 16 MiB in a row is a sequential reader. Its
   reads keep nothing in L1 by themselves; instead the next
   `prefetch_chunks` chunks are read into L1 ahead of it, into a quarter of
-  the budget of their own. So a stream or a check of a whole file does
+  the budget of their own. A reader that is faster than the read-ahead
+  gets no more of it, since it would only read the chunks twice from L2. So a stream or a check of a whole file does
   not push the chunks other readers keep reading out of the cache.
 - The cache holds at most `read_cache_max`. Over its budget, and when L1
   runs low on space, cached chunks are punched out of L1 again, least

@@ -76,7 +76,9 @@
 //! least `readcache::CORRELATED` after the first read, within
 //! `read_cache.window`). Reads of a sequential run (16 MiB of contiguous
 //! reads of a handle) never admit a chunk: they get the next
-//! `read_cache.prefetch_chunks` chunks read ahead instead. A blob whole in
+//! `read_cache.prefetch_chunks` chunks read ahead instead, until the run
+//! reads a chunk from L2 whose copy is still pending (`SeqTrack::outran`):
+//! for such a fast reader the read-ahead only doubles the reads from L2. A blob whole in
 //! L1 without cached chunks costs one atomic load per read here.
 //!
 //! The admitted and read-ahead chunks go to a fetch worker as a job
@@ -5114,7 +5116,9 @@ impl Handle {
         }
         let now = self.tier.episode_now();
         let access = lock(&self.seq).note(off, n as u64, now, || self.tier.next_run());
-        self.tier.cache_note(id, cell, off, n as u64, access, rule);
+        if self.tier.cache_note(id, cell, off, n as u64, access, rule) {
+            lock(&self.seq).outran(access.run);
+        }
     }
 
     /// Metrics and the throttled `record_access` of a read. `rule` is set

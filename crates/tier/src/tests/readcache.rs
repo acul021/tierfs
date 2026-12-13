@@ -431,3 +431,33 @@ fn a_fill_creates_no_l1_file_without_room() {
     assert_eq!(e.tier.cache_bytes(), 0);
     assert_eq!(read_range(&h, 0, data.len()), data);
 }
+
+#[test]
+fn a_reader_that_overtakes_its_read_ahead_gets_no_more() {
+    let (e, _m) = cache_env(64 * C, 2, 1 << 40);
+    let big = evicted_file(&e, INO, ID, 10 * CU, 12);
+    let s = e.tier.open_ino(INO, false).expect("open");
+    let mut off = 0usize;
+    let mut read_mib = |off: &mut usize| {
+        assert_eq!(
+            read_range(&s, *off as u64, 1 << 20),
+            big[*off..*off + (1 << 20)]
+        );
+        *off += 1 << 20;
+    };
+    while off < 4 * CU {
+        read_mib(&mut off);
+    }
+    // Chunks 4 and 5 are queued; the reader takes chunk 4 from L2 before
+    // their copy ran: it is faster than the read-ahead.
+    while off < 5 * CU {
+        read_mib(&mut off);
+    }
+    assert_eq!(e.tier.test_fetch_pass().unwrap(), 1);
+    assert_eq!(e.meta.map(ID).l1.count_ones(), 2);
+    while off < 10 * CU {
+        read_mib(&mut off);
+    }
+    assert_eq!(e.tier.test_fetch_pass().unwrap(), 0, "no more read-ahead");
+    assert_eq!(e.meta.map(ID).l1.count_ones(), 2);
+}

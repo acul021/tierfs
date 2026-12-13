@@ -553,7 +553,10 @@ holes. A chunk enters the cache in one of two ways:
   file) leaves nothing in the admitted part of the cache. Instead, each of
   its reads asks for the next `prefetch_chunks` chunks (default 2) that
   are not in L1. Such a chunk counts as reused, and moves to the admitted
-  part, when another access reads it.
+  part, when another access reads it. A run that reads a chunk from L2
+  while the copy of that chunk into L1 is still queued or running is as
+  fast as the read-ahead: it gets no more of it, since the read-ahead
+  would only read its chunks from L2 twice.
 
 A fetch worker copies the chunks into the blob's L1 file, after the
 fetches that wait. It creates a sparse L1 file if the blob has none

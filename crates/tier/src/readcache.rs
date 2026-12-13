@@ -11,7 +11,8 @@
 //! the window of the config. Reads of a sequential run (`SEQ_TRIGGER`
 //! contiguous bytes) never admit, so one pass over a file (a stream, a
 //! check of the whole file) admits nothing; instead a few chunks ahead of
-//! it are read into L1 (`Class::Ahead`), into a budget of their own.
+//! it are read into L1 (`Class::Ahead`), into a budget of their own, until
+//! the run overtakes the read-ahead (`SeqTrack::outran`).
 //!
 //! Cached chunks are clean and in L2. Each class has a budget and an LRU
 //! order over its chunks (by the last read that hit them). Chunks beyond
@@ -154,6 +155,9 @@ pub(crate) struct Access {
     pub(crate) run: u64,
     /// The run is sequential (`SEQ_TRIGGER`).
     pub(crate) sequential: bool,
+    /// The run gets chunks read ahead: it is sequential, and it never
+    /// overtook the read-ahead (`SeqTrack::outran`).
+    pub(crate) ahead: bool,
 }
 
 /// The runs of reads of one handle.
@@ -166,6 +170,10 @@ pub(crate) struct SeqTrack {
     bytes: u64,
     /// The last read of the run.
     at: Option<Instant>,
+    /// The run read a chunk from L2 while that chunk was being read
+    /// ahead for it: the reader is as fast as the copies into L1, and
+    /// read-ahead would only read its chunks twice from L2.
+    outran: bool,
 }
 
 impl SeqTrack {
@@ -196,11 +204,21 @@ impl SeqTrack {
             self.run = new_run();
             self.next = end;
             self.bytes = n;
+            self.outran = false;
         }
         self.at = Some(now);
+        let sequential = self.bytes >= SEQ_TRIGGER;
         Access {
             run: self.run,
-            sequential: self.bytes >= SEQ_TRIGGER,
+            sequential,
+            ahead: sequential && !self.outran,
+        }
+    }
+
+    /// The run `run` overtook its read-ahead: no more read-ahead for it.
+    pub(crate) fn outran(&mut self, run: u64) {
+        if self.run == run {
+            self.outran = true;
         }
     }
 }
@@ -234,6 +252,9 @@ pub(crate) struct Noted {
     /// Bytes from chunks not in L1.
     pub(crate) miss: u64,
     pub(crate) jobs: Vec<CacheJob>,
+    /// A sequential read took a chunk from L2 that a fill was about to
+    /// bring into L1 (see `SeqTrack::outran`).
+    pub(crate) outran: bool,
 }
 
 /// The cached chunks of one blob.
@@ -314,7 +335,11 @@ impl ReadCache {
                 continue;
             }
             out.miss += t.bytes;
-            if access.sequential || self.pending.contains(&k) {
+            if self.pending.contains(&k) {
+                out.outran |= access.sequential;
+                continue;
+            }
+            if access.sequential {
                 continue;
             }
             match self.probation.get(&k) {
@@ -358,7 +383,7 @@ impl ReadCache {
                 rule,
             });
         }
-        if access.sequential {
+        if access.ahead && !out.outran {
             let next: Vec<u64> = ahead
                 .iter()
                 .copied()
@@ -546,7 +571,8 @@ impl Tier {
     /// went through: counts hits and misses and queues the fills it
     /// earned (`ReadCache::note`). `hint` is the rule label of the read if
     /// the caller knows it. Does nothing for a blob that is whole in L1
-    /// and has no cached chunk.
+    /// and has no cached chunk. True if the read overtook the read-ahead
+    /// of its run (`SeqTrack::outran`).
     pub(crate) fn cache_note(
         &self,
         id: BlobId,
@@ -555,10 +581,10 @@ impl Tier {
         n: u64,
         access: Access,
         hint: Option<RuleLabel>,
-    ) {
+    ) -> bool {
         if n == 0 || (cell.holes.load(Ordering::SeqCst) == 0 && !cell.cached.load(Ordering::SeqCst))
         {
-            return;
+            return false;
         }
         let prefetch = u64::from(self.cfg.read_cache.prefetch_chunks);
         let (touches, ahead) = {
@@ -566,7 +592,7 @@ impl Tier {
             let map = &st.map;
             let end = off.saturating_add(n).min(map.size);
             if off >= end {
-                return;
+                return false;
             }
             let g = map.geometry;
             let count = map.count();
@@ -581,7 +607,7 @@ impl Tier {
                 });
             }
             let mut ahead = Vec::new();
-            if access.sequential {
+            if access.ahead {
                 for i in last + 1..(last + 1 + prefetch).min(count) {
                     if !map.l1.get(i) && !map.dirty.get(i) && map.l2.get(i) {
                         ahead.push(i);
@@ -605,6 +631,7 @@ impl Tier {
             m.read_cache_read(rule, noted.hit, noted.miss, noted.ahead);
         }
         self.queue_cache_jobs(noted.jobs);
+        noted.outran
     }
 
     /// Queues fills for the fetch workers. Drops the jobs beyond
@@ -1108,6 +1135,7 @@ mod tests {
         Access {
             run,
             sequential: false,
+            ahead: false,
         }
     }
 
@@ -1182,6 +1210,7 @@ mod tests {
         let seq = Access {
             run: 1,
             sequential: true,
+            ahead: true,
         };
         c.note(ID, t0, acc(5), &[miss(0)], &[], RuleLabel::DEFAULT);
         let later = t0 + Duration::from_secs(5);
@@ -1192,6 +1221,11 @@ mod tests {
         // Queued already.
         let n = c.note(ID, later, seq, &[miss(0)], &[1, 2, 3], RuleLabel::DEFAULT);
         assert_eq!(n.jobs[0].chunks, vec![3]);
+        assert!(!n.outran);
+        // The reader reaches chunk 1 before its copy into L1 is done.
+        let n = c.note(ID, later, seq, &[miss(1)], &[2, 3, 4], RuleLabel::DEFAULT);
+        assert!(n.outran);
+        assert!(n.jobs.is_empty());
     }
 
     #[test]
@@ -1217,6 +1251,7 @@ mod tests {
         let seq = Access {
             run: 7,
             sequential: true,
+            ahead: true,
         };
         let n = c.note(ID, t0, seq, &[hit(1)], &[], RuleLabel::DEFAULT);
         assert_eq!((n.hit, n.ahead), (4096, 4096));
@@ -1284,6 +1319,10 @@ mod tests {
         }
         assert_eq!(last.run, 1);
         assert!(last.sequential);
+        assert!(last.ahead);
+        t.outran(last.run);
+        let e = t.note(off, 1 << 20, now, &mut new_run);
+        assert!(e.sequential && !e.ahead, "no read-ahead once outrun");
         // A jump starts a new run.
         let d = t.note(1 << 30, 4096, now, &mut new_run);
         assert_eq!(d.run, 2);
