@@ -942,6 +942,10 @@ pub struct Tier {
     /// lock. An error fails the sync point at that step.
     #[cfg(test)]
     sync_hook: Mutex<Option<SyncHook>>,
+    /// Bumped whenever a claim is released under which a sync point
+    /// reached its commit (`release_claim`): chunks it made clean may be
+    /// free for a punch or an eviction since (`with_synced_room`).
+    sync_gen: AtomicU64,
     /// Bytes uploaded to L2 that no sync point covers yet, over all cells.
     unsynced_total: AtomicU64,
     /// Numbers the chunk uploads, for the order of the second eviction
@@ -1486,6 +1490,11 @@ struct BusyEntry {
     /// The claim holder is setting up a fetch: readers wait for it instead
     /// of reading L2 directly.
     starting: bool,
+    /// A sync point under this claim reached its commit (`mark_synced`):
+    /// it may have made chunks clean that only become free for a punch or
+    /// an eviction once the claim is released. Its release bumps
+    /// `sync_gen`.
+    synced: bool,
 }
 
 /// Why a read admits its blob, from `Tier::note_read`.
@@ -1641,6 +1650,7 @@ impl Tier {
             layers_hook: Mutex::new(None),
             #[cfg(test)]
             sync_hook: Mutex::new(None),
+            sync_gen: AtomicU64::new(0),
             unsynced_total: AtomicU64::new(0),
             upload_seq: AtomicU64::new(0),
             space_waiters: AtomicUsize::new(0),
@@ -2915,6 +2925,7 @@ impl Tier {
                 cancel: Arc::clone(&cancel),
                 fetch: None,
                 starting: false,
+                synced: false,
             },
         );
         Claim {
@@ -2925,16 +2936,39 @@ impl Tier {
     }
 
     /// Removes the claim of `id` if it is still the one with `cancel`.
+    /// Bumps `sync_gen`, under the `busy` lock, if a sync point committed
+    /// under it.
     fn release_claim(&self, id: BlobId, cancel: &Arc<AtomicBool>) {
         let mut busy = lock(&self.busy);
-        if busy
+        let ours = busy
             .get(&id)
-            .is_some_and(|e| Arc::ptr_eq(&e.cancel, cancel))
-        {
-            busy.remove(&id);
+            .is_some_and(|e| Arc::ptr_eq(&e.cancel, cancel));
+        if ours && busy.remove(&id).is_some_and(|e| e.synced) {
+            self.sync_gen.fetch_add(1, Ordering::SeqCst);
         }
         drop(busy);
         self.busy_cv.notify_all();
+    }
+
+    /// Marks `claim` as one under which a sync point reached its commit
+    /// (`BusyEntry::synced`). The sync point calls it before it takes the
+    /// cell lock for the commit, so before it clears `pending`.
+    fn mark_synced(&self, claim: &Claim<'_>) {
+        if let Some(e) = lock(&self.busy).get_mut(&claim.id) {
+            if Arc::ptr_eq(&e.cancel, &claim.cancel) {
+                e.synced = true;
+            }
+        }
+    }
+
+    /// The blobs whose claim is held by a sync point that reached its
+    /// commit (`BusyEntry::synced`).
+    fn synced_claims(&self) -> Vec<BlobId> {
+        lock(&self.busy)
+            .iter()
+            .filter(|(_, e)| e.synced)
+            .map(|(&id, _)| id)
+            .collect()
     }
 
     fn try_claim(&self, id: BlobId) -> Option<Claim<'_>> {
@@ -3238,12 +3272,28 @@ impl Tier {
     /// can stall the caller for that long, in steps of `FETCH_WAIT`, but
     /// it never syncs in a loop without waiting. A shutdown ends the wait
     /// at once with an "interrupted by shutdown" error.
+    ///
+    /// Another job's sync point clears the blob's sync work at its commit
+    /// but releases its claim later, and `f` cannot punch or evict the
+    /// chunks it made clean until then. So a claim under which a sync
+    /// point committed (`BusyEntry::synced`) counts as sync work to wait
+    /// for, and a sync point that committed and released its claim while
+    /// `f` ran (`sync_gen` moved) runs `f` again at once.
     fn with_synced_room<T>(&self, f: impl Fn() -> Result<T>) -> Result<T> {
         let mut deadline = None;
         let mut tried = HashMap::new();
         loop {
+            let seen = self.sync_gen.load(Ordering::SeqCst);
             match f() {
-                Err(Error::NoSpace) if self.has_sync_work() => {
+                Err(Error::NoSpace) => {
+                    // In this order: a sync point marks its claim before
+                    // it clears its sync work, and bumps `sync_gen` when
+                    // it releases the claim.
+                    let work = self.has_sync_work() || !self.synced_claims().is_empty();
+                    let released = self.sync_gen.load(Ordering::SeqCst) != seen;
+                    if !work && !released {
+                        return Err(Error::NoSpace);
+                    }
                     let deadline = *deadline
                         .get_or_insert_with(|| Instant::now() + self.cfg.write_wait_timeout);
                     if self.stopping() {
@@ -3252,6 +3302,10 @@ impl Tier {
                     let now = Instant::now();
                     if now >= deadline {
                         return Err(Error::NoSpace);
+                    }
+                    if released {
+                        debug!("tier: L1 lacks room, a sync point ended meanwhile, trying again");
+                        continue;
                     }
                     debug!("tier: L1 lacks room, running the pending sync points first");
                     let (chunks, busy) = self.sync_for_room(&mut tried);

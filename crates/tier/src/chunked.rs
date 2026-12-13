@@ -735,6 +735,9 @@ pub(crate) enum SyncStep {
     L1,
     /// Before the durable commit.
     Commit,
+    /// After the sync point of `sync_point`, before it releases the claim.
+    /// An error is ignored.
+    Release,
 }
 
 /// What the upload of the slots of one chunk wrote.
@@ -1740,7 +1743,9 @@ impl Tier {
     /// no write and no upload of it came since. Waits for no claim.
     /// Returns the number of chunks it made clean, and the blobs whose
     /// claim another job (not a fetch) holds: their upload or sync point
-    /// may make chunks clean a moment later.
+    /// may make chunks clean a moment later. Those include the blobs whose
+    /// sync point committed and has not released its claim yet
+    /// (`Tier::synced_claims`), though they have no sync work left.
     pub(crate) fn sync_for_room(
         &self,
         tried: &mut HashMap<BlobId, RoomMark>,
@@ -1778,6 +1783,11 @@ impl Tier {
                 }
             }
         }
+        for id in self.synced_claims() {
+            if !busy.contains(&id) {
+                busy.push(id);
+            }
+        }
         (chunks, busy)
     }
 
@@ -1791,7 +1801,9 @@ impl Tier {
             return Ok(0);
         }
         let claim = self.claim_wait(id);
-        self.sync_blob(&claim, &cell, reason)
+        let r = self.sync_blob(&claim, &cell, reason);
+        let _ = self.sync_hook(id, SyncStep::Release);
+        r
     }
 
     /// The cells with uploads that wait for a sync point.
@@ -1881,6 +1893,9 @@ impl Tier {
         if claim.cancel.load(Ordering::SeqCst) {
             return Err(Error::NotFound);
         }
+        // Before the commit clears `pending`: a write-side caller then sees
+        // sync work until the claim is released (`with_synced_room`).
+        self.mark_synced(claim);
         let mut st = cell.lock();
         // Everything uploaded so far is on disk in L2 now.
         let synced = std::mem::take(&mut st.unsynced.bytes);

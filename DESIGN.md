@@ -903,6 +903,13 @@ The waits, with what the waiting thread holds:
   after 100 ms (`FETCH_WAIT`), or on shutdown, and is followed by the
   space check and a new round. It does not wait for the claim of a
   fetch (a fetch that no thread runs yet may need a fetch worker). A
+  sync point clears the blob's sync work at its commit but releases its
+  claim only after it returns, and the chunks it made clean cannot be
+  punched or evicted until then. So the claim of a sync point that
+  reached its commit counts as sync work, and the caller waits for it
+  like for any other busy claim. A sync point that commits and releases
+  its claim while the space check runs bumps a counter (`sync_gen`), and
+  the caller then runs the space check once more without a wait. A
   blob whose sync point made nothing clean is skipped for the rest of
   the call until a write or an upload changes its state, so rounds do
   not repeat syncs of L2 that commit nothing. It fails with `ENOSPC`

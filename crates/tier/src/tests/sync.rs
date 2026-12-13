@@ -385,24 +385,27 @@ fn make_room_runs_no_sync_point_and_a_write_side_retry_does() {
     drop(w);
 }
 
-/// A write-side caller that fails for space while another thread's sync
-/// point holds the claim of the blob whose chunks it needs waits for that
-/// claim instead of failing with `NoSpace` at once, and gets the room once
-/// the other sync point made the chunks clean.
-#[test]
-fn a_write_side_retry_waits_for_another_threads_sync_point() {
+/// One blob `E` with four chunks uploaded that wait for a sync point while
+/// its writer is open, on an L1 of four chunks.
+fn one_pending() -> (Env, Arc<Metrics>, Arc<Handle>) {
     let (e, m) = sparse_env(cfg(), 4 * C);
     let data = pattern(3 * CU + 100, 20);
     let w = early_empty(&e, E, EINO);
     w.write_at(&data, 0).expect("write");
     e.tier.upload_pass().expect("upload");
     assert_eq!(dirty(&e, E), vec![true; 4]);
-    // The fsync's sync point stops at its L2 step until released.
-    let (at_l2_tx, at_l2_rx) = std::sync::mpsc::channel::<()>();
-    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
-    let gate = Mutex::new((Some(at_l2_tx), Some(go_rx)));
-    let hook: SyncHook = Arc::new(move |_: BlobId, step: SyncStep| {
-        if step == SyncStep::L2 {
+    (e, m, w)
+}
+
+/// Stops sync points at `step` until released: returns the channel that
+/// reports the stop and the one that releases it. Only the first sync
+/// point that reaches `step` stops.
+fn gate_step(e: &Env, step: SyncStep) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (at_tx, at_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let gate = Mutex::new((Some(at_tx), Some(go_rx)));
+    let hook: SyncHook = Arc::new(move |_: BlobId, at: SyncStep| {
+        if at == step {
             let mut g = lock(&gate);
             if let (Some(tx), Some(rx)) = (g.0.take(), g.1.take()) {
                 drop(g);
@@ -413,24 +416,120 @@ fn a_write_side_retry_waits_for_another_threads_sync_point() {
         Ok(())
     });
     *lock(&e.tier.sync_hook) = Some(hook);
+    (at_rx, go_tx)
+}
+
+/// Releases a gate (`gate_step`) once a write-side caller waits for a
+/// claim (`room_waits`).
+fn release_on_wait<'s>(
+    s: &'s std::thread::Scope<'s, '_>,
+    tier: &'s Tier,
+    go: mpsc::Sender<()>,
+) -> std::thread::ScopedJoinHandle<'s, ()> {
+    s.spawn(move || {
+        wait_until("a wait for the claim", || {
+            tier.room_waits.load(Ordering::SeqCst) > 0
+        });
+        go.send(()).expect("release");
+    })
+}
+
+/// The space check of a write-side caller: room for two chunks.
+fn room_for_two(e: &Env) -> Result<()> {
+    let _serial = e.tier.lock_reserving();
+    e.tier.make_room(2 * C)
+}
+
+/// `room_for_two` through `with_synced_room`.
+fn with_room(e: &Env) -> Result<()> {
+    e.tier.with_synced_room(|| room_for_two(e))
+}
+
+/// A write-side caller that fails for space while another thread's sync
+/// point holds the claim of the blob whose chunks it needs waits for that
+/// claim instead of failing with `NoSpace` at once, and gets the room once
+/// the other sync point made the chunks clean.
+#[test]
+fn a_write_side_retry_waits_for_another_threads_sync_point() {
+    let (e, m, w) = one_pending();
+    let (at_l2, go) = gate_step(&e, SyncStep::L2);
     std::thread::scope(|s| {
         let fsync = s.spawn(|| e.tier.sync_point(E, SyncReason::Fsync));
-        at_l2_rx.recv().expect("sync point at L2");
-        let release = s.spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
-            go_tx.send(()).expect("release");
-        });
-        e.tier
-            .with_synced_room(|| {
-                let _serial = e.tier.lock_reserving();
-                e.tier.make_room(2 * C)
-            })
-            .expect("room after the other sync point");
+        at_l2.recv().expect("sync point at L2");
+        let release = release_on_wait(s, &e.tier, go);
+        with_room(&e).expect("room after the other sync point");
         release.join().expect("release thread");
         fsync.join().expect("fsync thread").expect("fsync");
     });
+    assert!(e.tier.room_waits.load(Ordering::SeqCst) > 0, "it waited");
     assert_eq!(syncs(&m, SyncReason::Fsync), 1);
     assert_eq!(dirty(&e, E), vec![false; 4]);
+    assert!(e.l1.punched(E) > 0);
+    drop(w);
+}
+
+/// Another thread's sync point committed (no sync work is left) but has
+/// not released the blob's claim yet, so the chunks it made clean cannot
+/// be punched. A write-side caller that fails for space then waits for
+/// that claim instead of failing with `NoSpace`.
+#[test]
+fn a_write_side_retry_waits_for_the_claim_of_a_committed_sync_point() {
+    let (e, m, w) = one_pending();
+    let (at_release, go) = gate_step(&e, SyncStep::Release);
+    std::thread::scope(|s| {
+        let fsync = s.spawn(|| e.tier.sync_point(E, SyncReason::Fsync));
+        at_release.recv().expect("sync point committed");
+        assert_eq!(dirty(&e, E), vec![false; 4]);
+        assert!(!e.tier.has_sync_work());
+        assert!(matches!(room_for_two(&e), Err(Error::NoSpace)));
+        let release = release_on_wait(s, &e.tier, go);
+        with_room(&e).expect("room once the claim is released");
+        release.join().expect("release thread");
+        fsync.join().expect("fsync thread").expect("fsync");
+    });
+    assert!(e.tier.room_waits.load(Ordering::SeqCst) > 0, "it waited");
+    assert_eq!(syncs(&m, SyncReason::Fsync), 1);
+    assert!(e.l1.punched(E) > 0);
+    drop(w);
+}
+
+/// Another thread's sync point commits and releases the blob's claim
+/// while the space check of a write-side caller runs, after the check
+/// found the chunks dirty. No sync work is left once the check fails, but
+/// the caller runs the check again and gets the room.
+#[test]
+fn a_sync_point_that_ends_during_the_space_check_lets_it_retry() {
+    let (e, m, w) = one_pending();
+    let (at_l2, go) = gate_step(&e, SyncStep::L2);
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let go = Mutex::new(Some(go));
+    let calls = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        let tier = &e.tier;
+        let fsync = s.spawn(move || {
+            let r = tier.sync_point(E, SyncReason::Fsync);
+            done_tx.send(()).expect("done");
+            r
+        });
+        at_l2.recv().expect("sync point at L2");
+        e.tier
+            .with_synced_room(|| {
+                let r = room_for_two(&e);
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    assert!(matches!(r, Err(Error::NoSpace)), "{r:?}");
+                    // The sync point runs to its end within this check.
+                    lock(&go).take().expect("once").send(()).expect("go");
+                    done_rx.recv().expect("sync point done");
+                    assert!(!e.tier.has_sync_work());
+                }
+                r
+            })
+            .expect("room after the other sync point");
+        fsync.join().expect("fsync thread").expect("fsync");
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(e.tier.room_waits.load(Ordering::SeqCst), 0, "no wait");
+    assert_eq!(syncs(&m, SyncReason::Fsync), 1);
     assert!(e.l1.punched(E) > 0);
     drop(w);
 }
