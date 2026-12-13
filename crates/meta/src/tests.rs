@@ -816,17 +816,24 @@ fn eviction_candidates_query() {
     );
     // The query uses the partial index.
     let c = m.conn().unwrap();
-    let plan: String = c
-        .query_row(
-            "EXPLAIN QUERY PLAN SELECT id FROM blobs b
-             WHERE (b.in_l1 = 1 OR b.l1_part = 1) AND b.in_l2 = 1 AND b.dirty = 0
-               AND (?1 IS NULL OR (b.last_access, b.id) > (?1, ?2))
-             ORDER BY b.last_access, b.id",
-            rusqlite::params![Option::<i64>::None, Option::<Vec<u8>>::None],
-            |r| r.get(3),
-        )
-        .unwrap();
-    assert!(plan.contains("blobs_evict"), "{plan}");
+    // Pages after a cursor seek in it, the first one too.
+    for (at, id) in [(i64::MIN, Vec::new()), (5, vec![7u8; 16])] {
+        let mut stmt = c
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT b.id FROM blobs b {EVICTION_WHERE} LIMIT ?1"
+            ))
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(rusqlite::params![10i64, at, id], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let blobs = plan
+            .iter()
+            .find(|l| l.contains("blobs_evict"))
+            .unwrap_or_else(|| panic!("{plan:?}"));
+        assert!(blobs.starts_with("SEARCH"), "{plan:?}");
+    }
 }
 
 #[test]

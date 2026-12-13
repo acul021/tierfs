@@ -260,6 +260,15 @@ SELECT b.id, b.size, b.in_l1, b.in_l2, b.dirty, b.last_access, b.last_write,
     };
 }
 const BLOB_SELECT: &str = concat!(blob_columns!(), "\nFROM blobs b");
+
+/// The condition and order of `eviction_candidates`, after `BLOB_SELECT`:
+/// `?2` and `?3` are the `(last_access, id)` the page starts after. The
+/// bound on `last_access` alone lets the query seek in `blobs_evict`.
+const EVICTION_WHERE: &str = "
+WHERE (b.in_l1 = 1 OR b.l1_part = 1) AND b.in_l2 = 1 AND b.dirty = 0
+  AND NOT EXISTS (SELECT 1 FROM inodes i WHERE i.blob = b.id AND i.policy = 0)
+  AND b.last_access >= ?2 AND (b.last_access, b.id) > (?2, ?3)
+ORDER BY b.last_access, b.id";
 /// Blobs with punchable chunks that an early inode uses and no pinned
 /// inode without the option does, least recently accessed first, with the
 /// punchable bytes as column 9. It starts from the early inodes
@@ -2231,19 +2240,15 @@ impl MetaStore for SqliteMeta {
         let mut c = self.conn()?;
         // LRU order needs the buffered access times.
         self.flush_access(&mut c)?;
+        // The first page starts after the smallest key: one predicate, so
+        // every page seeks in the index.
         let (at, id) = match after {
-            Some((t, id)) => (Some(to_ns(t)), Some(id_bytes(id).to_vec())),
-            None => (None, None),
+            Some((t, id)) => (to_ns(t), id_bytes(id).to_vec()),
+            None => (i64::MIN, Vec::new()),
         };
         Self::read_tx(&mut c, |c| {
             let rows = c
-                .prepare_cached(&format!(
-                    "{BLOB_SELECT}
-                     WHERE (b.in_l1 = 1 OR b.l1_part = 1) AND b.in_l2 = 1 AND b.dirty = 0
-                       AND NOT EXISTS (SELECT 1 FROM inodes i WHERE i.blob = b.id AND i.policy = 0)
-                       AND (?2 IS NULL OR (b.last_access, b.id) > (?2, ?3))
-                     ORDER BY b.last_access, b.id LIMIT ?1"
-                ))?
+                .prepare_cached(&format!("{BLOB_SELECT} {EVICTION_WHERE} LIMIT ?1"))?
                 .query_map(params![limit_i64(limit), at, id], blob_from_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows.into_iter().map(blob_state).collect())
