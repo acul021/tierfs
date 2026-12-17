@@ -12,7 +12,7 @@ real-tier = ["dep:tierfs-tier"]
 tierfs-core.workspace = true
 tierfs-metrics.workspace = true
 tierfs-tier = { workspace = true, optional = true }
-fuser = { version = "0.19", default-features = false }
+fuser = { version = "0.20", default-features = false }
 libc.workspace = true
 log = "0.4"
 
