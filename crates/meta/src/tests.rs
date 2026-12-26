@@ -1008,6 +1008,42 @@ impl PolicyResolver for EarlyRules {
     }
 }
 
+/// `retag_changed` returns the blob of every file whose policy or early
+/// flag changed, once, and nothing when nothing changed.
+#[test]
+fn retag_changed_returns_each_changed_blob_once() {
+    let m = meta();
+    let r = EarlyRules;
+    let inbox = mkdir(&m, ROOT_INO, "in");
+    let hold = mkdir(&m, ROOT_INO, "hold");
+    let out = mkdir(&m, ROOT_INO, "out");
+    let d = mkdir(&m, hold, "d");
+    let a = mkfile(&m, d, "a", Policy::Pinned);
+    let b = mkfile(&m, d, "b", Policy::Pinned);
+    // c shares the blob of a: the blob is reported once.
+    let c = mkfile(&m, d, "c", Policy::Pinned);
+    m.share_blob(a, c).unwrap();
+    let f = mkfile(&m, hold, "f", Policy::Pinned);
+    m.retag(ROOT_INO, &r).unwrap();
+    // Nothing changed since.
+    assert!(m.retag_changed(ROOT_INO, &r).unwrap().is_empty());
+
+    // A directory moves from a pinned to a tiered path.
+    m.rename(hold, os("d"), out, os("d")).unwrap();
+    let mut got = m.retag_changed(d, &r).unwrap();
+    got.sort();
+    let mut want = vec![m.blob_of(a).unwrap(), m.blob_of(b).unwrap()];
+    want.sort();
+    assert_eq!(got, want);
+    assert!(m.retag_changed(d, &r).unwrap().is_empty());
+
+    // Pinned to pinned with upload_early: only the early flag changes.
+    m.rename(hold, os("f"), inbox, os("f")).unwrap();
+    assert_eq!(m.retag_changed(f, &r).unwrap(), vec![m.blob_of(f).unwrap()]);
+    assert_eq!(m.getattr(f).unwrap().policy, Policy::Pinned);
+    assert!(m.punch_allowed(m.blob_of(f).unwrap()).unwrap());
+}
+
 #[test]
 fn new_blob_has_one_dirty_chunk_in_l1() {
     let m = meta();

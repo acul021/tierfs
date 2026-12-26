@@ -147,6 +147,9 @@ impl MetaStore for HookMeta {
     fn retag(&self, ino: Ino, resolver: &dyn PolicyResolver) -> Result<()> {
         self.inner.retag(ino, resolver)
     }
+    fn retag_changed(&self, ino: Ino, resolver: &dyn PolicyResolver) -> Result<Vec<BlobId>> {
+        self.inner.retag_changed(ino, resolver)
+    }
     fn blob_of(&self, ino: Ino) -> Result<BlobId> {
         self.inner.blob_of(ino)
     }
@@ -916,4 +919,66 @@ fn early_upload_while_open_then_move_to_a_tiered_path() {
         vec![id]
     );
     tier.shutdown();
+}
+
+/// A rename between a pinned and a tiered path, and the unlink of the
+/// pinned name of a hard link, record the new state of the blob in the
+/// trace (`P` records), with no record for a rename that changes nothing.
+#[test]
+fn moves_that_change_the_policy_are_traced() {
+    use tierfs_tier::{Trace, TraceConfig, TraceHeader};
+    let e = env();
+    let path = e._dir.path().join("trace.tsv");
+    let header = TraceHeader {
+        l1_total: 1 << 30,
+        min_free: 0,
+        target_free: 0,
+        upload_delay: Duration::ZERO,
+        chunk_quiet: Duration::ZERO,
+        read_cache_max: 0,
+        read_cache_window: Duration::from_secs(3600),
+        prefetch_chunks: 0,
+        whole_fetch: false,
+        default_policy: Policy::Tiered,
+        rules: Vec::new(),
+    };
+    let trace = Trace::start(
+        TraceConfig {
+            path: path.clone(),
+            max_size: 1 << 30,
+        },
+        header,
+        None,
+    )
+    .unwrap();
+    assert!(e.tier.set_trace(trace).is_ok());
+    let pin = e.mkdir(ROOT_INO, "pin");
+    let arch = e.mkdir(ROOT_INO, "archive");
+    let f = e.file(pin, "f", b"payload");
+    let id = e.meta.blob_of(f).unwrap();
+    e.fs.op_rename(pin, n("f"), arch, n("f"), 0).unwrap();
+    e.fs.op_rename(arch, n("f"), arch, n("g"), 0).unwrap();
+    e.fs.op_rename(arch, n("g"), pin, n("f"), 0).unwrap();
+    e.fs.op_link(f, arch, n("f")).unwrap();
+    e.fs.op_unlink(pin, n("f")).unwrap();
+    e.tier.shutdown();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let p: Vec<String> = text
+        .lines()
+        .filter(|l| l.starts_with("P\t"))
+        .map(|l| {
+            let mut f: Vec<&str> = l.split('\t').collect();
+            f[1] = "t";
+            f.join("\t")
+        })
+        .collect();
+    assert_eq!(
+        p,
+        [
+            format!("P\tt\t{id}\ttiered\t0\t-"),
+            format!("P\tt\t{id}\tpinned\t0\t-"),
+            format!("P\tt\t{id}\ttiered\t0\t-"),
+        ],
+        "{text}"
+    );
 }

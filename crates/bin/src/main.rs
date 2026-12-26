@@ -51,7 +51,9 @@ use tierfs_fuse::{mount_config, TierFs};
 use tierfs_meta::SqliteMeta;
 use tierfs_metrics::{Metrics, MetricsConfig, RuleMatcher};
 use tierfs_store::LocalDirStore;
-use tierfs_tier::{CacheMax, ReadCacheConfig, Tier, TierConfig};
+use tierfs_tier::{
+    CacheMax, ReadCacheConfig, Tier, TierConfig, Trace, TraceConfig, TraceHeader, TraceRule,
+};
 
 const DEFAULT_CONFIG: &str = "/etc/tierfs/config.toml";
 /// FUSE worker threads. Several, so that a read waiting on L2 does not
@@ -301,6 +303,52 @@ fn new_metrics(cfg: &Arc<Config>) -> Metrics {
         cfg.rules.labels(),
         Arc::new(ConfigRules(cfg.clone())),
     )
+}
+
+/// Starts the trace of `[trace]`. Its header describes L1 and the rules
+/// for the replay (`tools/trace_replay.py`); the rule names of the records
+/// need `metrics`.
+fn start_trace(
+    cfg: &Config,
+    t: &tierfs_config::TraceConfig,
+    l1: &dyn BlobStore,
+    metrics: Option<Arc<Metrics>>,
+) -> Result<Trace> {
+    let l1_total = l1.space()?.total;
+    let header = TraceHeader {
+        l1_total,
+        min_free: cfg.l1.min_free,
+        target_free: cfg.l1.target_free,
+        upload_delay: cfg.tiering.upload_delay,
+        chunk_quiet: cfg.tiering.chunk_quiet,
+        read_cache_max: match cfg.tiering.read_cache_max {
+            CacheSize::Bytes(n) => n,
+            CacheSize::Fraction(f) => (l1_total as f64 * f.clamp(0.0, 1.0)) as u64,
+        },
+        read_cache_window: cfg.tiering.read_cache_window,
+        prefetch_chunks: cfg.tiering.prefetch_chunks,
+        whole_fetch: cfg.tiering.whole_fetch,
+        default_policy: cfg.rules.default_policy(),
+        rules: cfg
+            .rules
+            .rules()
+            .iter()
+            .map(|r| TraceRule {
+                name: r.label(),
+                policy: r.policy,
+                upload_early: r.upload_early,
+            })
+            .collect(),
+    };
+    if metrics.is_none() {
+        warn!("trace: without metrics_listen the records carry no rule names");
+    }
+    let cfg = TraceConfig {
+        path: t.path.clone(),
+        max_size: t.max_size,
+    };
+    Trace::start(cfg, header, metrics)
+        .map_err(|e| Error::Other(format!("starting the trace {}: {e}", t.path.display())))
 }
 
 /// Starts coverage tracking for every blob already in L1, labelled with the
@@ -631,8 +679,9 @@ fn run_mount(config: &Path) -> Result<()> {
     };
 
     let meta = Arc::new(SqliteMeta::open(&cfg.db, cfg.policy_for(Path::new("/")))?);
-    // The rules may have changed since the last run.
-    meta.retag(ROOT_INO, &*cfg)?;
+    // The rules may have changed since the last run. The trace records
+    // the blobs whose state changed, once it runs.
+    let retagged = meta.retag_changed(ROOT_INO, &*cfg)?;
     own_fresh_root(&*meta)?;
     let meta_dyn: Arc<dyn MetaStore> = meta.clone();
 
@@ -683,6 +732,14 @@ fn run_mount(config: &Path) -> Result<()> {
         tier_cfg,
         metrics.clone(),
     );
+    if let Some(t) = &cfg.trace {
+        // Before the mount, so every handle is traced.
+        let trace = start_trace(&cfg, t, &*l1, metrics.clone())?;
+        if tier.set_trace(trace).is_err() {
+            return Err(Error::Other("the trace was set twice".into()));
+        }
+        tier.policy_changed(&retagged);
+    }
     tier.start()?;
 
     let resolver: Arc<dyn PolicyResolver> = cfg.clone();

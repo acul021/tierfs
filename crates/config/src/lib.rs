@@ -43,6 +43,13 @@
 //!   slots, so a chunk with holes no longer waits); it is accepted with any
 //!   value and a warning ([`Config::deprecated`]), which `tierfs` and
 //!   `tierfs fsck` log.
+//! - `[trace]`: unset, so nothing is traced. With the table, `path` is
+//!   required (absolute, not inside the mountpoint, the layers or the
+//!   database path) and `max_size` defaults to `"1G"`, at least `"1M"`.
+//!   tierfs then writes a record of the opens, reads, writes,
+//!   truncations, closes and deletes it serves to `path`, and renames the
+//!   file to `<path>.1` once it reaches `max_size` (see the tier engine's
+//!   module `trace`). The rule names in it need `metrics_listen`.
 //! - `[[rule]] upload_early`: `false`. With `true`, files under the rule
 //!   are uploaded slot by slot while they are still being written (each
 //!   64 KiB slot once it was not written for `chunk_quiet`), also under a
@@ -50,7 +57,8 @@
 //! - `[[rule]] name`: the rule path. The name is the value of the `rule`
 //!   label of the metrics. Paths that no rule matches use `rule="default"`.
 //!   Names must be unique, not blank, at most 64 characters, and
-//!   `default` and `untracked` are reserved.
+//!   `default`, `untracked` and `-` (the rule of trace records without
+//!   metrics) are reserved.
 //!
 //! Unknown keys are an error, so a typo does not silently fall back to a
 //! default.
@@ -86,6 +94,8 @@ pub struct Config {
     /// `None` means there is no remote layer and every path is pinned.
     pub l2: Option<L2Config>,
     pub tiering: TieringConfig,
+    /// The trace of the requests tierfs serves, if any.
+    pub trace: Option<TraceConfig>,
     /// The prefix rules and the default policy (see [`Rules`]). This is the
     /// only place the default policy is stored: use
     /// `rules.default_policy()`.
@@ -117,6 +127,23 @@ pub struct L2Config {
     /// Set if and only if `encrypt` is true.
     pub key_file: Option<PathBuf>,
 }
+
+/// The `[trace]` table: where tierfs records the requests it serves, for
+/// an offline replay of cache policies (`tools/trace_replay.py`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraceConfig {
+    /// The trace file. Absolute, outside the mountpoint and the layers.
+    pub path: PathBuf,
+    /// The file is renamed to `<path>.1` once it reaches this many bytes,
+    /// so at most twice this much is on disk. At least [`MIN_TRACE_SIZE`].
+    pub max_size: u64,
+}
+
+/// Default `[trace] max_size`.
+pub const DEFAULT_TRACE_SIZE: u64 = 1 << 30;
+/// Smallest `[trace] max_size` accepted: a trace file must hold its header
+/// and more than a few records before it rotates.
+pub const MIN_TRACE_SIZE: u64 = 1 << 20;
 
 /// The size of the read cache: bytes, or a fraction of the L1
 /// filesystem's total size.
@@ -236,8 +263,9 @@ impl Rule {
 pub const MAX_RULE_NAME: usize = 64;
 
 /// Values of the `rule` label that a rule name may not take: the label of
-/// unmatched paths and the label of blobs the metrics do not track.
-pub const RESERVED_RULE_NAMES: [&str; 2] = ["default", "untracked"];
+/// unmatched paths, the label of blobs the metrics do not track, and the
+/// rule of trace records written without metrics.
+pub const RESERVED_RULE_NAMES: [&str; 3] = ["default", "untracked", "-"];
 
 /// The prefix rules plus the default policy. Implements [`PolicyResolver`].
 ///
@@ -404,6 +432,7 @@ struct RawConfig {
     l1: RawL1,
     l2: Option<RawL2>,
     tiering: Option<RawTiering>,
+    trace: Option<RawTrace>,
     #[serde(default, rename = "rule")]
     rules: Vec<RawRule>,
 }
@@ -426,6 +455,13 @@ struct RawL2 {
     #[serde(default)]
     encrypt: bool,
     key_file: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTrace {
+    path: PathBuf,
+    max_size: Option<RawSize>,
 }
 
 #[derive(Deserialize)]
@@ -794,7 +830,33 @@ impl RawConfig {
         }
         let rules = Rules::new(rules, default_policy)?;
 
+        // Trace
+        let trace = match self.trace {
+            None => None,
+            Some(raw) => {
+                check_absolute("trace.path", &raw.path)?;
+                let max_size = raw
+                    .max_size
+                    .map(|s| s.to_bytes("trace.max_size"))
+                    .transpose()?
+                    .unwrap_or(DEFAULT_TRACE_SIZE);
+                if max_size < MIN_TRACE_SIZE {
+                    return Err(invalid(format!(
+                        "trace.max_size ({max_size} bytes) must be at least 1M \
+                         ({MIN_TRACE_SIZE} bytes)"
+                    )));
+                }
+                Some(TraceConfig {
+                    path: raw.path,
+                    max_size,
+                })
+            }
+        };
+
         check_no_nesting(&self.mountpoint, &self.db, &l1, l2.as_ref())?;
+        if let Some(t) = &trace {
+            check_trace_path(&self.mountpoint, &self.db, &l1, l2.as_ref(), &t.path)?;
+        }
 
         Ok(Config {
             mountpoint: self.mountpoint,
@@ -805,6 +867,7 @@ impl RawConfig {
             l1,
             l2,
             tiering,
+            trace,
             rules,
             deprecated,
         })
@@ -902,6 +965,51 @@ fn check_no_nesting(
                 "l1.path ({}) and l2.path ({}) must not be nested",
                 a.display(),
                 b.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Rejects a trace file inside the mountpoint (the writer thread would
+/// call into the filesystem it traces, and every write of it would be
+/// traced again), inside a layer (its directory belongs to the blob store,
+/// and in L1 the file would take the space the evictor manages), and at
+/// the path of the database or of its `-wal` and `-shm` files. Compared
+/// lexically, like `check_no_nesting`.
+fn check_trace_path(
+    mountpoint: &Path,
+    db: &Path,
+    l1: &L1Config,
+    l2: Option<&L2Config>,
+    trace: &Path,
+) -> Result<()> {
+    let t = normalize_query_path(trace);
+    let mut dirs = vec![
+        ("mountpoint", normalize_query_path(mountpoint)),
+        ("l1.path", normalize_query_path(&l1.path)),
+    ];
+    if let Some(l2) = l2 {
+        dirs.push(("l2.path", normalize_query_path(&l2.path)));
+    }
+    for (key, dir) in &dirs {
+        if t.starts_with(dir) {
+            return Err(invalid(format!(
+                "trace.path ({}) must not be inside {key} ({})",
+                t.display(),
+                dir.display()
+            )));
+        }
+    }
+    // SQLite keeps the database in three files.
+    let db = normalize_query_path(db);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut f = db.clone().into_os_string();
+        f.push(suffix);
+        if t.as_os_str() == f {
+            return Err(invalid(format!(
+                "trace.path ({}) must not be a file of the database",
+                t.display()
             )));
         }
     }
@@ -1115,6 +1223,8 @@ path = "/srv/tierfs/l1"
         assert!(parse(&named(&"x".repeat(64))).is_ok());
         assert_invalid(&named("default"), "reserved");
         assert_invalid(&named("untracked"), "reserved");
+        assert_invalid(&named("-"), "reserved");
+        assert!(parse(&named("-x")).is_ok());
         // Clashes with the default name (the path) of the other rule.
         assert_invalid(&named("/staging"), "duplicate rule name");
         assert!(parse(&named("scratch")).is_ok());
@@ -1462,6 +1572,63 @@ path = "/srv/tierfs/l1"
         );
         // A sibling whose name shares a prefix is fine.
         parse(&example_with("\"/srv/tierfs/l1\"", "\"/mnt/pool2/l1\"")).unwrap();
+    }
+
+    #[test]
+    fn trace_is_optional_parsed_and_checked() {
+        assert_eq!(parse(EXAMPLE).unwrap().trace, None);
+        let with = |table: &str| format!("{EXAMPLE}\n[trace]\n{table}");
+        let c = parse(&with("path = \"/var/lib/tierfs/trace.tsv\"\n")).unwrap();
+        assert_eq!(
+            c.trace,
+            Some(TraceConfig {
+                path: p("/var/lib/tierfs/trace.tsv"),
+                max_size: 1 << 30,
+            })
+        );
+        let c = parse(&with(
+            "path = \"/var/lib/tierfs/trace.tsv\"\nmax_size = \"2G\"\n",
+        ))
+        .unwrap();
+        assert_eq!(c.trace.unwrap().max_size, 2 << 30);
+        // The smallest size.
+        let c = parse(&with("path = \"/t/trace.tsv\"\nmax_size = \"1M\"\n")).unwrap();
+        assert_eq!(c.trace.unwrap().max_size, 1 << 20);
+        assert_invalid(
+            &with("path = \"/t/trace.tsv\"\nmax_size = 1048575\n"),
+            "trace.max_size (1048575 bytes) must be at least 1M",
+        );
+        assert_invalid(&with("max_size = \"1G\"\n"), "missing field `path`");
+        assert_invalid(
+            &with("path = \"trace.tsv\"\n"),
+            "trace.path must be an absolute path",
+        );
+        assert_invalid(
+            &with("path = \"/t/trace.tsv\"\nsize = \"1G\"\n"),
+            "unknown field",
+        );
+        // Nesting.
+        assert_invalid(
+            &with("path = \"/mnt/pool/./logs/trace.tsv\"\n"),
+            "trace.path (/mnt/pool/logs/trace.tsv) must not be inside mountpoint (/mnt/pool)",
+        );
+        assert_invalid(
+            &with("path = \"/srv/tierfs/l1/trace.tsv\"\n"),
+            "must not be inside l1.path",
+        );
+        assert_invalid(
+            &with("path = \"/mnt/remote/tierfs/trace.tsv\"\n"),
+            "must not be inside l2.path",
+        );
+        for f in ["meta.sqlite", "meta.sqlite-wal", "meta.sqlite-shm"] {
+            assert_invalid(
+                &with(&format!("path = \"/var/lib/tierfs/{f}\"\n")),
+                "must not be a file of the database",
+            );
+        }
+        parse(&with("path = \"/var/lib/tierfs/meta.sqlite.trace\"\n")).unwrap();
+        // A sibling of the mountpoint whose name shares a prefix is fine.
+        parse(&with("path = \"/mnt/pool.trace\"\n")).unwrap();
     }
 
     #[test]

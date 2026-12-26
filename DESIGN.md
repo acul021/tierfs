@@ -716,6 +716,43 @@ It holds the blob's claim while it copies. Once a punched blob is clean,
 it is a candidate of the first stage again, which evicts the rest of its
 L1 copy whole.
 
+## Trace
+
+With `[trace]` in the config, the engine records the requests it serves
+for an offline replay of cache policies (`tools/trace_replay.py`). The
+binary starts the trace and hands it to the engine (`Tier::set_trace`, a
+`OnceLock`), so without it every operation pays one `OnceLock` load. With
+it, an open, a read, a write, a truncation to another length, a close or a
+delete sends a 64-byte event into a bounded channel (65,536 events) with
+`try_send`: no allocation, no lock besides the channel's, no wait. A full
+channel drops the event and counts it. A handle gets a number at its open,
+unique within the run. A retag that changes the policy or the early flag
+of files (after a rename, a link or an unlink) returns their blobs
+(`MetaStore::retag_changed`), and the FUSE layer hands them to the engine
+(`Tier::policy_changed`), which sends their new state: pinned if a pinned
+inode uses the blob, early if the evictor may punch its chunks
+(`punch_allowed`), and the rule of its first path. The binary does the
+same for the retag at its start, once the trace runs.
+
+One writer thread takes the events. It merges a read or write of a handle
+that continues the handle's pending record (same kind, blob and layer,
+starting where it ended, within a second of the event before and less
+than a second after the first), and writes a pending record when the next
+event of its handle does not continue it, when it is a second old
+(checked every 250 ms), at the close of the handle and at the end. It
+resolves the rule names: the rule of the blob's last policy change (the
+metrics keep a blob's label across a rename), else the read path's hint
+for reads from L2, else the rule the metrics track for the blob, else the
+last hint of a read of the blob, else `untracked`. It formats the lines
+into a buffer, flushes it at least once a second, notes dropped events in
+an `X` record before the next record, and renames the file to `<path>.1`
+once it holds `max_size` bytes. A write error ends the thread with one
+warning and turns the trace off; the filesystem goes on. An error at the
+start (the file cannot be opened) stops the binary before the mount.
+`Tier::shutdown` closes the trace last: the writer writes what is
+pending, flushes and ends, and shutdown joins it. The format is in the
+README ("Trace") and the docs of the module `trace`.
+
 ## Write backpressure
 
 A write needs the L1 space it newly allocates: its bytes past the end of

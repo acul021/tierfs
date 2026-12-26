@@ -552,6 +552,18 @@
 //! `in_l1 = false` sticks, even if the L1 delete fails and is retried
 //! later: from then on reads go to L2 and the coverage of the L1 copy is
 //! final. Only the space comes back late.
+//!
+//! # Trace
+//!
+//! Module `trace`. With a [`Trace`] set ([`Tier::set_trace`], once,
+//! before the mount), every open, read, write, truncation to another
+//! length, close and delete sends one fixed-size event to the trace's
+//! writer thread with `try_send`, for an offline replay of cache
+//! policies, and `policy_changed` records the new state of blobs whose
+//! files a retag changed. A handle gets its trace number at the open
+//! (`Handle::trace_id`, 0 when nothing traces it). Without a trace the
+//! cost is one `OnceLock` load per operation. `shutdown` closes the trace
+//! last, after the workers and the sync points.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -571,6 +583,9 @@ mod chunked;
 #[cfg(any(test, feature = "test-hooks"))]
 mod hooks;
 mod readcache;
+mod trace;
+
+pub use trace::{Trace, TraceConfig, TraceHeader, TraceRule};
 
 use admission::{AdmitRule, BlobInfo, Episodes, Note, Reason};
 use chunked::ChunkCell;
@@ -1124,6 +1139,8 @@ pub struct Tier {
     sleep: Mutex<()>,
     sleep_cv: Condvar,
     workers: Mutex<Vec<JoinHandle<()>>>,
+    /// The trace of the requests, if the binary set one (`set_trace`).
+    trace: std::sync::OnceLock<Trace>,
 }
 
 /// Locks a mutex and ignores poisoning: a panic in another thread does not
@@ -1822,7 +1839,42 @@ impl Tier {
             sleep: Mutex::new(()),
             sleep_cv: Condvar::new(),
             workers: Mutex::new(Vec::new()),
+            trace: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Records the requests the engine serves to `trace` from now on (see
+    /// the module `trace`). Set it before the first handle is opened:
+    /// handles opened before stay out of the trace. Only one trace per
+    /// engine; a second one is returned as the error.
+    pub fn set_trace(&self, trace: Trace) -> std::result::Result<(), Trace> {
+        self.trace.set(trace)
+    }
+
+    /// A retag changed the policy or the early flag of files that use the
+    /// blobs `ids` (`MetaStore::retag_changed`): records their new state in
+    /// the trace, as the evictor sees it (pinned if a pinned inode uses the
+    /// blob, early if `punch_allowed`), with the rule of the blob's first
+    /// path. Costs nothing without a trace; a blob gone meanwhile is
+    /// skipped.
+    pub fn policy_changed(&self, ids: &[BlobId]) {
+        let Some(t) = self.trace.get() else {
+            return;
+        };
+        for &id in ids {
+            let r = self
+                .meta
+                .blob(id)
+                .and_then(|b| Ok((b.pinned_refs > 0, self.meta.punch_allowed(id)?)));
+            match r {
+                Ok((pinned, early)) => {
+                    let rule = self.metrics.as_ref().map(|m| self.rule_of(m, id));
+                    t.policy(id, pinned, early, rule);
+                }
+                Err(Error::NotFound) => {}
+                Err(e) => warn!("tier: state of blob {id} for the trace: {e}"),
+            }
+        }
     }
 
     /// Spawns the worker threads. Without L2 there is nothing to upload,
@@ -1957,6 +2009,10 @@ impl Tier {
         // be uploaded again after the restart.
         let _ = self.sync_pending(tierfs_metrics::SyncReason::Shutdown, true);
         self.finish_repairs(REPAIR_GRACE);
+        // Last: the writer writes what is pending, flushes and ends.
+        if let Some(t) = self.trace.get() {
+            t.close();
+        }
     }
 
     /// Retries pending repairs until none is left or `grace` has passed, then
@@ -2675,7 +2731,7 @@ impl Tier {
         // for writing that writes nothing (touch, fsync, a truncation to
         // the current size) fetches nothing, and keeps the blob from
         // neither eviction nor upload.
-        let handle = Handle {
+        let mut handle = Handle {
             tier,
             state,
             ino,
@@ -2683,8 +2739,13 @@ impl Tier {
             writer: AtomicBool::new(false),
             last_access: Mutex::new(Instant::now()),
             seq: Mutex::new(SeqTrack::default()),
+            trace_id: 0,
         };
         drop(handle.ready(false)?);
+        // After `ready`: a failed open records neither an open nor a close.
+        if let Some(t) = self.trace.get() {
+            handle.trace_id = t.open(id, ino, write);
+        }
         if let Err(e) = self.meta.record_access(id, SystemTime::now()) {
             warn!("tier: record_access of {id} failed: {e}");
         }
@@ -3059,6 +3120,9 @@ impl Tier {
             return;
         }
         lock(&self.delete_retry).remove(&id);
+        if let Some(t) = self.trace.get() {
+            t.delete(id);
+        }
         // First: the cell may keep the L2 blob open for a sync point, and
         // some servers refuse to delete an open file.
         self.drop_cell(id);
@@ -5053,6 +5117,8 @@ pub struct Handle {
     last_access: Mutex<Instant>,
     /// The runs of this handle's reads, for the read cache.
     seq: Mutex<SeqTrack>,
+    /// The handle's number in the trace; 0 if it is not traced.
+    trace_id: u64,
 }
 
 impl Handle {
@@ -5174,6 +5240,7 @@ impl Handle {
             };
             if !on_l2 {
                 let n = file.read_at(buf, off)?;
+                self.trace_read(id, off, n, false, None);
                 self.after_read(id, Layer::L1, off, n, None);
                 if let Some(cell) = &cell {
                     self.cache_after_read(id, cell, off, n, None);
@@ -5182,6 +5249,7 @@ impl Handle {
             }
             match self.tier.read_through(id, &*file, buf, off, direct)? {
                 Some(r) => {
+                    self.trace_read(id, off, r.n, r.layer == Layer::L2, r.rule);
                     self.after_read(id, r.layer, off, r.n, r.rule);
                     if !r.fetched && r.n > 0 && self.tier.cache_on() {
                         if let Ok(cell) = self.tier.chunk_cell(id) {
@@ -5194,6 +5262,16 @@ impl Handle {
                 // directly.
                 None => direct = true,
             }
+        }
+    }
+
+    /// Sends a read of `n` bytes to the trace, if there is one.
+    fn trace_read(&self, id: BlobId, off: u64, n: usize, l2: bool, rule: Option<RuleLabel>) {
+        if n == 0 || self.trace_id == 0 {
+            return;
+        }
+        if let Some(t) = self.tier.trace.get() {
+            t.read(self.trace_id, id, off, n as u64, l2, rule);
         }
     }
 
@@ -5271,7 +5349,7 @@ impl Handle {
         end: u64,
         new_len: Option<u64>,
         op: impl FnOnce(&dyn BlobFile) -> Result<u64>,
-    ) -> Result<()> {
+    ) -> Result<BlobId> {
         if !self.write {
             return Err(Error::Invalid("handle not opened for writing".into()));
         }
@@ -5281,6 +5359,7 @@ impl Handle {
         let _space = self.tier.wait_for_write_space(id, start, end)?;
         let mut op = Some(op);
         let mut orphaned = Vec::new();
+        let mut written = id;
         let r = loop {
             // Again for a blob that `share` or `refresh_ino` put in place
             // meanwhile: brought into L1 before the resize hold is taken.
@@ -5299,8 +5378,16 @@ impl Handle {
                 }
                 None => None,
             };
-            match self.modify_inner(start, end, new_len, &mut op, hold, &mut orphaned) {
-                Ok(None) => break Ok(()),
+            match self.modify_inner(
+                start,
+                end,
+                new_len,
+                &mut op,
+                hold,
+                &mut orphaned,
+                &mut written,
+            ) {
+                Ok(None) => break Ok(written),
                 Ok(Some(cell)) => {
                     // A length change holds the cell or waits for it.
                     if new_len.is_none() {
@@ -5442,9 +5529,10 @@ impl Handle {
     }
 
     /// The part of `modify` under the state lock. Runs `op` (taken out of
-    /// its option) and returns `None`, or returns the cell of the blob
-    /// without running it if `begin_write` asks to start over
-    /// (`Begin::Retry`).
+    /// its option), sets `written` to the blob it ran on and returns
+    /// `None`, or returns the cell of the blob without running it if
+    /// `begin_write` asks to start over (`Begin::Retry`).
+    #[allow(clippy::too_many_arguments)]
     fn modify_inner<F: FnOnce(&dyn BlobFile) -> Result<u64>>(
         &self,
         start: u64,
@@ -5453,6 +5541,7 @@ impl Handle {
         op: &mut Option<F>,
         hold: Option<chunked::ResizeHold>,
         orphaned: &mut Vec<BlobId>,
+        written: &mut BlobId,
     ) -> Result<Option<Arc<ChunkCell>>> {
         let tier = &*self.tier;
         let (mut st, file) = self.private_state(orphaned)?;
@@ -5473,6 +5562,7 @@ impl Handle {
         match op(&*file) {
             Ok(size) => {
                 mark.finish(size)?;
+                *written = st.id;
                 if let Some(m) = &tier.metrics {
                     let id = st.id;
                     m.l1_resident(id, size, || tier.rule_of(m, id));
@@ -5507,12 +5597,18 @@ impl Handle {
         if end > MAX_FILE_SIZE {
             return Err(Error::FileTooBig);
         }
-        self.modify(off, end, None, |f| {
+        let id = self.modify(off, end, None, |f| {
             f.write_at(buf, off)?;
             // The file length, not a cached size: other states (a handle
             // opened by blob id) may have grown the blob too.
             Ok(f.len()?.max(end))
-        })
+        })?;
+        if self.trace_id != 0 {
+            if let Some(t) = self.tier.trace.get() {
+                t.write(self.trace_id, id, off, buf.len() as u64);
+            }
+        }
+        Ok(())
     }
 
     /// Truncates or extends the file to `len`. A reservation of the blob
@@ -5537,10 +5633,15 @@ impl Handle {
             Ok(false) => {}
             Err(e) => debug!("tier: length check of blob {id}: {e}, taking the full path"),
         }
-        self.modify(len, len, Some(len), |f| {
+        let id = self.modify(len, len, Some(len), |f| {
             f.set_len(len)?;
             Ok(len)
         })?;
+        if self.trace_id != 0 {
+            if let Some(t) = self.tier.trace.get() {
+                t.truncate(self.trace_id, id, len);
+            }
+        }
         self.tier.clamp_reservation(self.blob_id(), len);
         Ok(())
     }
@@ -5596,6 +5697,11 @@ impl Handle {
 
 impl Drop for Handle {
     fn drop(&mut self) {
+        if self.trace_id != 0 {
+            if let Some(t) = self.tier.trace.get() {
+                t.close_handle(self.trace_id);
+            }
+        }
         let delete = self.release_state();
         if let Some(ino) = self.ino {
             self.tier.release_file(ino);

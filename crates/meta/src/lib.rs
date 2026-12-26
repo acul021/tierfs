@@ -99,7 +99,7 @@
 //! The draft does not track open handles here, so a caller that keeps reading
 //! an unlinked file through an open handle must hold on to the blob itself.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -2032,7 +2032,14 @@ impl MetaStore for SqliteMeta {
     }
 
     fn retag(&self, ino: Ino, resolver: &dyn PolicyResolver) -> Result<()> {
+        self.retag_changed(ino, resolver).map(|_| ())
+    }
+
+    fn retag_changed(&self, ino: Ino, resolver: &dyn PolicyResolver) -> Result<Vec<BlobId>> {
         self.write(|c| {
+            // In the order found; the set keeps each blob once.
+            let mut changed: Vec<BlobId> = Vec::new();
+            let mut seen: HashSet<BlobId> = HashSet::new();
             let mut queue: VecDeque<(Ino, Vec<PathBuf>)> = VecDeque::new();
             queue.push_back((ino, paths_c(c, ino)?));
             let mut update =
@@ -2068,6 +2075,11 @@ impl MetaStore for SqliteMeta {
                 let early = early.unwrap_or(was_early);
                 if policy != node.policy || early != was_early {
                     update.execute(params![size_i64(cur)?, policy_code(policy), early])?;
+                    if let (FileKind::File, Some(id)) = (node.kind, node.blob) {
+                        if seen.insert(id) {
+                            changed.push(id);
+                        }
+                    }
                 }
                 if !node.is_dir() {
                     continue;
@@ -2092,7 +2104,7 @@ impl MetaStore for SqliteMeta {
                     queue.push_back((child, child_paths));
                 }
             }
-            Ok(())
+            Ok(changed)
         })
     }
 

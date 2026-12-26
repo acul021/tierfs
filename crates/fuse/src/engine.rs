@@ -53,6 +53,13 @@ pub trait Engine: Send + Sync + 'static {
     /// The space of each layer, hottest first. `statfs` combines them with
     /// `tierfs_core::fs_space`.
     fn layer_spaces(&self) -> Result<Vec<LayerSpace>>;
+
+    /// A retag changed the policy or the early flag of files that use
+    /// these blobs (`MetaStore::retag_changed`). The engine's trace records
+    /// their new state. The default does nothing.
+    fn policy_changed(&self, ids: &[BlobId]) {
+        let _ = ids;
+    }
 }
 
 /// An open blob. Dropping it is the release.
@@ -110,6 +117,10 @@ mod real {
 
         fn layer_spaces(&self) -> Result<Vec<LayerSpace>> {
             Tier::layer_spaces(self)
+        }
+
+        fn policy_changed(&self, ids: &[BlobId]) {
+            Tier::policy_changed(self, ids)
         }
     }
 

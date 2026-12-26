@@ -842,8 +842,9 @@ impl<E: Engine> TierFs<E> {
     /// Recomputes the policy of an inode that lost a name, if it still
     /// exists. Losing the last Pinned name makes it Tiered.
     fn retag_if_alive(&self, ino: Ino) {
-        match self.meta.retag(ino, &*self.resolver) {
-            Ok(()) | Err(Error::NotFound) => {}
+        match self.meta.retag_changed(ino, &*self.resolver) {
+            Ok(changed) => self.tier.policy_changed(&changed),
+            Err(Error::NotFound) => {}
             Err(e) => error!("retag of inode {ino} after it lost a name: {e}"),
         }
     }
@@ -875,9 +876,12 @@ impl<E: Engine> TierFs<E> {
     /// change already happened, so a failure here is logged, not returned:
     /// the policies stay stale until the next retag of that subtree.
     fn after_move(&self, ino: Ino) {
-        if let Err(e) = self.meta.retag(ino, &*self.resolver) {
-            error!("retag of inode {ino} after a move failed: {e}");
-            return;
+        match self.meta.retag_changed(ino, &*self.resolver) {
+            Ok(changed) => self.tier.policy_changed(&changed),
+            Err(e) => {
+                error!("retag of inode {ino} after a move failed: {e}");
+                return;
+            }
         }
         self.queue_pin(ino);
     }

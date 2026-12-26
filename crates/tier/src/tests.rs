@@ -4747,6 +4747,7 @@ mod noop;
 mod readcache;
 mod slots;
 mod sync;
+mod trace;
 
 #[test]
 fn an_eviction_with_open_readers_does_not_wait_for_the_table_of_states() {

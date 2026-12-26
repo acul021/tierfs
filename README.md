@@ -110,8 +110,9 @@ The main keys:
 | `[tiering]` | `sync_max_bytes`, `sync_max_age`: a file whose uploads wait for a sync point gets one once they wrote this many bytes or the first of them is this old (defaults `1G`, `10m`, both greater than 0) |
 | `[tiering]` | `chunk_hole_wait`: deprecated since 0.3.0 and ignored (any value is accepted with a warning, also by `tierfs fsck`); slots no longer wait for the holes of their chunk |
 | `[tiering]` | `write_wait_timeout`: how long a write waits for L1 space before it fails (default `3m`, greater than 0, at most `15m`) |
+| `[trace] path`, `max_size` | record the requests tierfs serves to `path` for an offline replay (see "Trace"), optional; `max_size` defaults to `"1G"`, at least `"1M"` |
 | `[[rule]] path`, `policy` | prefix rules; the longest matching prefix wins |
-| `[[rule]] name` | optional value of the `rule` metrics label (default: the path) |
+| `[[rule]] name` | optional value of the `rule` metrics label (default: the path; `default`, `untracked` and `-` are reserved) |
 | `[[rule]] upload_early` | upload the slots of files under the rule while they are written (default `false`, needs `[l2]`) |
 
 `episode_gap` must be greater than 0, `admit_window` at least
@@ -407,6 +408,93 @@ from L2 into the temporary L1 copy that the fetch fills, so a later read of
 the same chunk comes from L1 and the fetch skips it. Within a fetch every
 byte crosses L2 once.
 
+## Trace
+
+With a `[trace]` table, tierfs records every open, read, write,
+truncation to another length, close and delete it serves in a text file,
+and every change of a file's policy by a rename, link or unlink, so cache
+policies can be compared offline on real traffic:
+
+```toml
+[trace]
+path = "/var/lib/tierfs/trace.tsv"   # absolute, not inside the mountpoint or a layer
+max_size = "2G"                      # default "1G", at least "1M"
+```
+
+Once the file holds `max_size` bytes, tierfs renames it to `<path>.1`
+(replacing an older one) and starts a new file, so at most twice
+`max_size` is on disk. A restart appends to the file. Put it on the root
+disk, not on L1: in L1 it would take the space the evictor manages. If
+tierfs cannot open or write the file at its start, it exits before it
+mounts.
+
+The file has a header of lines that start with `#`:
+
+| header line | meaning |
+| --- | --- |
+| `# tierfs-trace 1` | the format version |
+| `# start ms` | when this file started |
+| `# run ms` | when this run of tierfs started its trace (the same in a rotated file) |
+| `# chunk 4194304`, `# slot 65536` | chunk and slot size |
+| `# l1 total min_free target_free` | the size of the L1 filesystem and the eviction thresholds, in bytes |
+| `# upload_delay ms`, `# chunk_quiet ms` | the upload delays |
+| `# read_cache bytes ms chunks` | `read_cache_max` (in bytes), `read_cache_window` and `prefetch_chunks` |
+| `# whole_fetch 0\|1` | whether reads may fetch whole files |
+| `# default pinned\|tiered` | the default policy |
+| `# rule name pinned\|tiered early` | one per `[[rule]]`, `early` is `0` or `1` |
+
+Then one tab-separated record per line, times in milliseconds since the
+epoch:
+
+| record | meaning |
+| --- | --- |
+| `O t handle blob ino write` | a handle was opened (`ino` is `-` for a handle opened by blob id) |
+| `R t handle blob off len layer rule` | bytes read, `layer` is `1` or `2` |
+| `W t handle blob off len rule` | bytes written |
+| `T t handle blob len` | the length a truncation set |
+| `C t handle` | the handle was closed |
+| `D t blob` | the blob was deleted |
+| `P t blob pinned\|tiered early rule` | a rename, link or unlink, or the retag at the start of tierfs (after a change of the rules), changed the state of the blob: `pinned` if a pinned file uses it, `early` (`0` or `1`) if the evictor may punch its chunks, and the rule of its first path. A rename between two rules of the same policy and early flag writes no `P` record, so the blob's later records keep the rule name of the old path |
+| `X t count` | events dropped since the last `X` record |
+
+Contiguous reads or writes of a handle within a second are merged into one
+record, so records can be up to about a second out of time order. The
+rule names of `R`, `W` and `P` records come from the metrics and need
+`metrics_listen`; without it they are `-` (a reserved rule name). A blob
+the metrics do not track gets `untracked`. The trace costs the
+filesystem one non-blocking send of a 64-byte event per operation into a
+queue of 65,536 events; a writer thread formats and writes them. When
+the queue is full, events are dropped and counted (`X`), and requests
+never wait for the trace. A write error ends the trace with a warning in
+the log; the filesystem goes on.
+
+`tools/trace_replay.py` (Python 3, standard library only) replays a trace
+against several cache policies at given L1 sizes and prints hits, misses,
+fills, evictions and L2 traffic per policy. Lists of values take commas:
+
+```sh
+python3 -I tools/trace_replay.py --capacity 40G,90G trace.tsv.1 trace.tsv
+python3 -I tools/trace_replay.py --policy lru2,wtinylfu --by-rule --json out.json trace.tsv
+python3 -I tools/trace_replay.py --selftest
+```
+
+Pass `<path>.1` and `<path>`; the script replays files in the order of
+their first records. `--warmup` (default `6h`) leaves the start of the
+trace out of the results. The read cache window, its budget and the
+read-ahead default to the values in the header. The replay counts
+accesses as tierfs does (another run, a second later, and bytes read
+before, in 16 KiB blocks; `--no-block-check` drops the last condition),
+takes `--fill-delay` (default: the chunk size at `--l2-bandwidth`,
+20 MiB/s) for every copy into L1, and evicts down to `target_free` when
+writes fill L1, under every policy. Compare policies by `L2 total` and
+hit rate together: a policy that copies more into L1 can buy hits with
+L2 reads. The default capacity, L1 minus `min_free`, includes the pinned
+files that sat in L1 before the trace started, which the replay does not
+see until they are read or written; pass a smaller `--capacity` to leave
+room for them. The docs at the top of the script describe the model,
+what it leaves out, and the policies (`current`, an approximation of
+0.4.0, `lru2`, `lru1` and `wtinylfu`).
+
 ## Assumptions
 
 **One tierfs instance per database, L1 and L2, and no outside changes to
@@ -649,6 +737,12 @@ do it in a maintenance window:
    tierfs.service` and `findmnt --source tierfs`.
 5. Start the applications again.
 
+**0.4.1 adds the trace** (see "Trace"): a new optional table `[trace]`
+with `path` and `max_size`, and the replay script
+`tools/trace_replay.py`. Without the table nothing changes, with one
+exception: a `[[rule]]` named `-` is now an error, since the trace uses
+`-` for records without a rule name.
+
 **Upgrading to 0.4.0 changes how reads use L1.** 0.4.0 adds the read
 cache (see "Fetches and eviction") and changes a default:
 
@@ -784,6 +878,7 @@ cargo test --workspace --all-features
 cargo test --workspace --all-features -- --ignored   # mount tests
 tests/e2e.sh                                         # real mount in a temp dir
 tests/e2e_noop.sh                                    # operations that change no data
+python3 -I tools/trace_replay.py --selftest          # the trace replay
 ```
 
 `tests/e2e.sh` needs `/dev/fuse`, `fusermount3`, `curl` and `sha256sum`. It

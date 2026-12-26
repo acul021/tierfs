@@ -98,9 +98,19 @@ sync_max_bytes = "1G"
 sync_max_age = "10m"
 write_wait_timeout = "3m"
 
+# Record the requests tierfs serves (opens, reads, writes, truncations,
+# closes, deletes) for an offline replay of cache policies with
+# tools/trace_replay.py. path is absolute and must not be inside the
+# mountpoint or a layer; put it on the root disk, not on L1. Once the file
+# holds max_size bytes (default "1G", at least "1M") it becomes <path>.1
+# and a new file starts. Rule names in it need metrics_listen.
+#[trace]
+#path = "/var/lib/tierfs/trace.tsv"
+#max_size = "2G"
+
 # Prefix rules, matched by path components; the longest prefix wins.
 # `name` is optional: it is the value of the `rule` label of the metrics
-# (default: the path; "default" and "untracked" are reserved).
+# (default: the path; "default", "untracked" and "-" are reserved).
 # Files under /staging are still being written: keep them on L1, but upload
 # their finished chunks already (upload_early). Moved to a tiered path once
 # complete, a file whose chunks are all uploaded needs no upload at all, and

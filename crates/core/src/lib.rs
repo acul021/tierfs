@@ -448,6 +448,12 @@ pub trait MetaStore: Send + Sync {
     /// (`PolicyResolver::upload_early_for`), and none is pinned without
     /// it.
     fn retag(&self, ino: Ino, resolver: &dyn PolicyResolver) -> Result<()>;
+    /// `retag`, returning the blobs of the files whose policy or early
+    /// flag it changed, each once. The engine's trace records their new
+    /// state. The default retags and returns none.
+    fn retag_changed(&self, ino: Ino, resolver: &dyn PolicyResolver) -> Result<Vec<BlobId>> {
+        self.retag(ino, resolver).map(|()| Vec::new())
+    }
 
     // -- blobs --
     fn blob_of(&self, ino: Ino) -> Result<BlobId>;
