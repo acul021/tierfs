@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 tierfs-core.workspace = true
 chacha20poly1305 = "0.10"
-rand = "0.8"
+rand = "0.10"
 zeroize = "1"
 log = "0.4"
 
