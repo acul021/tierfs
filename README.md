@@ -376,6 +376,59 @@ and coverage under its new location; reads in between keep the old label.
 The number of series grows with the number of rules, never with the number
 of files.
 
+With `[l2]`, three series show whether L2 works:
+
+- `tierfs_l2_errors_total{op, errno}` counts failed calls into L2. `op` is
+  `open` (opens and lookups of blobs), `read`, `write` (also create,
+  truncate, punch and the commit of an upload), `sync`, `delete` or
+  `statfs`. `errno` is `EHOSTDOWN`, `EIO`, `EACCES`, `ENOENT`, `ENOSPC`,
+  `ETIMEDOUT`, `ECONNRESET`, `ENOMEM`, `EAGAIN`, `ESTALE`, `EPERM`,
+  `ENOTCONN`, or `other`. All 78 pairs exist from the start at 0. Answers
+  that tierfs expects do not count: a missing blob on an open or a delete,
+  and a filesystem that cannot punch holes. tierfs cannot tell a missing
+  blob that should be in L2 from one that never was (an empty file has no
+  blob in L2, and a delete can race an open), so a blob lost from L2 does
+  not count when it is opened; opens or reads of it fail with `ENOENT`.
+- `tierfs_l2_up` is 1 while the last statfs of L2 succeeded and 0 after it
+  failed (and before the first answer). tierfs asks every 2 seconds. While
+  a statfs hangs, the gauge keeps its last value.
+- `tierfs_l2_last_ok_timestamp_seconds` is the Unix time of the last
+  successful statfs of L2 (0 before the first). It also shows a statfs
+  that hangs.
+
+The journal shows which files failed: the first failure of each blob at
+warn level (`tier: L2 read of blob <id> at offset <n> failed: ...`), then
+at most one summary line a minute while failures go on, and `L2 errors
+stopped after N failures` once L2 answered again and a minute passed
+without a failure. Readers get the errno of L2 unchanged.
+
+Alert rules:
+
+```promql
+# L2 does not answer statfs. Use it with `for: 5m`.
+tierfs_l2_up == 0
+
+# No successful statfs of L2 for 2 minutes, also when the statfs hangs.
+# Use it with `for: 1m`. The gauge is 0 from the start of tierfs until
+# the first answer, so the rule skips 0; an L2 that never answered since
+# the start is the case of the rule above.
+tierfs_l2_last_ok_timestamp_seconds > 0
+  and time() - tierfs_l2_last_ok_timestamp_seconds > 120
+
+# Paging: failed L2 operations. Writes need about 5 failures in 10
+# minutes (increase() extrapolates), since a CIFS mount can fail single
+# uploads with ENOMEM under heavy downloads; the engine retries them.
+sum by (instance, op, errno) (increase(tierfs_l2_errors_total{op!="write"}[10m])) > 0
+  or sum by (instance, op, errno) (increase(tierfs_l2_errors_total{op="write"}[10m])) > 5
+
+# Not paging (a ticket or a dashboard): any failed L2 operation.
+sum by (instance, op, errno) (increase(tierfs_l2_errors_total[10m])) > 0
+```
+
+These series come from tierfs itself, so none of the rules fire while
+tierfs is down or its metrics cannot be scraped. Pair them with
+`up{job="tierfs"} == 0` or `absent(tierfs_l2_up)`.
+
 Example queries (the crate docs of `tierfs-metrics` have more):
 
 ```promql
@@ -563,6 +616,10 @@ A systemd unit is in [`deploy/tierfs.service`](deploy/tierfs.service).
    if the directory is missing, so an unmounted share cannot fill the local
    disk. Use a kernel mount, not another FUSE layer with its own cache: tierfs
    already caches in L1.
+   A kernel CIFS mount needs `keyutils` (`apt install keyutils`): the CIFS
+   client resolves the server name again on reconnect only through its
+   `/sbin/key.dns_resolver`, and without it stays on the old address when
+   the server moves. tierfs warns at startup if the helper is missing.
 3. **Key.** With `encrypt = true`, create the key file
    (`head -c 32 /dev/urandom > /etc/tierfs/l2.key; chmod 600 /etc/tierfs/l2.key`)
    and keep a copy outside the host. Without it the L2 data cannot be read.
@@ -742,6 +799,11 @@ with `path` and `max_size`, and the replay script
 `tools/trace_replay.py`. Without the table nothing changes, with one
 exception: a `[[rule]]` named `-` is now an error, since the trace uses
 `-` for records without a rule name.
+
+0.4.1 also counts failed L2 operations in `tierfs_l2_errors_total` and
+adds the gauges `tierfs_l2_up` and `tierfs_l2_last_ok_timestamp_seconds`
+(see "Metrics"), logs the first L2 failure of each file, and warns at
+startup if L2 is a kernel CIFS mount without `keyutils`.
 
 **Upgrading to 0.4.0 changes how reads use L1.** 0.4.0 adds the read
 cache (see "Fetches and eviction") and changes a default:

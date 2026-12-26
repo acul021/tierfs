@@ -995,3 +995,95 @@ fn read_cache_series() {
         &(64 * MIB).to_string(),
     );
 }
+
+#[test]
+fn l2_series_exist_only_with_l2() {
+    let without = Metrics::new();
+    without.l2_error(L2Op::Read, libc::EHOSTDOWN);
+    without.set_l2_up(true);
+    let t = text(&without);
+    assert!(!t.contains("tierfs_l2_"), "L2 series without [l2]:\n{t}");
+
+    let m = Metrics::new().with_l2();
+    let t = text(&m);
+    assert_series(&t, "tierfs_l2_up", "0");
+    assert_series(&t, "tierfs_l2_last_ok_timestamp_seconds", "0");
+    // Every op and errno pair exists at 0, "other" included.
+    let errors = t
+        .lines()
+        .filter(|l| l.starts_with("tierfs_l2_errors_total{"))
+        .count();
+    assert_eq!(errors, 6 * 13);
+    for op in L2Op::ALL {
+        for errno in L2_ERRNOS.into_iter().chain(["other"]) {
+            let series = format!(
+                "tierfs_l2_errors_total{{op=\"{}\",errno=\"{errno}\"}}",
+                op.as_str()
+            );
+            assert_series(&t, &series, "0");
+        }
+    }
+    m.set_l2_last_ok(UNIX_EPOCH + Duration::from_secs(1_798_000_000));
+    assert_series(
+        &text(&m),
+        "tierfs_l2_last_ok_timestamp_seconds",
+        "1798000000",
+    );
+    m.set_l2_up(true);
+    assert_series(&text(&m), "tierfs_l2_up", "1");
+    m.set_l2_up(false);
+    assert_series(&text(&m), "tierfs_l2_up", "0");
+}
+
+#[test]
+fn l2_error_labels() {
+    let m = Metrics::new().with_l2();
+    m.l2_error(L2Op::Read, libc::EHOSTDOWN);
+    m.l2_error(L2Op::Read, libc::EHOSTDOWN);
+    m.l2_error(L2Op::Statfs, libc::EACCES);
+    // No numbers: codes outside the list and nonsense values are "other".
+    m.l2_error(L2Op::Write, libc::EBADF);
+    m.l2_error(L2Op::Write, 4242);
+    m.l2_error(L2Op::Write, -5);
+    let t = text(&m);
+    assert_series(
+        &t,
+        "tierfs_l2_errors_total{op=\"read\",errno=\"EHOSTDOWN\"}",
+        "2",
+    );
+    assert_series(
+        &t,
+        "tierfs_l2_errors_total{op=\"statfs\",errno=\"EACCES\"}",
+        "1",
+    );
+    assert_series(
+        &t,
+        "tierfs_l2_errors_total{op=\"write\",errno=\"other\"}",
+        "3",
+    );
+    let ops: Vec<&str> = L2Op::ALL.iter().map(|o| o.as_str()).collect();
+    assert_eq!(ops, ["open", "read", "write", "sync", "delete", "statfs"]);
+}
+
+#[test]
+fn l2_errno_names() {
+    let codes = [
+        libc::EHOSTDOWN,
+        libc::EIO,
+        libc::EACCES,
+        libc::ENOENT,
+        libc::ENOSPC,
+        libc::ETIMEDOUT,
+        libc::ECONNRESET,
+        libc::ENOMEM,
+        libc::EAGAIN,
+        libc::ESTALE,
+        libc::EPERM,
+        libc::ENOTCONN,
+    ];
+    let names: Vec<&str> = codes.iter().map(|&c| l2_errno_label(c)).collect();
+    assert_eq!(names, L2_ERRNOS);
+    for other in [0, libc::EINTR, libc::EBADF, libc::ENOTDIR, 4242, -1] {
+        assert_eq!(l2_errno_label(other), "other", "errno {other}");
+    }
+}

@@ -553,6 +553,14 @@
 //! later: from then on reads go to L2 and the coverage of the L1 copy is
 //! final. Only the space comes back late.
 //!
+//! Failures of L2: module `l2watch`. The engine wraps the L2 store it is
+//! given, so every failed call into L2 counts once in
+//! `tierfs_l2_errors_total`. The wrapper also logs the failures, with or
+//! without metrics: the first one per blob, then rate-limited.
+//! `refresh_l2_space` sets `tierfs_l2_up` and, after a successful statfs,
+//! `tierfs_l2_last_ok_timestamp_seconds`, and writes the due summary and
+//! recovery lines.
+//!
 //! # Trace
 //!
 //! Module `trace`. With a [`Trace`] set ([`Tier::set_trace`], once,
@@ -582,6 +590,7 @@ mod admission;
 mod chunked;
 #[cfg(any(test, feature = "test-hooks"))]
 mod hooks;
+mod l2watch;
 mod readcache;
 mod trace;
 
@@ -589,6 +598,7 @@ pub use trace::{Trace, TraceConfig, TraceHeader, TraceRule};
 
 use admission::{AdmitRule, BlobInfo, Episodes, Note, Reason};
 use chunked::ChunkCell;
+use l2watch::L2Health;
 use readcache::{CacheJob, ReadCache, SeqTrack};
 
 /// Buffer size for whole-blob copies (upload, fetch, copy on write).
@@ -1022,7 +1032,11 @@ pub struct Tier {
     this: Weak<Tier>,
     meta: Arc<dyn MetaStore>,
     l1: Arc<dyn BlobStore>,
+    /// The L2 store, wrapped so that its failures count and get logged
+    /// (`l2watch`).
     l2: Option<Arc<dyn BlobStore>>,
+    /// Where the wrapped L2 store reports to; set with `l2`.
+    l2_health: Option<Arc<L2Health>>,
     cfg: TierConfig,
     counts: Mutex<Counts>,
     /// Claimed blobs, each with a cancel flag for a delete to set, and the
@@ -1779,11 +1793,18 @@ impl Tier {
             EPISODE_CAPACITY,
         ));
         let window = cfg.read_cache.window;
+        let l2_health = l2
+            .as_ref()
+            .map(|_| Arc::new(L2Health::new(metrics.clone())));
+        let l2 = l2
+            .zip(l2_health.clone())
+            .map(|(s, h)| Arc::new(l2watch::Watched::new(s, h)) as Arc<dyn BlobStore>);
         Arc::new_cyclic(|this| Tier {
             this: this.clone(),
             meta,
             l1,
             l2,
+            l2_health,
             cfg,
             counts: Mutex::new(Counts::default()),
             busy: Mutex::new(HashMap::new()),
@@ -2584,13 +2605,18 @@ impl Tier {
 
     /// Asks L2 for its space and stores it for `layer_spaces`. On an error
     /// the last known space stays. Logs only when L2 starts or stops
-    /// failing. Can block as long as L2 does, so only the thread
-    /// `tier-l2-space` and `start` call it.
+    /// failing. Sets `tierfs_l2_up`, then writes the due lines of the log
+    /// of L2 failures (`l2watch`). Can block as long as L2 does, so only
+    /// the thread `tier-l2-space` and `start` call it.
     pub fn refresh_l2_space(&self) {
         let Some(l2) = &self.l2 else {
             return;
         };
         let r = l2.space();
+        if let Some(h) = &self.l2_health {
+            h.statfs(&r);
+            h.tick();
+        }
         let mut c = lock(&self.space_cache);
         match r {
             Ok(s) => {

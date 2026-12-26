@@ -8,14 +8,16 @@
 //! The default config path is `/etc/tierfs/config.toml`. Log output goes to
 //! stderr; `RUST_LOG` sets the level (default `info`).
 //!
-//! Mount sequence: load the config, open both stores (wrapped in
-//! `EncryptedStore` where `encrypt = true`) and remove their leftover
-//! temporary blobs, open the metadata and retag the whole tree with the
-//! current rules (on a fresh filesystem, give the root directory to the
-//! user running tierfs), start the metrics server if `metrics_listen` is set,
-//! start the tier engine, build the filesystem, mount, and hand the
-//! session's notifier to the filesystem (it invalidates the kernel page
-//! cache after a shared copy; see `keep_cache` in the config).
+//! Mount sequence: load the config, warn if L2 is a kernel CIFS mount
+//! without the DNS resolver of keyutils (`check_cifs_resolver`), open both
+//! stores (wrapped in `EncryptedStore` where `encrypt = true`) and remove
+//! their leftover temporary blobs, open the metadata and retag the whole
+//! tree with the current rules (on a fresh filesystem, give the root
+//! directory to the user running tierfs), start the metrics server if
+//! `metrics_listen` is set, start the tier engine, build the filesystem,
+//! mount, and hand the session's notifier to the filesystem (it
+//! invalidates the kernel page cache after a shared copy; see `keep_cache`
+//! in the config).
 //!
 //! The daemon holds an exclusive `flock` on `<db>.lock` for its lifetime
 //! and refuses to start if another process holds it: one instance per
@@ -296,13 +298,166 @@ impl RuleMatcher for ConfigRules {
     }
 }
 
-/// Metrics labelled by the rules of `cfg`.
+/// Metrics labelled by the rules of `cfg`, with the L2 series if the
+/// config has `[l2]`.
 fn new_metrics(cfg: &Arc<Config>) -> Metrics {
-    Metrics::with_rules(
+    let m = Metrics::with_rules(
         MetricsConfig::default(),
         cfg.rules.labels(),
         Arc::new(ConfigRules(cfg.clone())),
-    )
+    );
+    if cfg.l2.is_some() {
+        m.with_l2()
+    } else {
+        m
+    }
+}
+
+/// `f_type` of `statfs` for kernel SMB2/3 mounts (`mount -t smb3`, and
+/// `mount -t cifs` on current kernels).
+const SMB2_MAGIC: u32 = 0xFE53_4D42;
+/// `f_type` of `statfs` for kernel CIFS (SMB1) mounts.
+const CIFS_MAGIC: u32 = 0xFF53_4D42;
+/// Where keyutils puts the helper that the kernel CIFS client calls
+/// (through `request-key`) to resolve the server name.
+const DNS_RESOLVERS: [&str; 2] = ["/sbin/key.dns_resolver", "/usr/sbin/key.dns_resolver"];
+
+/// The warning for an L2 path on a kernel CIFS or SMB mount (`cifs`)
+/// when the DNS helper of keyutils is missing (`resolver` is false).
+fn cifs_resolver_warning(path: &Path, cifs: bool, resolver: bool) -> Option<String> {
+    if resolver || !cifs {
+        return None;
+    }
+    Some(format!(
+        "l2.path {} is on a kernel CIFS mount, and {} is missing: the CIFS client \
+         cannot resolve the server name again when it reconnects, so it stays on \
+         the old address when the server moves. Install keyutils (apt install keyutils).",
+        path.display(),
+        DNS_RESOLVERS[0]
+    ))
+}
+
+/// The filesystem types of kernel CIFS and SMB mounts in
+/// `/proc/self/mountinfo`.
+fn is_cifs_fstype(fstype: &str) -> bool {
+    fstype == "cifs" || fstype == "smb3"
+}
+
+/// Undoes the octal escapes of `/proc/self/mountinfo` (`\040` for a
+/// space, `\011`, `\012`, `\134`).
+fn unescape_mountinfo(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let oct = b
+            .get(i + 1..i + 4)
+            .filter(|d| d.iter().all(|c| (b'0'..=b'7').contains(c)));
+        match (b[i], oct) {
+            (b'\\', Some(d)) => {
+                let v = d.iter().fold(0u32, |v, c| v * 8 + u32::from(c - b'0'));
+                out.push(v as u8);
+                i += 4;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `path` with `.` and `..` resolved by name, without asking the
+/// filesystem (no symbolic links are followed).
+fn lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The filesystem type of the mount that holds `path`, from the text of
+/// `/proc/self/mountinfo`: the mount with the longest mount point that
+/// contains `path`, the later line if two mounts share a mount point (the
+/// later one is on top). `None` if no line matches.
+fn mount_fstype(mountinfo: &str, path: &Path) -> Option<String> {
+    let path = lexical_path(path);
+    let mut best: Option<(usize, String)> = None;
+    for line in mountinfo.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let (Some(point), Some(sep)) = (fields.get(4), fields.iter().position(|f| *f == "-"))
+        else {
+            continue;
+        };
+        let Some(fstype) = fields.get(sep + 1) else {
+            continue;
+        };
+        let point = PathBuf::from(unescape_mountinfo(point));
+        if !path.starts_with(&point) {
+            continue;
+        }
+        let depth = point.components().count();
+        if best.as_ref().is_none_or(|(d, _)| depth >= *d) {
+            best = Some((depth, unescape_mountinfo(fstype)));
+        }
+    }
+    best.map(|(_, t)| t)
+}
+
+/// The `f_type` of the filesystem `path` is on. The magic numbers are 32
+/// bit, so the cast drops nothing of them. Asks the server on a network
+/// filesystem, so only the fallback of `on_cifs`.
+fn fs_type(path: &Path) -> std::io::Result<u32> {
+    let c = CString::new(path.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `c` is a valid NUL-terminated path and `st` has room for a
+    // statfs, which the call fills on success.
+    if unsafe { libc::statfs(c.as_ptr(), st.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: statfs returned 0, so it initialized `st`.
+    let st = unsafe { st.assume_init() };
+    Ok(st.f_type as u32)
+}
+
+/// Whether `path` is on a kernel CIFS or SMB mount. Reads the mount table,
+/// which works while the server does not answer; only if it cannot be read
+/// does it fall back to `statfs`, which asks the server.
+fn on_cifs(path: &Path) -> std::io::Result<bool> {
+    match std::fs::read_to_string("/proc/self/mountinfo") {
+        Ok(text) => Ok(mount_fstype(&text, path).is_some_and(|t| is_cifs_fstype(&t))),
+        Err(_) => fs_type(path).map(|t| t == SMB2_MAGIC || t == CIFS_MAGIC),
+    }
+}
+
+/// Warns at startup if L2 is a kernel CIFS mount and the DNS resolver of
+/// keyutils is missing (see `cifs_resolver_warning`). Runs before the L2
+/// store is opened, so the warning also comes when L2 does not answer.
+/// Never fails: tierfs starts either way.
+fn check_cifs_resolver(path: &Path) {
+    let cifs = match on_cifs(path) {
+        Ok(c) => c,
+        Err(e) => {
+            warn!(
+                "l2: cannot tell the filesystem type of {}: {e}",
+                path.display()
+            );
+            return;
+        }
+    };
+    let resolver = DNS_RESOLVERS.iter().any(|p| Path::new(p).exists());
+    if let Some(w) = cifs_resolver_warning(path, cifs, resolver) {
+        warn!("{w}");
+    }
 }
 
 /// Starts the trace of `[trace]`. Its header describes L1 and the rules
@@ -659,6 +814,9 @@ fn run_mount(config: &Path) -> Result<()> {
     let cfg = Arc::new(load_config(config)?);
     // Held until this function returns, after the unmount and shutdown.
     let _instance = lock_instance(&cfg.db, LOCK_RETRY)?;
+    if let Some(c) = &cfg.l2 {
+        check_cifs_resolver(&c.path);
+    }
 
     let l1 = layer_store(
         "l1",
@@ -830,6 +988,66 @@ mod tests {
 
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn cifs_without_dns_resolver_warns() {
+        let p = Path::new("/mnt/box/tierfs");
+        let w = cifs_resolver_warning(p, true, false).expect("warning");
+        assert!(w.contains("/mnt/box/tierfs"), "{w}");
+        assert!(w.contains("/sbin/key.dns_resolver"), "{w}");
+        assert!(w.contains("keyutils"), "{w}");
+        assert_eq!(cifs_resolver_warning(p, true, true), None);
+        assert_eq!(cifs_resolver_warning(p, false, false), None);
+        assert!(is_cifs_fstype("cifs") && is_cifs_fstype("smb3"));
+        assert!(!is_cifs_fstype("ext4") && !is_cifs_fstype("nfs4"));
+    }
+
+    /// Lines of `/proc/self/mountinfo` from a host like the one of the
+    /// outage, with a nested mount and a mount point with a space.
+    const MOUNTINFO: &str = "\
+22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw
+25 22 0:22 / /proc rw,nosuid shared:12 - proc proc rw
+61 22 0:52 / /mnt/boxraw rw,relatime shared:30 - cifs //u1.your-storagebox.de/backup rw,vers=3.1.1,addr=2a01:4f8::1
+62 61 0:53 / /mnt/boxraw/local rw,relatime shared:31 - tmpfs tmpfs rw
+63 22 0:54 / /mnt/my\\040box rw,relatime shared:32 master:7 - smb3 //host/share rw
+64 22 0:55 / /srv/data rw - ext4 /dev/sdb1 rw
+65 22 0:56 / /srv/data rw - cifs //host/over rw
+";
+
+    #[test]
+    fn mount_fstype_takes_the_longest_mount_point() {
+        let t = |p: &str| mount_fstype(MOUNTINFO, Path::new(p));
+        assert_eq!(t("/mnt/boxraw/tierfs").as_deref(), Some("cifs"));
+        assert_eq!(t("/mnt/boxraw").as_deref(), Some("cifs"));
+        // A mount inside the CIFS mount, and names that only share a prefix.
+        assert_eq!(t("/mnt/boxraw/local/x").as_deref(), Some("tmpfs"));
+        assert_eq!(t("/mnt/boxrawx/tierfs").as_deref(), Some("ext4"));
+        // Escaped space, and optional fields before the separator.
+        assert_eq!(t("/mnt/my box/l2").as_deref(), Some("smb3"));
+        assert_eq!(t("/mnt/my\\040box/l2").as_deref(), Some("ext4"));
+        // Two mounts on one mount point: the later one is on top.
+        assert_eq!(t("/srv/data/l2").as_deref(), Some("cifs"));
+        // Names resolved without asking the filesystem.
+        assert_eq!(t("/mnt/boxraw/local/../tierfs/.").as_deref(), Some("cifs"));
+        assert_eq!(mount_fstype("garbage\n", Path::new("/x")), None);
+    }
+
+    #[test]
+    fn mountinfo_escapes() {
+        assert_eq!(unescape_mountinfo(r"/a\040b\011c\134d"), "/a b\tc\\d");
+        // Not an escape: kept as is.
+        assert_eq!(unescape_mountinfo(r"/a\9b\04"), r"/a\9b\04");
+    }
+
+    #[test]
+    fn fs_type_and_mounts_of_a_local_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = fs_type(dir.path()).expect("statfs");
+        assert_ne!(t, SMB2_MAGIC);
+        assert_ne!(t, CIFS_MAGIC);
+        assert!(fs_type(&dir.path().join("missing")).is_err());
+        assert!(!on_cifs(dir.path()).expect("mountinfo"));
     }
 
     /// Writes a config with stores in `dir` and returns its path.

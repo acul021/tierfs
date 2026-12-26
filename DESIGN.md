@@ -916,6 +916,25 @@ Every tiering series has a `rule` label taken from the matching
 `[[rule]]`, so the answer can differ per directory. The number of series
 grows with the number of rules, not the number of files.
 
+With `[l2]`, three series show whether L2 works. The engine wraps its L2
+store, so every call into L2 that fails counts once in
+`tierfs_l2_errors_total{op, errno}`, where it fails. `op` is `open`,
+`read`, `write`, `sync`, `delete` or `statfs`, and `errno` a name for 12
+common codes or `other`; all 78 series exist from the start at 0. A
+`NotFound` from an open or a delete and an `Unsupported` from any call are
+answers the engine expects and do not count. The engine cannot tell a blob
+lost from L2 from one that was never uploaded (an empty file has no L2
+blob, and a delete can race an open), so the open of a lost blob does not
+count either. The gauge `tierfs_l2_up` is 1 while the last statfs of L2
+succeeded, and `tierfs_l2_last_ok_timestamp_seconds` holds the time of
+the last successful one, which also shows a statfs that hangs; the thread
+`tier-l2-space` asks every 2 s. The same wrapper logs the first failure of
+each blob at warn level, with the operation and the offset or length, then
+at most one summary line a minute, and one line when L2 answered again
+and a minute passed without a failure. It keeps two sets of blob ids per
+outage, the blobs logged one by one and the blobs of the current summary,
+each with at most 1024 ids.
+
 ## Truncation to the current size
 
 Some programs call `ftruncate` or `truncate` with the size the file
@@ -1151,6 +1170,16 @@ tierfs is correct only under these assumptions:
   daemon that starts meanwhile waits for it), and treats the filesystem as
   mounted also if the count of starts changed between the two probes: a
   daemon that started and ended during the scan.
+- L2 keeps answering at the address it had at mount time, or its client
+  follows a move. A kernel CIFS mount resolves the server name again on
+  reconnect only through the DNS resolver of keyutils
+  (`/sbin/key.dns_resolver`). Without it, the mount stays on the old
+  address when the server moves, and every L2 operation fails until the
+  helper is installed. tierfs warns at startup if L2 is on such a mount
+  and the helper is missing. It reads the type of the mount from
+  `/proc/self/mountinfo`, which works while the server does not answer.
+  It follows no symbolic links, so a symlink in `l2.path` that leads to
+  the CIFS mount hides the mount from the check.
 - Nothing outside tierfs changes the blobs. The encrypted store caches
   headers per open file, and `keep_cache` lets the kernel keep file pages
   across opens. An outside edit of a blob gives stale reads, even after a

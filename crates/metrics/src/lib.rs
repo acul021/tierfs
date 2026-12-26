@@ -194,6 +194,34 @@
 //!   second read admitted and whose fill did not run is admitted by its
 //!   next read. The gauges `read_cache_bytes` and `read_cache_budget_bytes`
 //!   compare the cache with its budget.
+//!
+//! # L2 health
+//!
+//! These series exist only after [`Metrics::with_l2`], which the binary
+//! calls when the config has `[l2]`.
+//!
+//! - `l2_errors_total{op, errno}`: failed L2 operations, counted once each
+//!   where the call into the L2 store fails (the tier engine wraps the L2
+//!   store for that). `op` is one of the [`L2Op`] values: `open`, `read`,
+//!   `write`, `sync`, `delete`, `statfs`. `errno` is a symbolic name for
+//!   the codes an unreachable or broken L2 usually returns (EHOSTDOWN,
+//!   EIO, EACCES, ENOENT, ENOSPC, ETIMEDOUT, ECONNRESET, ENOMEM, EAGAIN,
+//!   ESTALE, EPERM, ENOTCONN), and `other` for every other code. All
+//!   6 x 13 series exist from the start at 0, so the first failure of a
+//!   pair shows as an increase.
+//! - `l2_up`: 1 while the last statfs of L2 succeeded, 0 after it failed
+//!   (and before the first answer). The thread `tier-l2-space` asks every
+//!   2 s; while a statfs hangs, the gauge keeps its last value.
+//! - `l2_last_ok_timestamp_seconds`: the Unix time of the last successful
+//!   statfs of L2, 0 before the first. Unlike `l2_up` it also shows a
+//!   statfs that hangs.
+//!
+//! Alerts: `tierfs_l2_up == 0` for 5 minutes,
+//! `tierfs_l2_last_ok_timestamp_seconds > 0 and time() -
+//! tierfs_l2_last_ok_timestamp_seconds > 120` for 1 minute (the gauge is 0
+//! until the first answer after a start), and
+//! `sum by (instance, op, errno) (increase(tierfs_l2_errors_total[10m])) > 0`
+//! (the README has rules that leave out short bursts of failed writes).
 
 mod coverage;
 mod server;
@@ -203,7 +231,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
@@ -380,6 +408,49 @@ impl FuseOp {
             FuseOp::Lseek => "lseek",
             FuseOp::CopyFileRange => "copy_file_range",
             FuseOp::Other => "other",
+        }
+    }
+}
+
+/// Classes of L2 operations, the values of the `op` label of
+/// `l2_errors_total`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum L2Op {
+    /// Opening a blob, and the lookups by id or over all blobs (`exists`,
+    /// `list`, `allocated`).
+    Open,
+    /// Reading a blob: its data, its length, its holes.
+    Read,
+    /// Writing a blob: creating, writing, truncating, punching and
+    /// committing it.
+    Write,
+    /// Syncing a blob to stable storage.
+    Sync,
+    /// Deleting a blob or its temporary copy.
+    Delete,
+    /// Asking for the space of the filesystem.
+    Statfs,
+}
+
+impl L2Op {
+    /// Every operation, in declaration order.
+    pub const ALL: [L2Op; 6] = [
+        L2Op::Open,
+        L2Op::Read,
+        L2Op::Write,
+        L2Op::Sync,
+        L2Op::Delete,
+        L2Op::Statfs,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            L2Op::Open => "open",
+            L2Op::Read => "read",
+            L2Op::Write => "write",
+            L2Op::Sync => "sync",
+            L2Op::Delete => "delete",
+            L2Op::Statfs => "statfs",
         }
     }
 }
@@ -563,6 +634,49 @@ struct OpLabels {
 struct OpErrnoLabels {
     op: &'static str,
     errno: Cow<'static, str>,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct L2ErrorLabels {
+    op: &'static str,
+    errno: &'static str,
+}
+
+/// The values of the `errno` label of `l2_errors_total`, besides "other".
+pub const L2_ERRNOS: [&str; 12] = [
+    "EHOSTDOWN",
+    "EIO",
+    "EACCES",
+    "ENOENT",
+    "ENOSPC",
+    "ETIMEDOUT",
+    "ECONNRESET",
+    "ENOMEM",
+    "EAGAIN",
+    "ESTALE",
+    "EPERM",
+    "ENOTCONN",
+];
+
+/// The `errno` label of `l2_errors_total`: one of [`L2_ERRNOS`], or
+/// "other". Unlike the label of `fuse_errors_total` it has no numbers, so
+/// the series stay at 13 per operation.
+pub fn l2_errno_label(errno: i32) -> &'static str {
+    match errno {
+        libc::EHOSTDOWN => "EHOSTDOWN",
+        libc::EIO => "EIO",
+        libc::EACCES => "EACCES",
+        libc::ENOENT => "ENOENT",
+        libc::ENOSPC => "ENOSPC",
+        libc::ETIMEDOUT => "ETIMEDOUT",
+        libc::ECONNRESET => "ECONNRESET",
+        libc::ENOMEM => "ENOMEM",
+        libc::EAGAIN => "EAGAIN",
+        libc::ESTALE => "ESTALE",
+        libc::EPERM => "EPERM",
+        libc::ENOTCONN => "ENOTCONN",
+        _ => "other",
+    }
 }
 
 fn layer_label(l: Layer) -> &'static str {
@@ -802,6 +916,11 @@ pub struct Metrics {
 
     fuse_ops: Family<OpLabels, Counter>,
     fuse_errors: Family<OpErrnoLabels, Counter>,
+
+    /// Registered by [`Metrics::with_l2`] only.
+    l2_errors: Family<L2ErrorLabels, Counter>,
+    l2_up: U64Gauge,
+    l2_last_ok: U64Gauge,
 }
 
 impl Default for Metrics {
@@ -864,6 +983,37 @@ impl Metrics {
         matcher: Arc<dyn RuleMatcher>,
     ) -> Self {
         Self::build(config, names, Some(matcher))
+    }
+
+    /// Registers the series of L2: `l2_errors_total` (every op and errno
+    /// pair at 0), `l2_up` and `l2_last_ok_timestamp_seconds`. Call it
+    /// when the config has `[l2]`; without it the L2 methods count into
+    /// series that are not exposed.
+    pub fn with_l2(mut self) -> Self {
+        for op in L2Op::ALL {
+            for errno in L2_ERRNOS.into_iter().chain(["other"]) {
+                let _ = self.l2_errors.get_or_create(&L2ErrorLabels {
+                    op: op.as_str(),
+                    errno,
+                });
+            }
+        }
+        self.registry.register(
+            "l2_errors",
+            "Failed operations on L2, by operation (open, read, write, sync, delete, statfs) and errno (common names, other for the rest)",
+            self.l2_errors.clone(),
+        );
+        self.registry.register(
+            "l2_up",
+            "1 while the last statfs of L2 succeeded, 0 after it failed or before the first answer",
+            self.l2_up.clone(),
+        );
+        self.registry.register(
+            "l2_last_ok_timestamp_seconds",
+            "Unix time of the last successful statfs of L2, 0 before the first",
+            self.l2_last_ok.clone(),
+        );
+        self
     }
 
     fn build(
@@ -941,6 +1091,9 @@ impl Metrics {
             open_handles: U64Gauge::default(),
             fuse_ops: Family::default(),
             fuse_errors: Family::default(),
+            l2_errors: Family::default(),
+            l2_up: U64Gauge::default(),
+            l2_last_ok: U64Gauge::default(),
         };
         m.register()
     }
@@ -1895,6 +2048,29 @@ impl Metrics {
         if let Err(e) = result {
             self.fuse_error(op, e.errno());
         }
+    }
+
+    // -- L2 --
+
+    /// An operation of class `op` on L2 failed with `errno` (positive).
+    pub fn l2_error(&self, op: L2Op, errno: i32) {
+        self.l2_errors
+            .get_or_create(&L2ErrorLabels {
+                op: op.as_str(),
+                errno: l2_errno_label(errno),
+            })
+            .inc();
+    }
+
+    /// The last statfs of L2 succeeded (`up`) or failed.
+    pub fn set_l2_up(&self, up: bool) {
+        self.l2_up.set(u64::from(up));
+    }
+
+    /// A statfs of L2 succeeded at `at`.
+    pub fn set_l2_last_ok(&self, at: SystemTime) {
+        let secs = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        self.l2_last_ok.set(secs);
     }
 }
 

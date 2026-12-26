@@ -47,6 +47,8 @@ struct Shared {
     fail_write_at: Mutex<Option<u64>>,
     /// The next read at exactly this offset fails (once), after the gate.
     fail_read_at: Mutex<Option<u64>>,
+    /// Every read fails with this errno while set, after the gate.
+    read_errno: Mutex<Option<i32>>,
     /// `space` fails while set.
     fail_space: AtomicBool,
     /// Runs at the start of every `space` while set.
@@ -119,6 +121,7 @@ impl MemStore {
                 fail_writes: AtomicBool::new(false),
                 fail_write_at: Mutex::new(None),
                 fail_read_at: Mutex::new(None),
+                read_errno: Mutex::new(None),
                 fail_space: AtomicBool::new(false),
                 on_space: Mutex::new(None),
                 punched: Mutex::new(HashMap::new()),
@@ -191,6 +194,9 @@ impl BlobFile for MemFile {
                 *at = None;
                 return Err(Error::Other("injected read failure at offset".into()));
             }
+        }
+        if let Some(n) = *lock(&self.s.read_errno) {
+            return Err(Error::Io(std::io::Error::from_raw_os_error(n)));
         }
         let delay = *lock(&self.s.read_delay);
         if !delay.is_zero() {
@@ -3085,6 +3091,50 @@ fn layer_spaces_keep_last_known_l2_space_on_error() {
 }
 
 #[test]
+fn l2_up_follows_the_statfs_of_l2() {
+    let (e, m) = metrics_env();
+    assert!(has_line(&m, "tierfs_l2_up 0"), "0 before the first answer");
+    assert!(has_line(&m, "tierfs_l2_last_ok_timestamp_seconds 0"));
+    let before = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    e.tier.refresh_l2_space();
+    assert!(has_line(&m, "tierfs_l2_up 1"));
+    let last_ok = || -> u64 {
+        let t = m.encode().expect("encode");
+        let line = t
+            .lines()
+            .find(|l| l.starts_with("tierfs_l2_last_ok_timestamp_seconds "))
+            .expect("the gauge")
+            .to_string();
+        line.rsplit(' ').next().unwrap().parse().unwrap()
+    };
+    let ok_at = last_ok();
+    assert!(
+        ok_at >= before && ok_at <= before + 60,
+        "{ok_at} vs {before}"
+    );
+    e.l2.s.fail_space.store(true, Ordering::SeqCst);
+    e.tier.refresh_l2_space();
+    e.tier.refresh_l2_space();
+    assert!(has_line(&m, "tierfs_l2_up 0"));
+    assert_eq!(last_ok(), ok_at, "a failed statfs keeps the time");
+    // The fake fails with `Error::Other`, which readers see as EIO.
+    assert!(has_line(
+        &m,
+        "tierfs_l2_errors_total{op=\"statfs\",errno=\"EIO\"} 2"
+    ));
+    e.l2.s.fail_space.store(false, Ordering::SeqCst);
+    e.tier.refresh_l2_space();
+    assert!(has_line(&m, "tierfs_l2_up 1"));
+    assert!(has_line(
+        &m,
+        "tierfs_l2_errors_total{op=\"statfs\",errno=\"EIO\"} 2"
+    ));
+}
+
+#[test]
 fn layer_spaces_do_not_wait_for_a_hanging_l2() {
     let e = env();
     let (release_tx, release_rx) = mpsc::channel::<()>();
@@ -3176,7 +3226,7 @@ fn metrics_env() -> (Env, Arc<Metrics>) {
 }
 
 fn metrics_env_with(cfg: TierConfig, l1_total: u64) -> (Env, Arc<Metrics>) {
-    let m = Arc::new(Metrics::new());
+    let m = Arc::new(Metrics::new().with_l2());
     let meta = Arc::new(FakeMeta::default());
     let l1 = MemStore::new(l1_total);
     let l2 = MemStore::new(1 << 40);
@@ -3882,6 +3932,126 @@ fn admit_env(cfg: TierConfig, l1_total: u64) -> (Env, Arc<Metrics>, Vec<u8>) {
     e.meta.add_blob(A, MIB, false, true, false, 0);
     e.meta.add_inode(2, A, Policy::Tiered);
     (e, m, data)
+}
+
+/// The `tierfs_l2_errors_total` lines of `m` with a count above 0.
+fn l2_error_lines(m: &Metrics) -> Vec<String> {
+    let t = m.encode().expect("encode");
+    t.lines()
+        .filter(|l| l.starts_with("tierfs_l2_errors_total") && !l.ends_with(" 0"))
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn failed_upload_write_counts_as_write() {
+    let (e, m) = metrics_env();
+    e.l1.put(B, b"0123456789");
+    e.meta.add_blob(B, 10, true, false, true, 0);
+    e.meta.add_inode(3, B, Policy::Tiered);
+    e.l2.s.fail_writes.store(true, Ordering::SeqCst);
+    assert_eq!(e.tier.upload_pass().expect("upload pass"), 0);
+    assert_eq!(
+        l2_error_lines(&m),
+        ["tierfs_l2_errors_total{op=\"write\",errno=\"EIO\"} 1"]
+    );
+    let lines = lock(&e.tier.l2_health.as_ref().unwrap().lines).clone();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0]
+            .1
+            .contains(&format!("L2 write of blob {B} at offset 0 failed")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn l2_failures_log_first_summary_and_recovery() {
+    let (e, _m, data) = admit_env(admit_cfg(), 1 << 40);
+    let health = Arc::clone(e.tier.l2_health.as_ref().unwrap());
+    let skew = |s: u64| health.skew_secs.store(s, Ordering::SeqCst);
+    let lines = || lock(&health.lines).clone();
+    let h = e.tier.open_ino(2, false).expect("open");
+    *lock(&e.l2.s.read_errno) = Some(libc::EHOSTDOWN);
+    let mut buf = vec![0u8; 100];
+    h.read_at(&mut buf, 4096).expect_err("L2 is down");
+    h.read_at(&mut buf, 8192).expect_err("L2 is down");
+    e.tier.refresh_l2_space();
+    let l = lines();
+    assert_eq!(l.len(), 1, "the second failure waits: {l:?}");
+    assert_eq!(l[0].0, log::Level::Warn);
+    assert!(
+        l[0].1
+            .contains(&format!("L2 read of blob {A} at offset 4096 failed")),
+        "{l:?}"
+    );
+    assert!(l[0].1.contains("os error 112"), "{l:?}");
+    // A minute later the next failure brings the summary.
+    skew(61);
+    h.read_at(&mut buf, 0).expect_err("L2 is down");
+    let l = lines();
+    assert_eq!(l.len(), 2, "{l:?}");
+    assert_eq!(l[1].0, log::Level::Warn);
+    assert!(
+        l[1].1
+            .starts_with("tier: L2 still failing, 2 more failures on 1 blob in the last 61s"),
+        "{l:?}"
+    );
+    // L2 answers again; the recovery line comes a quiet minute later,
+    // from the thread `tier-l2-space`.
+    *lock(&e.l2.s.read_errno) = None;
+    assert_eq!(read_off(&h, 4096, 100), &data[4096..4196]);
+    skew(100);
+    e.tier.refresh_l2_space();
+    assert_eq!(lines().len(), 2);
+    skew(121);
+    e.tier.refresh_l2_space();
+    let l = lines();
+    assert_eq!(l.len(), 3, "{l:?}");
+    assert_eq!(l[2].0, log::Level::Info);
+    assert_eq!(
+        l[2].1,
+        "tier: L2 errors stopped after 3 failures on 1 blob within 61s"
+    );
+}
+
+#[test]
+fn failed_l2_read_counts_once_and_keeps_its_errno() {
+    // The thresholds keep the read on L2: no fetch, no read cache.
+    let (e, m, data) = admit_env(admit_cfg(), 1 << 40);
+    let h = e.tier.open_ino(2, false).expect("open");
+    *lock(&e.l2.s.read_errno) = Some(libc::EHOSTDOWN);
+    let mut buf = vec![0u8; 100];
+    let err = h.read_at(&mut buf, 4096).expect_err("L2 is down");
+    assert_eq!(err.errno(), libc::EHOSTDOWN, "the reader gets the errno");
+    assert_eq!(
+        l2_error_lines(&m),
+        ["tierfs_l2_errors_total{op=\"read\",errno=\"EHOSTDOWN\"} 1"]
+    );
+    *lock(&e.l2.s.read_errno) = None;
+    assert_eq!(read_off(&h, 4096, 100), &data[4096..4196]);
+    assert_eq!(
+        l2_error_lines(&m),
+        ["tierfs_l2_errors_total{op=\"read\",errno=\"EHOSTDOWN\"} 1"]
+    );
+}
+
+#[test]
+fn expected_l2_outcomes_do_not_count() {
+    let (e, m) = metrics_env();
+    // An L2 blob that is not there: the engine asks for it as a matter of
+    // course (an empty blob has no L2 file).
+    assert!(matches!(
+        e.tier.l2.as_ref().unwrap().open(A, false),
+        Err(Error::NotFound)
+    ));
+    e.tier
+        .l2
+        .as_ref()
+        .unwrap()
+        .delete(A)
+        .expect("absent is fine");
+    assert!(l2_error_lines(&m).is_empty());
 }
 
 fn read_off(h: &Handle, off: u64, len: usize) -> Vec<u8> {
