@@ -14,7 +14,7 @@ tierfs-core.workspace = true
 tierfs-metrics.workspace = true
 libc.workspace = true
 log = "0.4"
-parking_lot = "0.12"
+parking_lot = "0.13"
 
 [dev-dependencies]
 # Early uploads against the real L1 stores, plain and encrypted
